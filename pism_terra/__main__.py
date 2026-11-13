@@ -26,11 +26,31 @@ def main():
     parser.add_argument(
         "++process",
         choices=pism_processes,
-        default="pism-glacier-stage",
         help="Select the console_script entrypoint to use",  # as specified in `pyproject.toml`
     )
+    process_builder = parser.add_argument_group('PISM run selector', 'Select a matching PISM process using the run domain and direction.')
+    process_builder.add_argument("++domain")
+    process_builder.add_argument("++direction")
+
 
     args, unknowns = parser.parse_known_args()
+
+    _has_process = args.process is not None
+    _has_domain_direction = args.domain is not None and args.direction is not None
+
+    # Exclusive or
+    if (_has_process and _has_domain_direction) or (not _has_process and not _has_domain_direction):
+        parser.error('Either ++process OR both ++domain and ++direction must be provided.')
+
+    # partial input
+    if not _has_domain_direction and (args.domain is not None or args.direction is not None):
+        parser.error('Either ++domain or ++direction must be provided together.')
+
+    if not _has_process:
+        args.process = f'pism-{args.domain}-run-{args.direction}'
+
+    if args.process not in pism_processes:
+        parser.error(f' argument ++process invalid choice: {args.process} (choose from {pism_processes})')
 
     # Hand off credentials to ecmwf-datastores-client. It accepts either env
     # vars (ECMWF_DATASTORES_URL / ECMWF_DATASTORES_KEY) or ~/.ecmwfdatastoresrc.
