@@ -1,3 +1,5 @@
+# pism-terra
+
 ```{image} _static/pism_logo_transp.png
 :alt: pism-terra
 :width: 240px
