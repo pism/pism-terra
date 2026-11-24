@@ -20,6 +20,7 @@ Plotting methods.
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field, fields
 from typing import Any
 
 # Imported for their side effect: registering Crameri's "cmc.*" and the
@@ -225,6 +226,259 @@ def blended_frames(
     return np.concatenate([rgb, np.isfinite(intensity).astype(float)], axis=-1)
 
 
+@dataclass
+class CartopyMap:  # pylint: disable=too-many-instance-attributes
+    """
+    How :func:`blended_animation` draws its frames on a cartopy map.
+
+    Every field is optional: the default is the data's own projection and
+    extent with gridlines.
+
+    Attributes
+    ----------
+    projection : cartopy.crs.Projection or None, optional
+        Projection of the map, e.g. ``ccrs.Stereographic(central_longitude=-135,
+        central_latitude=60)`` to turn the map so that -135° points up. The
+        data's own projection when None.
+    extent : tuple of float or None, optional
+        ``(x0, x1, y0, y1)`` of the map in ``extent_crs``; the data's extent
+        when None.
+    extent_crs : cartopy.crs.CRS or None, optional
+        CRS of ``extent``; longitude/latitude (``ccrs.PlateCarree()``) when
+        None.
+    data_crs : Any, optional
+        CRS of the data's ``x``/``y``: a cartopy CRS, or anything
+        :class:`pyproj.CRS` accepts. Read from the data (rioxarray) when None;
+        open a store with ``decode_coords="all"`` for that to work.
+    gridlines : bool or dict, default True
+        Draw labelled gridlines; a dict is passed to ``ax.gridlines``.
+    coastlines : str or dict or None, optional
+        Resolution of coastlines to draw (``"10m"``, ``"50m"``, ``"110m"``),
+        or a dict passed to ``ax.coastlines`` (``{"resolution": "10m",
+        "color": "red"}``); none when None.
+    features : list, optional
+        Further ``cartopy.feature`` features to add, e.g.
+        ``[cfeature.BORDERS]``.
+    figsize : tuple of float, default (6, 5)
+        Figure size, inches.
+    dpi : int, default 100
+        Figure resolution.
+    regrid_shape : int, default 750
+        Resolution of the warp onto ``projection`` (see ``GeoAxes.imshow``),
+        when it differs from the data's.
+    interval : int, default 200
+        Milliseconds per frame.
+    """
+
+    projection: Any = None
+    extent: tuple[float, float, float, float] | None = None
+    extent_crs: Any = None
+    data_crs: Any = None
+    gridlines: bool | dict = True
+    coastlines: str | dict | None = None
+    features: list = field(default_factory=list)
+    figsize: tuple[float, float] = (6.0, 5.0)
+    dpi: int = 100
+    regrid_shape: int = 750
+    interval: int = 200
+
+
+def _cartopy_map(spec: Any) -> CartopyMap:
+    """
+    Turn what was passed as ``cartopy`` into a :class:`CartopyMap`.
+
+    Parameters
+    ----------
+    spec : CartopyMap or dict or cartopy.crs.Projection
+        A map; a dict of its fields; or just the projection.
+
+    Returns
+    -------
+    CartopyMap
+        The map.
+
+    Raises
+    ------
+    TypeError
+        If ``spec`` is none of these, or a dict has an unknown key.
+    """
+    import cartopy.crs as ccrs  # pylint: disable=import-outside-toplevel
+
+    if isinstance(spec, CartopyMap):
+        return spec
+    if isinstance(spec, ccrs.Projection):
+        return CartopyMap(projection=spec)
+    if isinstance(spec, dict):
+        unknown = set(spec) - {f.name for f in fields(CartopyMap)}
+        if unknown:
+            raise TypeError(f"unknown cartopy map options: {sorted(unknown)}")
+        return CartopyMap(**spec)
+    raise TypeError(f"cartopy must be a CartopyMap, a dict or a cartopy projection, not {type(spec).__name__}")
+
+
+def _data_projection(data: xr.DataArray, crs: Any) -> Any:
+    """
+    The cartopy projection of the data's ``x``/``y``.
+
+    Parameters
+    ----------
+    data : xarray.DataArray
+        The field.
+    crs : Any
+        A cartopy CRS, anything :class:`pyproj.CRS` accepts, or None to read
+        it from the data with rioxarray.
+
+    Returns
+    -------
+    cartopy.crs.Projection
+        The projection.
+
+    Raises
+    ------
+    ValueError
+        If no CRS is given and the data carries none.
+    """
+    import cartopy.crs as ccrs  # pylint: disable=import-outside-toplevel
+    import rioxarray  # noqa: F401  pylint: disable=import-outside-toplevel,unused-import
+    from pyproj import CRS  # pylint: disable=import-outside-toplevel
+
+    if isinstance(crs, ccrs.CRS):
+        return crs
+    if crs is None:
+        crs = data.rio.crs
+    if crs is None:
+        raise ValueError(
+            "the data carries no CRS: open the store with decode_coords='all' (so spatial_ref is a coordinate), "
+            "write one with data.rio.write_crs(...), or set data_crs in the cartopy map"
+        )
+    projection = ccrs.Projection(CRS.from_user_input(crs))
+    if projection.bounds is None:
+        # A CRS without an area of use (a grid's own WKT) leaves cartopy no
+        # limits to warp or clip against; take the grid's, padded generously
+        # so a map extent a little beyond it still works.
+        x, y = data["x"].values.astype(float), data["y"].values.astype(float)
+        pad = 2.0 * max(np.ptp(x), np.ptp(y), 1.0)
+        projection.bounds = (x.min() - pad, x.max() + pad, y.min() - pad, y.max() + pad)
+        projection.threshold = pad / 500.0
+    return projection
+
+
+def _cartopy_animation(  # pylint: disable=too-many-arguments,too-many-locals
+    data: xr.DataArray,
+    images: np.ndarray,
+    spec: CartopyMap,
+    *,
+    colormap: matplotlib.colors.Colormap,
+    norm: Normalize,
+    label: str,
+    embed: bool,
+) -> Any:
+    """
+    Play blended frames on a cartopy map with matplotlib.
+
+    Parameters
+    ----------
+    data : xarray.DataArray
+        The field, on ``(time, y, x)``; gives the grid, CRS and dates.
+    images : numpy.ndarray
+        RGBA frames from :func:`blended_frames`, ``(time, y, x, 4)``.
+    spec : CartopyMap
+        The map.
+    colormap : matplotlib.colors.Colormap
+        Colormap of the colorbar.
+    norm : matplotlib.colors.Normalize
+        Normalization of the colorbar.
+    label : str
+        Colorbar label.
+    embed : bool
+        Return an HTML player with every frame embedded rather than the
+        animation.
+
+    Returns
+    -------
+    Any
+        :class:`IPython.display.HTML` when ``embed``, otherwise the
+        :class:`matplotlib.animation.FuncAnimation` (``.save("x.gif")``).
+    """
+    # pylint: disable=import-outside-toplevel
+    import cartopy.crs as ccrs
+    import matplotlib.pyplot as plt
+    from matplotlib.animation import FuncAnimation
+
+    data_crs = _data_projection(data, spec.data_crs)
+    projection = spec.projection if spec.projection is not None else data_crs
+    x, y = data["x"].values.astype(float), data["y"].values.astype(float)
+    dx, dy = abs(x[1] - x[0]) if x.size > 1 else 1.0, abs(y[1] - y[0]) if y.size > 1 else 1.0
+    # Cell edges; imshow's origin follows the row order.
+    extent = (x.min() - dx / 2, x.max() + dx / 2, y.min() - dy / 2, y.max() + dy / 2)
+    origin = "lower" if y.size < 2 or y[1] > y[0] else "upper"
+    if x.size > 1 and x[1] < x[0]:
+        images = images[:, :, ::-1]
+
+    fig = plt.figure(figsize=spec.figsize, dpi=spec.dpi, layout="constrained")
+    ax = fig.add_subplot(projection=projection)
+    if spec.extent is not None:
+        ax.set_extent(spec.extent, crs=spec.extent_crs if spec.extent_crs is not None else ccrs.PlateCarree())
+    else:
+        ax.set_extent(extent, crs=data_crs)
+    # Above the frames, which are drawn anew (and so last) every time.
+    if spec.coastlines:
+        options = spec.coastlines if isinstance(spec.coastlines, dict) else {"resolution": spec.coastlines}
+        ax.coastlines(**({"linewidth": 0.5, "zorder": 3} | options))
+    for feature in spec.features:
+        ax.add_feature(feature, zorder=3)
+    if spec.gridlines:
+        options = {"draw_labels": True, "linewidth": 0.4, "color": "0.5", "alpha": 0.7, "linestyle": "--", "zorder": 4}
+        ax.gridlines(**(options | (spec.gridlines if isinstance(spec.gridlines, dict) else {})))
+    fig.colorbar(matplotlib.cm.ScalarMappable(norm=norm, cmap=colormap), ax=ax, shrink=0.8, label=label)
+
+    dates = [
+        np.datetime_as_string(t, unit="D") if np.issubdtype(np.asarray(t).dtype, np.datetime64) else str(t)
+        for t in data["time"].values
+    ]
+    shown: list[Any] = []
+
+    def draw(i: int) -> list[Any]:
+        """
+        Draw frame ``i``.
+
+        Parameters
+        ----------
+        i : int
+            Frame number.
+
+        Returns
+        -------
+        list
+            The artists drawn.
+        """
+        for artist in shown:
+            artist.remove()
+        shown.clear()
+        shown.append(
+            ax.imshow(
+                images[i],
+                origin=origin,
+                extent=extent,
+                transform=data_crs,
+                interpolation="nearest",
+                regrid_shape=spec.regrid_shape,
+                zorder=0,
+            )
+        )
+        ax.set_title(dates[i])
+        return shown
+
+    animation = FuncAnimation(fig, draw, frames=len(dates), interval=spec.interval)
+    if not embed:
+        return animation
+    from IPython.display import HTML  # pylint: disable=import-outside-toplevel
+
+    html = HTML(animation.to_jshtml())
+    plt.close(fig)
+    return html
+
+
 def blended_animation(
     data: xr.DataArray,
     surface: xr.DataArray,
@@ -235,6 +489,7 @@ def blended_animation(
     label: str | None = None,
     frame_width: int = 500,
     embed: bool = True,
+    cartopy: CartopyMap | dict | Any | None = None,
     **shading: Any,
 ) -> Any:
     """
@@ -266,7 +521,13 @@ def blended_animation(
     embed : bool, default True
         Return every frame embedded in the output, which plays in a notebook
         without a live connection to the kernel and keeps playing in a saved
-        notebook. False returns the live :mod:`panel` object instead.
+        notebook. False returns the live :mod:`panel` object instead (with
+        ``cartopy``, the matplotlib animation).
+    cartopy : CartopyMap or dict or cartopy.crs.Projection or None, optional
+        Draw the frames on a cartopy map with matplotlib instead of with
+        holoviews: a :class:`CartopyMap` (projection, extent, gridlines,
+        coastlines, ...), a dict of its fields, or just the projection.
+        ``frame_width`` is then ignored; set ``figsize``/``dpi`` in the map.
     **shading : Any
         Passed to :func:`hillshade` (``azdeg``, ``altdeg``, ``vert_exag``).
 
@@ -274,18 +535,25 @@ def blended_animation(
     -------
     Any
         The embedded animation to display, or the :mod:`panel` object when
-        ``embed`` is False.
+        ``embed`` is False; with ``cartopy``, an HTML player or the
+        :class:`matplotlib.animation.FuncAnimation`.
 
     Examples
     --------
     >>> blended_animation(ds.velsurf_mag, ds.usurf, cmap="cmg.speed", clim=(0, 10000))  # doctest: +SKIP
     >>> blended_animation(ds.plume_basal_melt_rate, ds.usurf, cmap="cmc.davos_r", clim=(0, 500))  # doctest: +SKIP
-    """
-    # Optional, notebook-only dependencies: importing them here keeps the module usable without them.
-    import holoviews as hv  # pylint: disable=import-outside-toplevel
-    import panel as pn  # pylint: disable=import-outside-toplevel
 
-    hv.extension("bokeh")
+    On a cartopy map turned to -135° with coastlines (open the store with
+    ``decode_coords="all"`` so the data carries its CRS):
+
+    >>> import cartopy.crs as ccrs  # doctest: +SKIP
+    >>> view = CartopyMap(
+    ...     projection=ccrs.Stereographic(central_longitude=-135, central_latitude=60),
+    ...     extent=(-140, -130, 58, 61),
+    ...     coastlines="10m",
+    ... )  # doctest: +SKIP
+    >>> blended_animation(ds.snow_depth, ds.orography, cmap="cmc.oslo_r", cartopy=view)  # doctest: +SKIP
+    """
     if clim is None:
         finite = data.values[np.isfinite(data.values)]
         if log:
@@ -296,7 +564,23 @@ def blended_animation(
         label = f"{data.name} ({units})" if units else str(data.name)
     colormap = resolve_cmap(cmap).with_extremes(bad=(0.0, 0.0, 0.0, 0.0))
     images = blended_frames(data, hillshade(surface, **shading), cmap=colormap, clim=clim, log=log)
+    if cartopy is not None:
+        norm = LogNorm(*clim) if log else Normalize(*clim)
+        return _cartopy_animation(
+            data.transpose("time", "y", "x"),
+            images,
+            _cartopy_map(cartopy),
+            colormap=colormap,
+            norm=norm,
+            label=label,
+            embed=embed,
+        )
 
+    # Optional, notebook-only dependencies: importing them here keeps the module usable without them.
+    import holoviews as hv  # pylint: disable=import-outside-toplevel
+    import panel as pn  # pylint: disable=import-outside-toplevel
+
+    hv.extension("bokeh")
     x, y = data["x"].values, data["y"].values
     # An RGB image has no colorbar; an invisible image of the field carries it.
     colorbar = hv.Image((x, y, data.isel(time=0).transpose("y", "x").values), kdims=["x", "y"]).opts(

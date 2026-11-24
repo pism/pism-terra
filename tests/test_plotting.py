@@ -26,7 +26,7 @@ import pandas as pd
 import pytest
 import xarray as xr
 
-from pism_terra.plotting import blended_animation, blended_frames, hillshade
+from pism_terra.plotting import CartopyMap, blended_animation, blended_frames, hillshade
 
 
 def ramp(y_ascending: bool, n_time: int = 3) -> xr.DataArray:
@@ -139,3 +139,59 @@ def test_blended_animation_titles_every_frame_with_its_date():
     keys = [k[0] if isinstance(k, tuple) else k for k in animation.keys()]
     assert keys == ["1990-01-16", "1990-02-16", "1990-03-16", "1990-03-16 "]
     assert animation["1990-02-16"].opts.get().kwargs["title"] == "1990-02-16"
+
+
+def test_blended_animation_on_a_cartopy_map():
+    """
+    Draw one frame per time step on a turned cartopy map, titled with its date.
+    """
+    ccrs = pytest.importorskip("cartopy.crs")
+    pytest.importorskip("rioxarray")
+    # A small grid in UTM zone 8 N (south-east Alaska), as rioxarray records it.
+    surface = ramp(True).assign_coords(x=lambda d: d.x + 500_000.0, y=lambda d: d.y + 6_600_000.0)
+    surface = surface.rio.write_crs("EPSG:32608")
+    data = xr.full_like(surface, 5.0).rename("snow_depth").assign_attrs(units="m")
+    view = CartopyMap(
+        projection=ccrs.Stereographic(central_longitude=-135, central_latitude=60), gridlines={"color": "k"}
+    )
+
+    animation = blended_animation(data, surface, clim=(0.0, 10.0), cartopy=view, embed=False)
+
+    ax = animation._fig.axes[0]  # pylint: disable=protected-access
+    assert isinstance(ax.projection, ccrs.Stereographic)
+    titles = []
+    for i in range(3):
+        animation._func(i)  # pylint: disable=protected-access
+        titles.append(ax.get_title())
+        assert len(ax.images) == 1
+    assert titles == ["1990-01-16", "1990-02-16", "1990-03-16"]
+
+
+def test_blended_animation_takes_a_dict_or_a_projection_for_the_map():
+    """
+    Accept the map as a dict of its fields or as a bare projection; refuse anything else.
+    """
+    ccrs = pytest.importorskip("cartopy.crs")
+    surface = ramp(True)
+    data = xr.full_like(surface, 5.0).rename("snow_depth")
+    utm = ccrs.UTM(8)
+
+    from_dict = blended_animation(data, surface, clim=(0.0, 10.0), cartopy={"data_crs": utm}, embed=False)
+    assert from_dict._fig.axes[0].projection == utm  # pylint: disable=protected-access
+    with pytest.raises(TypeError, match="unknown cartopy map options"):
+        blended_animation(data, surface, cartopy={"rotation": 30}, embed=False)
+    with pytest.raises(TypeError, match="must be a CartopyMap"):
+        blended_animation(data, surface, cartopy="stereographic", embed=False)
+
+
+def test_blended_animation_needs_to_know_the_data_crs():
+    """
+    Explain how to give the CRS when the data carries none.
+    """
+    ccrs = pytest.importorskip("cartopy.crs")
+    pytest.importorskip("rioxarray")
+    surface = ramp(True)
+    data = xr.full_like(surface, 5.0).rename("snow_depth")
+
+    with pytest.raises(ValueError, match="decode_coords='all'"):
+        blended_animation(data, surface, cartopy=ccrs.Stereographic(), embed=False)
