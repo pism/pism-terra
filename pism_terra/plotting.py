@@ -268,6 +268,12 @@ class CartopyMap:  # pylint: disable=too-many-instance-attributes
         when it differs from the data's.
     interval : int, default 200
         Milliseconds per frame.
+    embed_limit : float or None, optional
+        Largest embedded player, MB; matplotlib drops the frames beyond it.
+        No limit when None.
+    frame_format : str, default "png"
+        Image format of the embedded frames: ``"png"``, or ``"jpeg"`` for a
+        player several times smaller.
     """
 
     projection: Any = None
@@ -281,6 +287,8 @@ class CartopyMap:  # pylint: disable=too-many-instance-attributes
     dpi: int = 100
     regrid_shape: int = 750
     interval: int = 200
+    embed_limit: float | None = None
+    frame_format: str = "png"
 
 
 def _cartopy_map(spec: Any) -> CartopyMap:
@@ -474,7 +482,10 @@ def _cartopy_animation(  # pylint: disable=too-many-arguments,too-many-locals
         return animation
     from IPython.display import HTML  # pylint: disable=import-outside-toplevel
 
-    html = HTML(animation.to_jshtml())
+    # matplotlib otherwise stops embedding at 20 MB and drops the rest.
+    limit = spec.embed_limit if spec.embed_limit is not None else 1e30
+    with matplotlib.rc_context({"animation.embed_limit": limit, "animation.frame_format": spec.frame_format}):
+        html = HTML(animation.to_jshtml())
     plt.close(fig)
     return html
 

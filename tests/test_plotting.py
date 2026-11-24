@@ -167,6 +167,30 @@ def test_blended_animation_on_a_cartopy_map():
     assert titles == ["1990-01-16", "1990-02-16", "1990-03-16"]
 
 
+def test_embedded_cartopy_player_keeps_every_frame(monkeypatch):
+    """
+    Embed all frames past matplotlib's embed limit, in the frame format asked for.
+
+    Parameters
+    ----------
+    monkeypatch : pytest.MonkeyPatch
+        Sets a tiny global embed limit for the test.
+    """
+    ccrs = pytest.importorskip("cartopy.crs")
+    pytest.importorskip("IPython")
+    import matplotlib  # pylint: disable=import-outside-toplevel
+
+    # A limit this small would drop every frame but the first.
+    monkeypatch.setitem(matplotlib.rcParams, "animation.embed_limit", 1e-6)
+    surface = ramp(True)
+    data = xr.full_like(surface, 5.0).rename("snow_depth")
+
+    html = blended_animation(data, surface, clim=(0.0, 10.0), cartopy={"data_crs": ccrs.UTM(8), "frame_format": "jpeg"})
+
+    assert html.data.count("data:image/jpeg;base64") == data.sizes["time"]
+    assert matplotlib.rcParams["animation.embed_limit"] == 1e-6
+
+
 def test_blended_animation_takes_a_dict_or_a_projection_for_the_map():
     """
     Accept the map as a dict of its fields or as a bare projection; refuse anything else.
