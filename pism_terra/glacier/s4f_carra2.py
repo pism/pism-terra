@@ -1255,6 +1255,7 @@ def run(
     margin_km: float = DEFAULT_MARGIN_KM,
     max_workers: int = 4,
     force_overwrite: bool = False,
+    skip_existing: bool = False,
     work_path: Path | str | None = None,
     clip_workers: int = DEFAULT_CLIP_WORKERS,
 ) -> Path:
@@ -1277,6 +1278,12 @@ def run(
         Concurrent CDS requests.
     force_overwrite : bool, optional
         Re-download and rewrite.
+    skip_existing : bool, optional
+        Rewrite an existing store, but skip the downloads already in the
+        cache: only requests and years missing from it go to CDS. This is how
+        a store picks up fields added to :data:`FIELDS` after it was written.
+        Without it (and without ``force_overwrite``) an existing store is
+        returned as is.
     work_path : Path or str or None, optional
         Scratch directory on a fast local disk. When given, every file is
         first clipped to the outline's box there (see :func:`clip_files`) and
@@ -1302,8 +1309,9 @@ def run(
     output_path = Path(output_path)
     output_path.mkdir(parents=True, exist_ok=True)
     store = output_path / f"carra2_daily_{rgi_id}.zarr"
-    if store.exists() and not force_overwrite:
+    if store.exists() and not (force_overwrite or skip_existing):
         logger.info("Using existing %s", store)
+        print(f"{store} exists; pass --skip-existing to rebuild it from the cached downloads.", flush=True)
         return store
 
     # INFO goes to the log file only (see setup_logging), and nothing else is
@@ -1397,7 +1405,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     add_ntasks_argument(
         parser, default=4, help_text="Concurrent CDS requests.", dest="max_workers", deprecated=("--max-workers",)
     )
-    parser.add_argument("--force-overwrite", action="store_true", help="Re-download and rewrite.")
+    parser.add_argument("--force-overwrite", action="store_true", help="Re-download everything and rewrite the store.")
+    parser.add_argument(
+        "--skip-existing",
+        action="store_true",
+        help="Rewrite an existing store, but skip the downloads already cached; only missing requests (e.g. newly "
+        "added fields) go to CDS. Without this or --force-overwrite an existing store is left as is.",
+    )
     parser.add_argument(
         "--work-path",
         type=Path,
@@ -1422,6 +1436,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         margin_km=args.margin_km,
         max_workers=args.max_workers,
         force_overwrite=args.force_overwrite,
+        skip_existing=args.skip_existing,
         work_path=args.work_path,
         clip_workers=args.clip_workers,
     )

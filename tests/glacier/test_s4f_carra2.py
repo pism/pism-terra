@@ -312,7 +312,7 @@ def fixture_fake_download(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> di
         file_path : Path or str, optional
             Cache file name; its stem names the request and its parent is the cache.
         force_overwrite : bool, optional
-            Ignored.
+            Recorded.
         max_workers : int, optional
             Ignored.
 
@@ -322,8 +322,15 @@ def fixture_fake_download(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> di
             One file per requested year.
         """
         name = Path(file_path).stem
-        seen[name] = {"dataset": dataset, "request": dict(request), "cache": Path(file_path).parent}
-        return [write_cds_file(tmp_path / "cds" / f"{name}_{y}.nc", int(y), name) for y in request["year"]]
+        seen[name] = {
+            "dataset": dataset,
+            "request": dict(request),
+            "cache": Path(file_path).parent,
+            "force_overwrite": force_overwrite,
+        }
+        # Like the real cache, a file already there is reused, not rewritten.
+        paths = [tmp_path / "cds" / f"{name}_{y}.nc" for y in request["year"]]
+        return [p if p.exists() else write_cds_file(p, int(y), name) for p, y in zip(paths, request["year"])]
 
     monkeypatch.setattr(mod, "carra_download_request", fake)
     return seen
@@ -589,6 +596,44 @@ def test_run_writes_a_clipped_store_on_the_carra2_grid(tmp_path: Path, fake_down
 
     # CRS: CARRA2's, no reprojection.
     assert ds.rio.crs is not None and CRS(ds.rio.crs) == CARRA2_CRS
+
+
+def test_skip_existing_rebuilds_the_store_from_the_cache(
+    tmp_path: Path, fake_download, outline
+):  # pylint: disable=unused-argument
+    """
+    Rebuild an existing store with ``skip_existing``, without forcing a download.
+
+    A plain rerun returns the store untouched; ``skip_existing`` writes it
+    again from the cache, so a field added since lands in it, and it never
+    asks the download to overwrite what is cached.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Pytest temporary directory.
+    fake_download : dict
+        Recorded requests.
+    outline : geopandas.GeoDataFrame
+        The outline.
+    """
+    rgi_file = tmp_path / "outline.gpkg"
+    outline.to_file(rgi_file)
+    rgi_id, out = "RGI2000-v7.0-C-01-12784", tmp_path / "out"
+    store = mod.run(rgi_id, out, rgi_file=rgi_file, start=1990, end=1990)
+    # A store written before a field was added.
+    xr.open_zarr(store, consolidated=True).drop_vars("surface_runoff").load().to_zarr(
+        store, mode="w", consolidated=True
+    )
+
+    fake_download.clear()
+    assert mod.run(rgi_id, out, rgi_file=rgi_file, start=1990, end=1990) == store
+    assert not fake_download and "surface_runoff" not in xr.open_zarr(store, consolidated=True)
+
+    assert mod.run(rgi_id, out, rgi_file=rgi_file, start=1990, end=1990, skip_existing=True) == store
+    assert fake_download and not any(call["force_overwrite"] for call in fake_download.values())
+    assert "surface_runoff" in xr.open_zarr(store, consolidated=True)
+    assert not store.with_name(store.name + ".partial").exists()
 
 
 def test_run_with_a_work_path_writes_the_same_store(
