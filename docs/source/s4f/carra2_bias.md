@@ -25,6 +25,29 @@ are extrapolated, not air. The fit uses every level above the terrain plus
 `--below` levels under it (one by default). With only one level above the
 terrain, a high site could not be fitted otherwise.
 
+The animations build this up step by step for a typical summer day: the
+terrain, the 2 m air temperature on it, the levels, and the fit carried down
+to the terrain. On the left is a cell on glacier, on the right one off glacier,
+both at 1000 m.
+
+::::{grid} 1 2 2 2
+:gutter: 2
+
+:::{grid-item}
+```{image} ../_static/s4f/carra2_bias_animation.gif
+:alt: Animation for an on-glacier cell: CARRA2 terrain, then the 2 m air temperature, then the pressure-level temperatures, then the straight-line fit through the levels carried down to the terrain, with a bias of +5.7 K between the fit and the 2 m temperature.
+:width: 100%
+```
+:::
+
+:::{grid-item}
+```{image} ../_static/s4f/carra2_bias_animation_off_glacier.gif
+:alt: Animation for an off-glacier cell: CARRA2 terrain, then the 2 m air temperature, then the pressure-level temperatures, then the straight-line fit through the levels carried down to the terrain, with a bias of +0.7 K between the fit and the 2 m temperature.
+:width: 100%
+```
+:::
+::::
+
 The figure below shows the fit for two CARRA2 cells on S4F target 01. Both
 sit on 1000 m terrain; one is on glacier and one is off. The top two rows show
 a typical summer day and a typical winter day for each cell, picked as the day
@@ -155,3 +178,18 @@ Use `--elevation` to choose the terrain height of the two cells, and
 `--cells on` or `--cells off` for a single column. `--x`/`--y` picks one
 particular cell, `--summer-day`/`--winter-day` fix the dates shown, and
 `--below` matches the bias tool's option.
+
+The animation is made by
+{download}`docs/make_data/carra2_bias_animation.py <../../make_data/carra2_bias_animation.py>`,
+which takes the same options for a single cell (`--cell on|off`,
+`--season summer|winter`, `--day`):
+
+```bash
+python docs/make_data/carra2_bias_animation.py \
+    --outlines glacier_s4f_input/s4f_g.gpkg --elevation 1000 \
+    -o docs/source/_static/s4f/carra2_bias_animation.gif \
+    ~/storstrommen/terra/s4f_carra2_3d/carra2_daily_S4F_target_01.zarr
+```
+
+Add `--cell off` and write `carra2_bias_animation_off_glacier.gif` for the
+off-glacier one.
