@@ -87,7 +87,7 @@ ulimit -l unlimited || true
 ulimit -s unlimited || true
 ulimit
 
-source activate pism-terra
+export PATH=/nobackup/$USER/conda/envs/pism-terra/bin:$PATH
 
 {% if output_dirs %}
 # Output directories. A run staged through S3 arrives without them (a bucket
