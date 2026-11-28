@@ -1694,7 +1694,6 @@ def _run(*, kind: str) -> None:
     input_path = paths["input"]
     output_path = paths["output"]
 
-
     # Remote (s3:// or https://) project files are downloaded first: handed to
     # ``Path`` as they are, an S3 URI collapses to ``s3:/bucket/...`` and is
     # then looked up on the local disk. As in the glacier runner, a copy of
@@ -1705,8 +1704,10 @@ def _run(*, kind: str) -> None:
         if options.pism_config_cdl
         else None
     )
-    template_file = snapshot_project_file(file_localizer(options.TEMPLATE_FILE, paths['templates']), paths['templates'])
-    uq_file = snapshot_project_file(file_localizer(options.UQ_FILE, paths['uq']), paths['uq']) if options.UQ_FILE else None
+    template_file = snapshot_project_file(file_localizer(options.TEMPLATE_FILE, paths["templates"]), paths["templates"])
+    uq_file = (
+        snapshot_project_file(file_localizer(options.UQ_FILE, paths["uq"]), paths["uq"]) if options.UQ_FILE else None
+    )
 
     # Applied before as_params(): the campaign dict is a plain snapshot, so a
     # later assignment would not reach the value stage() actually reads. Only

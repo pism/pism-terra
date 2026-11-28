@@ -28,10 +28,12 @@ def main():
         choices=pism_processes,
         help="Select the console_script entrypoint to use",  # as specified in `pyproject.toml`
     )
-    process_builder = parser.add_argument_group('PISM run selector', 'Select a matching PISM process using the run domain and direction.')
+    process_builder = parser.add_argument_group(
+        "PISM run selector", "Select a matching PISM process using the run domain and direction."
+    )
     process_builder.add_argument("++domain")
     process_builder.add_argument("++direction")
-
+    process_builder.add_argument("++run_name")
 
     args, unknowns = parser.parse_known_args()
 
@@ -40,17 +42,17 @@ def main():
 
     # Exclusive or
     if (_has_process and _has_domain_direction) or (not _has_process and not _has_domain_direction):
-        parser.error('Either ++process OR both ++domain and ++direction must be provided.')
+        parser.error("Either ++process OR both ++domain and ++direction must be provided.")
 
     # partial input
     if not _has_domain_direction and (args.domain is not None or args.direction is not None):
-        parser.error('Either ++domain or ++direction must be provided together.')
+        parser.error("Either ++domain or ++direction must be provided together.")
 
     if not _has_process:
-        args.process = f'pism-{args.domain}-run-{args.direction}'
+        args.process = f"pism-{args.domain}-run-{args.direction}"
 
     if args.process not in pism_processes:
-        parser.error(f' argument ++process invalid choice: {args.process} (choose from {pism_processes})')
+        parser.error(f" argument ++process invalid choice: {args.process} (choose from {pism_processes})")
 
     # Hand off credentials to ecmwf-datastores-client. It accepts either env
     # vars (ECMWF_DATASTORES_URL / ECMWF_DATASTORES_KEY) or ~/.ecmwfdatastoresrc.
@@ -69,7 +71,15 @@ def main():
 
     (process_entry_point,) = {process for process in eps if process.name == args.process}
 
-    sys.argv = [args.process, *unknowns]
+    # FIXME: This shouldn't be needed; need to reworks run + execute CLI
+    if args.process.startswith("pism-glaciers-"):
+        sys.argv = [args.process, args.run_name, *unknowns]
+    elif args.process.startswith("pism-execute"):
+        sys.argv = [args.process, *unknowns, "--run-name", args.run_name]
+    else:
+        warnings.warn(f"{args.process} doesn't support a run-name argument; ignoring")
+        sys.argv = [args.process, *unknowns]
+
     sys.exit(process_entry_point.load()())
 
 

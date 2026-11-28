@@ -26,7 +26,6 @@ from argparse import ArgumentDefaultsHelpFormatter, ArgumentParser
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from pathlib import Path
 
-
 import pandas as pd
 import xarray as xr
 from pyfiglet import Figlet
@@ -469,8 +468,9 @@ def stage(
         - ``"projection_end_year"`` : int
             Last (inclusive) year of the projection forcing file
             (differs per pathway — 2100 for ssp370, 2300 for ssp126/585).
-    path : str or pathlib.Path, default ``"input_files"``
-        Output directory. Created if missing. All staged artifacts are written here.
+    paths : dict[str, pathlib.Path]
+        Dictionary of local directory structure expected containing an output path
+        item (see :func:`ensure_local_structure`).
     force_overwrite : bool, default ``False``
         If ``True``, downstream helpers may regenerate intermediate/final artifacts
         even if cache files exist.

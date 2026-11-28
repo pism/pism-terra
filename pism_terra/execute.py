@@ -241,9 +241,9 @@ def _nullable_string(argument_string: str) -> str | None:
     return argument_string
 
 
-def _null2empty_str(argument_string: str) -> str:
+def _null2empty_str(argument_string: str) -> str:  # numpydoc ignore=GL08
     s = _nullable_string(argument_string)
-    return '' if s is None else s
+    return "" if s is None else s
 
 
 def main():
@@ -263,22 +263,19 @@ def main():
         "--bucket-prefix",
         default="",
     )
+    parser.add_argument("--domain", help="The PISM TERRA domain you're simulating.", default="ismip7-greenland")
     parser.add_argument(
-        '--domain',
-        help="The PISM TERRA domain you're simulating.",
-        default="ismip7-greenland"
-    )
-    parser.add_argument(
-        '--run-name',
+        "--run-name",
         help="The name of the PISM-TERA run. This may be and RGI ID for glacier runs, an ice sheet, or any arbitrary string.",
+        type=_null2empty_str,
         default="",
     )
     parser.add_argument(
         "RUN_SCRIPT",
         help="S3 URL or local path to the PISM run script to execute. If an S3 URI is provided, "
-             "execute assumes a structure like `s3://{some-bucket}/{some-prefix}/[run_name/]run_scripts/*.sh`"
-             "All files under `s3://{some-bucket}/{some-prefix}/` will be downloaded to the local "
-             "work directory before executing the run script.",
+        "execute assumes a structure like `s3://{some-bucket}/{some-prefix}/[run_name/]run_scripts/*.sh`"
+        "All files under `s3://{some-bucket}/{some-prefix}/` will be downloaded to the local "
+        "work directory before executing the run script.",
     )
 
     args = parser.parse_args()
@@ -286,8 +283,10 @@ def main():
     work_dir = Path.cwd() / "work"
     work_dir.mkdir(parents=True, exist_ok=True)
 
-    if args.RUN_SCRIPT.startswith('s3://'):
-        staging_bucket, staging_prefix, relative_script_path = determine_s3_structure(script_uri=args.RUN_SCRIPT, run_name=args.run_name)
+    if args.RUN_SCRIPT.startswith("s3://"):
+        staging_bucket, staging_prefix, relative_script_path = determine_s3_structure(
+            script_uri=args.RUN_SCRIPT, run_name=args.run_name
+        )
         s3_to_local(staging_bucket, staging_prefix, work_dir)
         local_run_script = work_dir / relative_script_path
     else:
@@ -295,14 +294,14 @@ def main():
 
     assert local_run_script.exists()
 
-    if args.domain == 'ismip7-greenland':
+    if args.domain == "ismip7-greenland":
         counter = local_run_script.stem.split("_")[-1]
     else:
         counter = None
 
     paths = ensure_local_structure(work_dir / args.run_name, counter=counter)
 
-    log_file = paths['logs'] / PROGRESS_NAME
+    log_file = paths["logs"] / PROGRESS_NAME
     # The upload runs whether the script succeeded or not: a run that failed
     # at its last step has hours of PISM output worth keeping, and the log
     # that says what went wrong. The failure is re-raised afterward so that
