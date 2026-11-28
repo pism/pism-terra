@@ -22,26 +22,21 @@ Staging.
 """
 
 import re
-import time
 from argparse import ArgumentDefaultsHelpFormatter, ArgumentParser
-from collections.abc import Mapping
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import Callable
 
-import cf_xarray
-import geopandas as gpd
+
 import pandas as pd
-import rioxarray
 import xarray as xr
 from pyfiglet import Figlet
-from shapely.geometry import Polygon
 from tqdm.auto import tqdm
 
 from pism_terra.aws import download_from_s3, list_s3_keys, local_to_s3, s3_key_exists
 from pism_terra.config import load_config, version_tag
 from pism_terra.ismip7.greenland.observations import place_files, prepare_observations
-from pism_terra.workflow import check_dataset_fully, check_xr_fully, check_xr_lazy
+from pism_terra.structure import ensure_local_structure
+from pism_terra.workflow import check_xr_fully, check_xr_lazy
 
 xr.set_options(keep_attrs=True)
 
@@ -420,7 +415,7 @@ def place_outline(config: dict, input_dir: Path | str, path: Path | str) -> list
 
 def stage(
     config: dict,
-    path: str | Path = "input_files",
+    paths: dict[str, Path],
     force_overwrite: bool = False,
     include_projection: bool = True,
     data_path: str | Path | None = None,
@@ -514,13 +509,11 @@ def stage(
     print("-" * 120)
     print("")
 
-    # Outputs dir
-    path = Path(path)
-    path.mkdir(parents=True, exist_ok=True)
+    path = paths["work"]
 
     # Input data goes to a shared ``data_path`` when given (so several experiment
     # output dirs can reuse one staged copy), otherwise to ``<output-path>/input``.
-    input_path = Path(data_path) if data_path is not None else path / Path("input")
+    input_path = paths["input"]
     if force_overwrite:
         input_path.unlink(missing_ok=True)
     input_path.mkdir(parents=True, exist_ok=True)
@@ -811,28 +804,29 @@ def main():
     )
 
     options, unknown = parser.parse_known_args()
-    path = options.output_path
-    data_path = options.data_path
-    config_file = options.CONFIG_FILE[0]
+
     force_overwrite = options.force_overwrite
 
+    config_file = options.CONFIG_FILE[0]
     cfg = load_config(config_file)
+
+    counter = cfg.run_info.counter
+    paths = ensure_local_structure(work_dir=options.output_path, input_dir=options.data_path, counter=counter)
+    path = paths["work"]
+    input_dir = paths["input"]
+
     # Applied before as_params(): the campaign dict is a plain snapshot, so a
     # later assignment would not reach the value stage() actually reads.
     if options.dataset_version is not None:
         cfg.campaign.version = options.dataset_version
     config = cfg.campaign.as_params()
 
-    path.mkdir(parents=True, exist_ok=True)
-
     is_df = stage(
         config,
-        path=path,
+        paths=paths,
         force_overwrite=force_overwrite,
-        data_path=data_path,
         resolution=options.resolution or cfg.grid.resolution,
     )
-    input_dir = Path(data_path) if data_path is not None else path / Path("input")
     is_df.to_csv(input_dir / Path("ismip7_greenland_files.csv"))
     # The observed thickness change goes beside the output like the
     # mass-balance products below, whatever --no-observations says: it is
