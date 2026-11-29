@@ -33,7 +33,7 @@ def main():
     )
     process_builder.add_argument("++domain")
     process_builder.add_argument("++direction")
-    process_builder.add_argument("++run_name")
+    process_builder.add_argument("++run-name")
 
     args, unknowns = parser.parse_known_args()
 
@@ -80,6 +80,7 @@ def main():
         warnings.warn(f"{args.process} doesn't support a run-name argument; ignoring")
         sys.argv = [args.process, *unknowns]
 
+    print(f'sys.argv:: {sys.argv}')
     sys.exit(process_entry_point.load()())
 
 
