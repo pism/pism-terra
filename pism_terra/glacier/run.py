@@ -1440,7 +1440,7 @@ def _nullable_string(argument_string: str) -> str | None:
     """
     Handle null/None CLI parameters from HyP3.
 
-    There's no way in AWS batch to selectively include parameters, so HyP3 needs
+    There's no way in AWS Batch to selectively include parameters, so HyP3 needs
     special handling for optional (nullable) API parameters. In the docker run command,
     null arguments will appear as the string `None`. This argparse type ensures all `None`
     strings are accurately represented as `None` objects in Python.
@@ -1492,7 +1492,7 @@ def _build_cli_parser(description: str, *, supports_execute: bool) -> ArgumentPa
     )
     parser.add_argument(
         "--output-path",
-        help="Base path to save all files to. Files will be saved in `f'{out_path}/{RGI_ID}/output/'`.",
+        help="Base path to save all files to. Files will be saved in `f'{output_path}/{RGI_ID}/output/'`.",
         type=str,
         default=".",
     )

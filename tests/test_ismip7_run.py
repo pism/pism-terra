@@ -53,6 +53,7 @@ from pism_terra.ismip7.greenland.run import (
 )
 from pism_terra.ismip7.greenland.stage import retreat_disabled
 from pism_terra.ismip7.naming import ISMIP7Names, member_ids, split_sample_id
+from pism_terra.structure import ensure_local_structure
 
 REPO = Path(__file__).resolve().parents[1]
 CONFIG_DIR = REPO / "pism_terra" / "config"
@@ -65,6 +66,26 @@ C004 = CONFIG_DIR / "ismip7_greenland_c004.toml"
 C005 = CONFIG_DIR / "ismip7_greenland_c005.toml"
 OUTLINE = REPO / "pism_terra" / "data" / "mouginot_basins_w_shelves.gpkg"
 C011 = CONFIG_DIR / "ismip7_greenland_c011.toml"
+
+
+def _paths(tmp_path: Path, config_file: Path) -> dict[str, Path]:
+    """
+    Build the run's directory tree in ``tmp_path``, as the run generators' ``main`` does.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Working directory (pytest fixture).
+    config_file : pathlib.Path
+        PISM configuration TOML; its ``run_info.counter`` moves the per-leg
+        directories under ``output/<counter>/``.
+
+    Returns
+    -------
+    dict of str to pathlib.Path
+        The directories, see :func:`ensure_local_structure`.
+    """
+    return ensure_local_structure(work_dir=tmp_path, counter=load_config(config_file).run_info.counter)
 
 
 def _render_inverse(tmp_path: Path, config_file: Path, **kwargs) -> str:
@@ -89,7 +110,7 @@ def _render_inverse(tmp_path: Path, config_file: Path, **kwargs) -> str:
         config_file,
         TEMPLATE_DIR / "debug-ismip7.j2",
         None,
-        path=tmp_path,
+        paths=_paths(tmp_path, config_file),
         **kwargs,
     )
     (script,) = (tmp_path / "run_scripts").glob("submit_*.sh")
@@ -411,7 +432,7 @@ def _render_forward(tmp_path: Path, config_file: Path, outline_file: Path | None
         config_file,
         TEMPLATE_DIR / "debug-ismip7.j2",
         outline_file,
-        path=tmp_path,
+        paths=_paths(tmp_path, config_file),
         **kwargs,
     )
     (script,) = (tmp_path / "run_scripts").glob("submit_*.sh")
@@ -838,7 +859,7 @@ def test_counter_ensemble_members_get_their_own_scripts(tmp_path):
             cfg,
             TEMPLATE_DIR / "debug-ismip7.j2",
             None,
-            path=tmp_path,
+            paths=_paths(tmp_path, cfg),
             sample=f"MRI-ESM2-0_uq_{draw}",
             proj_overrides={"atmosphere.given.file": "proj_climate.nc"},
         )
@@ -1672,7 +1693,7 @@ def test_ec2_template_launches_the_writer_and_splits_the_scalars(tmp_path):
     tmp_path : pathlib.Path
         Pytest-provided temporary output directory.
     """
-    _render_forward_run(C003, TEMPLATE_DIR / "ec2_ismip7.j2", None, path=tmp_path, sample="CESM2-WACCM")
+    _render_forward_run(C003, TEMPLATE_DIR / "ec2_ismip7.j2", None, paths=_paths(tmp_path, C003), sample="CESM2-WACCM")
     (script,) = (tmp_path / "run_scripts").glob("submit_*.sh")
     text = script.read_text()
     # The options are rendered over backslash-continued lines; join them back
