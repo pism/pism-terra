@@ -71,8 +71,8 @@ def main():
 
     (process_entry_point,) = {process for process in eps if process.name == args.process}
 
-    # FIXME: This shouldn't be needed; need to reworks run + execute CLI
-    if args.process.startswith("pism-glaciers-"):
+    # FIXME: This shouldn't be needed; need to reworks run + execute CLI  # pylint: disable=fixme
+    if args.process.startswith("pism-glacier-run"):
         sys.argv = [args.process, args.run_name, *unknowns]
     elif args.process.startswith("pism-execute"):
         sys.argv = [args.process, *unknowns, "--run-name", args.run_name]
