@@ -115,7 +115,8 @@ def write_cds_file(path: Path, year: int, kind: str) -> Path:
         Year of the stamps.
     kind : str
         ``"temperature"``, ``"surface_temperature"``, ``"snow"``,
-        ``"forecast"``, ``"geopotential"`` or ``"orography"``; a
+        ``"snow_water_equivalent"``, ``"snow_on_ice"``, ``"runoff"``, ``"forecast"``, ``"geopotential"``
+        or ``"orography"``; a
         ``"_extra"`` suffix on a profile gives the second level group.
 
     Returns
@@ -126,7 +127,7 @@ def write_cds_file(path: Path, year: int, kind: str) -> Path:
     lat, lon = lattice_latlon()
     days = [1] if kind == "orography" else [2, 1, 3, 3, 4]  # out of order, with a duplicate, to be cleaned up
     valid = pd.to_datetime([f"{year}-01-{d:02d} 12:00" for d in days])
-    if kind == "forecast":
+    if kind in ("forecast", "runoff"):
         # Forecast-based: the reference time is the day before the day the
         # mean describes. Stamps must follow valid_time, not time.
         time = valid.normalize() - pd.Timedelta(days=1)
@@ -215,6 +216,41 @@ def write_cds_file(path: Path, year: int, kind: str) -> Path:
             },
             coords=coords,
         )
+    elif kind == "snow_water_equivalent":
+        # Short name sd, which the snow depth also answers to; apart by request.
+        ds = xr.Dataset(
+            {
+                "sd": (
+                    ("time", "y", "x"),
+                    (100.0 * rng.random((len(time), NY, NX))).astype("float32"),
+                    {"long_name": "Snow depth water equivalent", "units": "kg m**-2", "GRIB_shortName": "sd"},
+                )
+            },
+            coords=coords,
+        )
+    elif kind == "snow_on_ice":
+        # No CF standard name: found by the UERRA short name alone.
+        ds = xr.Dataset(
+            {
+                "sitd": (
+                    ("time", "y", "x"),
+                    rng.random((len(time), NY, NX)).astype("float32"),
+                    {"long_name": "Snow on ice total depth", "units": "m", "GRIB_shortName": "sitd"},
+                )
+            },
+            coords=coords,
+        )
+    elif kind == "runoff":
+        ds = xr.Dataset(
+            {
+                "sro": (
+                    ("time", "y", "x"),
+                    rng.random((len(time), NY, NX)).astype("float32"),
+                    {"long_name": "Surface runoff", "units": "kg m**-2", "GRIB_shortName": "sro"},
+                )
+            },
+            coords=coords,
+        )
     else:
         shape = (len(time), NY, NX)
         ds = xr.Dataset(
@@ -276,7 +312,7 @@ def fixture_fake_download(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> di
         file_path : Path or str, optional
             Cache file name; its stem names the request and its parent is the cache.
         force_overwrite : bool, optional
-            Ignored.
+            Recorded.
         max_workers : int, optional
             Ignored.
 
@@ -286,8 +322,15 @@ def fixture_fake_download(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> di
             One file per requested year.
         """
         name = Path(file_path).stem
-        seen[name] = {"dataset": dataset, "request": dict(request), "cache": Path(file_path).parent}
-        return [write_cds_file(tmp_path / "cds" / f"{name}_{y}.nc", int(y), name) for y in request["year"]]
+        seen[name] = {
+            "dataset": dataset,
+            "request": dict(request),
+            "cache": Path(file_path).parent,
+            "force_overwrite": force_overwrite,
+        }
+        # Like the real cache, a file already there is reused, not rewritten.
+        paths = [tmp_path / "cds" / f"{name}_{y}.nc" for y in request["year"]]
+        return [p if p.exists() else write_cds_file(p, int(y), name) for p, y in zip(paths, request["year"])]
 
     monkeypatch.setattr(mod, "carra_download_request", fake)
     return seen
@@ -389,6 +432,9 @@ def test_requests_use_the_pan_carra_keys_and_no_area():
         "temperature_extra",
         "surface_temperature",
         "snow",
+        "snow_water_equivalent",
+        "snow_on_ice",
+        "runoff",
         "forecast",
         "geopotential",
         "geopotential_extra",
@@ -418,6 +464,15 @@ def test_requests_use_the_pan_carra_keys_and_no_area():
     assert t2m["level_type"] == "single_levels" and t2m["product_type"] == "analysis_based"
     assert t2m["variable"] == ["2m_temperature"] and "level_location" not in t2m
     assert reqs["forecast"]["product_type"] == "forecast_based"
+    swe = reqs["snow_water_equivalent"]
+    assert swe["level_type"] == "single_levels" and swe["product_type"] == "analysis_based"
+    assert swe["variable"] == ["snow_depth_water_equivalent"]
+    sitd = reqs["snow_on_ice"]
+    assert sitd["level_type"] == "single_levels" and sitd["product_type"] == "analysis_based"
+    assert sitd["variable"] == ["snow_on_ice_total_depth"]
+    sro = reqs["runoff"]
+    assert sro["level_type"] == "single_levels" and sro["product_type"] == "forecast_based"
+    assert sro["variable"] == ["surface_runoff"]
     for r in reqs.values():
         assert r["time_aggregation"] == "daily" and r["year"] == ["1990", "1991"]
         assert r["data_format"] == "netcdf" and len(r["day"]) == 31
@@ -480,6 +535,9 @@ def test_run_writes_a_clipped_store_on_the_carra2_grid(tmp_path: Path, fake_down
         "air_temp",
         "air_temp_2m",
         "snow_depth",
+        "snow_depth_water_equivalent",
+        "snow_on_ice_total_depth",
+        "surface_runoff",
         "precipitation",
         "surface_net_solar_radiation",
         "surface_solar_radiation_downwards",
@@ -501,6 +559,8 @@ def test_run_writes_a_clipped_store_on_the_carra2_grid(tmp_path: Path, fake_down
     assert ds["pressure_level"].attrs["positive"] == "down" and ds["pressure_level"].attrs["units"] == "hPa"
     assert ds["air_temp"].dims == ("time", "pressure_level", "y", "x")
     assert ds["snow_depth"].dims == ("time", "y", "x")
+    for name in ("snow_depth_water_equivalent", "snow_on_ice_total_depth", "surface_runoff"):
+        assert ds[name].dims == ("time", "y", "x") and not ds[name].isnull().all(("y", "x")).any()
     # The 2 m temperature is single level, apart from the profile's air_temp.
     assert ds["air_temp_2m"].dims == ("time", "y", "x") and ds["air_temp_2m"].attrs["units"] == "K"
     assert not ds["air_temp_2m"].isnull().all(("y", "x")).any()
@@ -536,6 +596,44 @@ def test_run_writes_a_clipped_store_on_the_carra2_grid(tmp_path: Path, fake_down
 
     # CRS: CARRA2's, no reprojection.
     assert ds.rio.crs is not None and CRS(ds.rio.crs) == CARRA2_CRS
+
+
+def test_skip_existing_rebuilds_the_store_from_the_cache(
+    tmp_path: Path, fake_download, outline
+):  # pylint: disable=unused-argument
+    """
+    Rebuild an existing store with ``skip_existing``, without forcing a download.
+
+    A plain rerun returns the store untouched; ``skip_existing`` writes it
+    again from the cache, so a field added since lands in it, and it never
+    asks the download to overwrite what is cached.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Pytest temporary directory.
+    fake_download : dict
+        Recorded requests.
+    outline : geopandas.GeoDataFrame
+        The outline.
+    """
+    rgi_file = tmp_path / "outline.gpkg"
+    outline.to_file(rgi_file)
+    rgi_id, out = "RGI2000-v7.0-C-01-12784", tmp_path / "out"
+    store = mod.run(rgi_id, out, rgi_file=rgi_file, start=1990, end=1990)
+    # A store written before a field was added.
+    xr.open_zarr(store, consolidated=True).drop_vars("surface_runoff").load().to_zarr(
+        store, mode="w", consolidated=True
+    )
+
+    fake_download.clear()
+    assert mod.run(rgi_id, out, rgi_file=rgi_file, start=1990, end=1990) == store
+    assert not fake_download and "surface_runoff" not in xr.open_zarr(store, consolidated=True)
+
+    assert mod.run(rgi_id, out, rgi_file=rgi_file, start=1990, end=1990, skip_existing=True) == store
+    assert fake_download and not any(call["force_overwrite"] for call in fake_download.values())
+    assert "surface_runoff" in xr.open_zarr(store, consolidated=True)
+    assert not store.with_name(store.name + ".partial").exists()
 
 
 def test_run_with_a_work_path_writes_the_same_store(
@@ -603,6 +701,7 @@ def test_forecast_fields_are_stamped_by_valid_time(
     # them with the analysis fields would have produced a 1989-12-31 record
     # with NaN temperature.
     assert not ds["precipitation"].isnull().all(("y", "x")).any()
+    assert not ds["surface_runoff"].isnull().all(("y", "x")).any()
     assert not ds["air_temp"].isnull().all(("pressure_level", "y", "x")).any()
 
 

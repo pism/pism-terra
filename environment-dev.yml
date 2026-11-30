@@ -91,6 +91,7 @@ dependencies:
   - bokeh
   - cartopy
   - ffmpeg
+  - holoviews
   - hyp3_sdk
   - jupyter
   - jupyter-server-proxy

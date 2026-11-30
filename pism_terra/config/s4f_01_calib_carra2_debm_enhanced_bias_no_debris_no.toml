@@ -55,12 +55,12 @@ velocity = "none"
 'output.compression_level'= 2
 'output.format' = "netcdf4_serial"
 'output.scalar.times' = "daily"
-'output.size' = "medium"
+'output.size' = "none"
 'output.sizes.medium' = "sftgif,velsurf_mag,mask,usurf"
 'output.spatial.file' = "none"
 'output.spatial.stop_missing' = 'no'
 'output.spatial.times' = "weekly"
-'output.spatial.vars' = "effective_air_temp,effective_precipitation,usurf,pdd_fluxes,thk,ice_mass"
+'output.spatial.vars' = "climatic_mass_balance,mask,usurf,pdd_fluxes,mass_fluxes,ice_mass,debm_insolation_driven_melt_flux,debm_temperature_driven_melt_flux,debm_offset_melt_flux,snow_depth,surface_albedo,insolation,thk"
 
 [grid]
 
@@ -135,7 +135,7 @@ model = 'none'
 
 [surface]
 
-model = "pdd_debris_thickness"
+model = "debm_enhanced"
 
 [surface.options.pdd]
 
@@ -241,6 +241,39 @@ model = "pdd_debris_thickness"
 'surface.debm_simple.std_dev.value' = 1.0
 'surface.models' = "debm_simple"
 
+[surface.options.debm_enhanced_debris_thickness]
+
+'surface.debm_simple.air_temp_all_precip_as_rain' = 274.2
+'surface.debm_simple.air_temp_all_precip_as_snow' = 271.5
+'surface.debm_simple.albedo_input.file' = "none"
+'surface.debm_simple.albedo_input.periodic' = "yes"
+'surface.debm_simple.c1' = 29
+'surface.debm_simple.c2' = -93
+'surface.debm_simple.insolation_model' = "terrain_shaded"
+'surface.debm_simple.interpret_precip_as_snow' = "no"
+'surface.debm_simple.refreeze' = 0.6
+'surface.debm_simple.refreeze_ice_melt' = "no"
+'surface.debm_simple.std_dev.value' = 1.0
+'surface.debris.thickness.file' = "none"
+'surface.models' = "debm_simple"
+
+[surface.options.debm_enhanced_debris_scaling]
+
+'surface.debm_simple.air_temp_all_precip_as_rain' = 274.2
+'surface.debm_simple.air_temp_all_precip_as_snow' = 271.5
+'surface.debm_simple.albedo_input.file' = "none"
+'surface.debm_simple.albedo_input.periodic' = "yes"
+'surface.debm_simple.c1' = 29
+'surface.debm_simple.c2' = -93
+'surface.debm_simple.insolation_model' = "terrain_shaded"
+'surface.debm_simple.interpret_precip_as_snow' = "no"
+'surface.debm_simple.refreeze' = 0.6
+'surface.debm_simple.refreeze_ice_melt' = "no"
+'surface.debm_simple.std_dev.value' = 1.0
+'surface.debris.ice_melt_scaling.file' = "none"
+'surface.debris.thickness.file' = ""
+'surface.models' = "debm_simple"
+
 [surface.options.debm_enhanced_forcing]
 
 'surface.debm_simple.air_temp_all_precip_as_rain' = 274.2
@@ -266,13 +299,13 @@ model = "pdd_debris_thickness"
 
 [atmosphere]
 
-model = "given_carra2bias"
+model = "given"
 
 [atmosphere.options.given]
 
 'atmosphere.elevation_change.file' = "none"
 'atmosphere.elevation_change.periodic' = "yes"
-'atmosphere.elevation_change.temperature_lapse_rate' = 6.0
+'atmosphere.elevation_change.temperature_lapse_rate' = 6.5
 'atmosphere.given.file' = "none"
 'atmosphere.given.periodic' = "yes"
 'atmosphere.models' = "given,elevation_change"
@@ -290,7 +323,7 @@ model = "given_carra2bias"
 'atmosphere.carra2_bias.z_min' = 625
 'atmosphere.elevation_change.file' = "none"
 'atmosphere.elevation_change.periodic' = "yes"
-'atmosphere.elevation_change.temperature_lapse_rate' = 6.0
+'atmosphere.elevation_change.temperature_lapse_rate' = 6.5
 'atmosphere.given.file' = "none"
 'atmosphere.given.periodic' = "yes"
 'atmosphere.models' = "given,elevation_change,carra2_bias"

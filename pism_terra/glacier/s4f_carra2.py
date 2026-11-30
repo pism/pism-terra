@@ -21,8 +21,9 @@ Daily CARRA2 forcing for one RGI7 glacier complex, on CARRA2's own grid.
 ``pism-s4f-carra2`` takes an RGI7 id, finds the outline, and downloads the
 daily CARRA2 means (CDS dataset ``reanalysis-pan-carra-means``) over the
 outline's bounding box: air temperature and geopotential on the twelve
-pressure levels from 1000 to 500 hPa, the 2 m air temperature, snow depth, total precipitation, and the net
-and downward surface shortwave radiation. The geopotential is converted to the geometric height
+pressure levels from 1000 to 500 hPa, the 2 m air temperature, snow depth, snow depth water
+equivalent, snow-on-ice total depth, total precipitation, surface runoff, and the net and downward
+surface shortwave radiation. The geopotential is converted to the geometric height
 of each pressure level the way :mod:`pism_terra.glacier.climate` converts
 ERA5's geopotential, so a temperature profile can be read at a site's
 elevation. The daily means carry no surface geopotential, so the static
@@ -183,6 +184,14 @@ FIELDS: dict[str, dict[str, Any]] = {
     # match is unambiguous within the request that fetches it.
     "air_temp_2m": {"standard_name": "air_temperature", "short": ("t2m", "2t", "2m_temperature")},
     "snow_depth": {"standard_name": "lwe_thickness_of_surface_snow_amount", "short": ("sde", "sd", "snow_depth")},
+    # Its own request, so ``sd`` here cannot be confused with the snow depth.
+    "snow_depth_water_equivalent": {
+        "standard_name": "surface_snow_amount",
+        "short": ("sd", "swe", "snow_depth_water_equivalent"),
+    },
+    # No CF standard name; ecCodes calls it ``sitd`` (UERRA/CARRA local table).
+    "snow_on_ice_total_depth": {"standard_name": None, "short": ("sitd", "snow_on_ice_total_depth")},
+    "surface_runoff": {"standard_name": "surface_runoff_amount", "short": ("sro", "surfro", "surface_runoff")},
     "precipitation": {"standard_name": "precipitation_amount", "short": ("tp", "total_precipitation")},
     "surface_net_solar_radiation": {
         "standard_name": "surface_net_downward_shortwave_flux",
@@ -335,14 +344,15 @@ def build_requests(years: Iterable[int]) -> dict[str, dict[str, Any]]:
 
     Analysis-based and forecast-based fields cannot share a request, and
     pressure-level fields cannot share one with single-level fields, so
-    three requests it is -- plus a fourth for the geopotential on the same
-    pressure levels and a fifth for the 2 m temperature, each kept apart
-    from the request it could have joined so that a cache downloaded before
-    it was added stays valid, and a sixth to :data:`OROGRAPHY_DATASET` for
-    the static orography at a single analysis time (the first day of the
-    first year at 00:00; the field does not change). Temperature and
-    geopotential are each split over two requests by
-    :data:`LEVEL_REQUESTS`, ``<name>`` and ``<name>_extra``, for the same
+    three requests it is. Fields added later -- the geopotential on the same
+    pressure levels, the 2 m temperature, the snow depth water equivalent,
+    the snow-on-ice total depth and the surface runoff -- each get a request of their own rather than join
+    the one they could share, so that a cache downloaded before they were
+    added stays valid. One more goes to :data:`OROGRAPHY_DATASET` for the
+    static orography at a single analysis time (the first day of the first
+    year at 00:00; the field does not change). Temperature and geopotential
+    are each split over two requests by :data:`LEVEL_REQUESTS`, ``<name>``
+    and ``<name>_extra``, for the same
     reason. The pressure levels go under ``level_location``: that is the
     key the pan-CARRA form uses, not ``pressure_level``. No ``area``: CDS
     ignores it for this dataset (the full grid comes back either way) and
@@ -390,6 +400,24 @@ def build_requests(years: Iterable[int]) -> dict[str, dict[str, Any]]:
             "product_type": "analysis_based",
             "variable": ["2m_temperature"],
         },
+        "snow_water_equivalent": {
+            **base,
+            "level_type": "single_levels",
+            "product_type": "analysis_based",
+            "variable": ["snow_depth_water_equivalent"],
+        },
+        "snow_on_ice": {
+            **base,
+            "level_type": "single_levels",
+            "product_type": "analysis_based",
+            "variable": ["snow_on_ice_total_depth"],
+        },
+        "runoff": {
+            **base,
+            "level_type": "single_levels",
+            "product_type": "forecast_based",
+            "variable": ["surface_runoff"],
+        },
         "forecast": {
             **base,
             "level_type": "single_levels",
@@ -433,7 +461,7 @@ def _find(ds: xr.Dataset, name: str) -> str:
     spec = FIELDS[name]
     for var in ds.data_vars:
         attrs = ds[var].attrs
-        if attrs.get("standard_name") == spec["standard_name"]:
+        if spec["standard_name"] is not None and attrs.get("standard_name") == spec["standard_name"]:
             return str(var)
     for var in ds.data_vars:
         attrs = ds[var].attrs
@@ -902,7 +930,7 @@ def download(
     force_overwrite: bool = False,
 ) -> dict[str, list[Path]]:
     """
-    Fetch the six CDS requests.
+    Fetch the CDS requests :func:`build_requests` makes.
 
     Parameters
     ----------
@@ -946,6 +974,9 @@ REQUEST_FIELDS = {
     "geopotential_extra": ["geopotential"],
     "snow": ["snow_depth"],
     "surface_temperature": ["air_temp_2m"],
+    "snow_water_equivalent": ["snow_depth_water_equivalent"],
+    "snow_on_ice": ["snow_on_ice_total_depth"],
+    "runoff": ["surface_runoff"],
     "forecast": ["precipitation", "surface_net_solar_radiation", "surface_solar_radiation_downwards"],
     "geopotential": ["geopotential"],
     "orography": ["orography"],
@@ -1224,6 +1255,7 @@ def run(
     margin_km: float = DEFAULT_MARGIN_KM,
     max_workers: int = 4,
     force_overwrite: bool = False,
+    skip_existing: bool = False,
     work_path: Path | str | None = None,
     clip_workers: int = DEFAULT_CLIP_WORKERS,
 ) -> Path:
@@ -1246,6 +1278,12 @@ def run(
         Concurrent CDS requests.
     force_overwrite : bool, optional
         Re-download and rewrite.
+    skip_existing : bool, optional
+        Rewrite an existing store, but skip the downloads already in the
+        cache: only requests and years missing from it go to CDS. This is how
+        a store picks up fields added to :data:`FIELDS` after it was written.
+        Without it (and without ``force_overwrite``) an existing store is
+        returned as is.
     work_path : Path or str or None, optional
         Scratch directory on a fast local disk. When given, every file is
         first clipped to the outline's box there (see :func:`clip_files`) and
@@ -1271,8 +1309,9 @@ def run(
     output_path = Path(output_path)
     output_path.mkdir(parents=True, exist_ok=True)
     store = output_path / f"carra2_daily_{rgi_id}.zarr"
-    if store.exists() and not force_overwrite:
+    if store.exists() and not (force_overwrite or skip_existing):
         logger.info("Using existing %s", store)
+        print(f"{store} exists; pass --skip-existing to rebuild it from the cached downloads.", flush=True)
         return store
 
     # INFO goes to the log file only (see setup_logging), and nothing else is
@@ -1302,7 +1341,7 @@ def run(
     print(
         f"Submitting {len(build_requests([start]))} CDS requests (temperature and geopotential on "
         f"{len(PRESSURE_LEVELS)} pressure levels, two requests each; 2 m temperature; snow depth; "
-        "precipitation + radiation; and one analysis of the orography).",
+        "snow depth water equivalent; snow-on-ice total depth; surface runoff; precipitation + radiation; and one analysis of the orography).",
         flush=True,
     )
     print(
@@ -1366,7 +1405,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     add_ntasks_argument(
         parser, default=4, help_text="Concurrent CDS requests.", dest="max_workers", deprecated=("--max-workers",)
     )
-    parser.add_argument("--force-overwrite", action="store_true", help="Re-download and rewrite.")
+    parser.add_argument("--force-overwrite", action="store_true", help="Re-download everything and rewrite the store.")
+    parser.add_argument(
+        "--skip-existing",
+        action="store_true",
+        help="Rewrite an existing store, but skip the downloads already cached; only missing requests (e.g. newly "
+        "added fields) go to CDS. Without this or --force-overwrite an existing store is left as is.",
+    )
     parser.add_argument(
         "--work-path",
         type=Path,
@@ -1391,6 +1436,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         margin_km=args.margin_km,
         max_workers=args.max_workers,
         force_overwrite=args.force_overwrite,
+        skip_existing=args.skip_existing,
         work_path=args.work_path,
         clip_workers=args.clip_workers,
     )

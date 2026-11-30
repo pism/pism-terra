@@ -1,3 +1,5 @@
+# pism-terra
+
 ```{image} _static/pism_logo_transp.png
 :alt: pism-terra
 :width: 240px
@@ -90,6 +92,7 @@ summer_school/cloud
 :hidden:
 
 s4f/inversion
+s4f/carra2_bias
 ```
 
 ```{toctree}
