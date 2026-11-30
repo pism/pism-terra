@@ -10,10 +10,11 @@
 
 bathymetry = "gebco"
 bucket = "pism-cloud-data"
-climate = "era5-mean"
+climate = "carra2-monthly-mean"
 dem = "glo_90"
 forcing_mask = "all"
-ice_thickness = "maffezzoli"
+heatflux = "lucazeau"
+ice_thickness = "millan"
 name = "Calibration"
 prefix = "glacier/input"
 project_directory = "rgi"
@@ -65,7 +66,7 @@ velocity = "its_live"
 'grid.Lbz' = 0
 'grid.Lz' = 2000
 'grid.Mbz' = 1
-'grid.Mz' = 101
+'grid.Mz' = 201
 'grid.registration' = "center"
 resolution = "500m"
 

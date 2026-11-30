@@ -45,7 +45,8 @@ scenarios:
 - `docs_rgi_init_maffezzoli.toml` — RGI v7 initialisation with Maffezzoli thickness.
 - `kitp_greenland.toml` — KITP 1200 m Greenland.
 - `setup_kitp_greenland.toml` — KITP shared-input prep.
-- `era5_*.toml` — ERA5 forcing examples.
+- `docs_rgi_carra2-monthly-mean_{frank,maffezzoli,millan}.toml` — forward runs forced with the CARRA2 monthly climatology, one per ice thickness product.
+- `docs_rgi_carra2-monthly-mean_maffezzoli_1year.toml` — one-year forward run used by the quick start.
 
 ```{admonition} TODO
 - Hand-write tables for each section (run, job, time, grid, physics, ...).

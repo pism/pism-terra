@@ -30,5 +30,5 @@ Stage `RGI2000-v7.0-C-01-04374` with the Frank ice thickness
 pism-glacier-stage \
     --output-path frank \
     RGI2000-v7.0-C-01-04374 \
-    pism_terra/config/docs_rgi_era5-mean_frank.toml
+    pism_terra/config/docs_rgi_carra2-monthly-mean_frank.toml
 ```

@@ -1,4 +1,4 @@
-# Used by the documentation: docs/source/summer_school/forward_modeling.md.
+# Used by the documentation: docs/source/getting_started/quick_start.md.
 # Keep it in step with those pages; tests/test_docs_configs.py checks that it exists.
 
 [run_info]
@@ -10,10 +10,11 @@
 
 bathymetry = "gebco"
 bucket = "pism-cloud-data"
-climate = "era5-mean"
+climate = "carra2-monthly-mean"
 dem = "glo_90"
-forcing_mask = "all"
-ice_thickness = "millan"
+forcing_mask = "glacier"
+heatflux = "lucazeau"
+ice_thickness = "maffezzoli"
 name = "Calibration"
 prefix = "glacier/input"
 project_directory = "rgi"
@@ -24,13 +25,14 @@ velocity = "its_live"
 [time]
 
 'time.calendar' =  "standard"
-'time.end' =  "0006-01-01"
-'time.reference_date' = "0001-01-01"
-'time.start' = "0001-01-01"
+'time.end' =  "1979-01-01"
+'time.reference_date' = "1978-01-01"
+'time.start' = "1978-01-01"
 'time.ignore_input_file' = "yes"
 
 [time_stepping]
 
+'time_stepping.adaptive_ratio' = 250
 'time_stepping.skip.enabled' = "yes"
 'time_stepping.skip.max' = 100
 
@@ -65,18 +67,18 @@ velocity = "its_live"
 'grid.Lbz' = 0
 'grid.Lz' = 2000
 'grid.Mbz' = 1
-'grid.Mz' = 201
+'grid.Mz' = 101
 'grid.registration' = "center"
 resolution = "500m"
 
 [energy]
 
-model = "none"
+model = "enthalpy"
 
 [energy.options.none]
 
 'energy.model' = "none"
-'flow_law.isothermal_Glen.ice_softness' = 3.1689e-24
+'flow_law.isothermal_Glen.ice_softness' = 1.0e-24
 'stress_balance.blatter.flow_law' = "isothermal_glen"
 'stress_balance.sia.flow_law' = "isothermal_glen"
 'stress_balance.ssa.flow_law' = "isothermal_glen"
@@ -101,7 +103,6 @@ model = 'blatter'
 'stress_balance.model' = "blatter"
 'stress_balance.sia.max_diffusivity' = 100000.0
 'stress_balance.sia.surface_gradient_method' = 'eta'
-'time_stepping.adaptive_ratio' = 250
 
 [stress_balance.options.hybrid]
 
@@ -198,8 +199,10 @@ model = "off"
 
 [solver.forward]
 
+bp_ksp_monitor = ""
 bp_ksp_rtol = 1e-3
 bp_ksp_type = "fgmres"
+bp_ksp_view_singularvalues = ""
 bp_mg_coarse_ksp_max_it = 50
 bp_mg_coarse_ksp_rtol = 1e-2
 bp_mg_coarse_ksp_type = "gmres"
@@ -210,4 +213,5 @@ bp_pc_mg_levels = 3
 bp_pc_type = "mg"
 bp_snes_ksp_ew = 1
 bp_snes_ksp_ew_version = 3
+bp_snes_monitor_ratio = ""
 bp_snes_rtol = 1e-3

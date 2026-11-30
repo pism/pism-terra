@@ -10,9 +10,10 @@
 
 bathymetry = "gebco"
 bucket = "pism-cloud-data"
-climate = "era5-mean"
+climate = "carra2-monthly-mean"
 dem = "glo_90"
 forcing_mask = "all"
+heatflux = "lucazeau"
 ice_thickness = "frank"
 name = "Calibration"
 prefix = "glacier/input"
