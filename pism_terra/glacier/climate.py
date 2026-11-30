@@ -1935,11 +1935,8 @@ def carra2(
     rgi_id : str
         Glacier identifier, e.g., ``"RGI2000-v7.0-C-01-10853"``. Used in the
         output filename.
-    years : list of int or Iterable of int, default ``range(1978, 2026)``
-        Years to materialize in the output. CARRA2 only stores a sparse set
-        of source years; any requested year not in the source is filled by
-        copying the nearest available source year (ties go to the earlier
-        year).
+    years : list of int or Iterable of int, default ``range(1986, 2026)``
+        Years to materialize in the output.
     path : str or pathlib.Path, default ``"."``
         Output directory. The function writes
         ``carra2_<rgi_id>.nc`` inside this directory.

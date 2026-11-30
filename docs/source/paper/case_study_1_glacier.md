@@ -18,14 +18,14 @@ change of {cite:t}`hugonnet2021`.
 
 The case study shows the single-glacier workflow end to end: inputs are
 staged from nothing but the RGI ID, the basal shear stress is inverted from
-observed surface velocities, and the forward run is forced with ERA5.
+observed surface velocities, and the forward run is forced with CARRA2.
 
 ## Run
 
 The configuration is
 [`pism_terra/config/gmd_case_study_1_glacier.toml`](https://github.com/pism/pism-terra/blob/main/pism_terra/config/gmd_case_study_1_glacier.toml):
 enthalpy, a Blatter–Pattyn stress balance, a positive-degree-day surface mass
-balance driven by ERA5, on a 200 m grid.
+balance driven by CARRA2, on a 200 m grid.
 
 Stage the inputs (surface elevation, ice thickness, climate, velocities,
 observed elevation change) for the glacier complex:
