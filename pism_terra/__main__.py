@@ -80,7 +80,7 @@ def main():
         warnings.warn(f"{args.process} doesn't support a run-name argument; ignoring")
         sys.argv = [args.process, *unknowns]
 
-    print(f'sys.argv:: {sys.argv}')
+    print(f"sys.argv:: {sys.argv}")
     sys.exit(process_entry_point.load()())
 
 
