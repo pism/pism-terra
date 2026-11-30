@@ -37,6 +37,7 @@ from pism_terra.ismip7.greenland.stage import (
     resolve_forcing_name,
     select_grid_file,
 )
+from pism_terra.structure import ensure_local_structure
 
 CONFIG_DIR = Path(__file__).resolve().parents[1] / "pism_terra" / "config"
 
@@ -244,7 +245,7 @@ def test_dh_observations_are_staged_when_the_config_names_them(tmp_path, monkeyp
     try:
         stage_module.stage(
             cfg.campaign.as_params(),
-            path=tmp_path,
+            paths=ensure_local_structure(work_dir=tmp_path),
             force_overwrite=False,
             data_path=None,
             include_projection=False,
@@ -302,7 +303,13 @@ def test_a_config_without_dh_files_stages_as_before(tmp_path, monkeypatch):
     config = cfg.campaign.as_params()
     config.pop("dh_files", None)
     try:
-        stage_module.stage(config, path=tmp_path, force_overwrite=False, data_path=None, include_projection=False)
+        stage_module.stage(
+            config,
+            paths=ensure_local_structure(work_dir=tmp_path),
+            force_overwrite=False,
+            data_path=None,
+            include_projection=False,
+        )
     except Exception:  # pylint: disable=broad-exception-caught
         pass
 
@@ -614,7 +621,13 @@ def test_stage_requests_the_grid_from_grids(tmp_path, monkeypatch):
     cfg = load_config(CONFIG_DIR / "ismip7_greenland_c011.toml")
     params = cfg.campaign.as_params()
     try:
-        stage_module.stage(params, path=tmp_path, force_overwrite=False, data_path=None, include_projection=False)
+        stage_module.stage(
+            params,
+            paths=ensure_local_structure(work_dir=tmp_path),
+            force_overwrite=False,
+            data_path=None,
+            include_projection=False,
+        )
     except Exception:  # pylint: disable=broad-exception-caught
         # The staged files are stubs, so validation downstream fails; the
         # key list is already complete by then.

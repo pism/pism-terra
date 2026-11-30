@@ -933,7 +933,7 @@ def _render_forward_run(
         cfg.grid.dx = None
         cfg.grid.dy = None
 
-    log_path = paths["log"]
+    log_path = paths["logs"]
     output_path = paths["output"]
     scalar_path = paths["scalar"]
     spatial_path = paths["spatial"]
@@ -1235,7 +1235,7 @@ def _render_inverse_run(
         cfg.grid.dx = None
         cfg.grid.dy = None
 
-    log_path = paths["log"]
+    log_path = paths["logs"]
     output_path = paths["output"]
     scalar_path = paths["scalar"]
     spatial_path = paths["spatial"]
