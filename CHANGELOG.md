@@ -161,6 +161,7 @@ and uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Per-region scalar output (ISMIP7 Greenland, KITP, and glacier post-processing) is now readable by CDO: `time` is written as the first dimension, and the region dimension (`basin` / `RGIid`) is a positional integer index whose labels live in a companion `basin_name` / `RGIid_name` coordinate. **Migration:** label selection now needs `ds.set_index(basin="basin_name").sel(basin="GIS")`. Previously CDO refused these files outright with `Time must be the first dimension!` followed by `Unsupported file structure`.
 
 ### Removed
+- `pism-s4f-carra2` no longer requests or stores `surface_runoff`. CDS's daily `reanalysis-pan-carra-means` runoff lacks whole months in six of 2000-2009 (2000, 2001, 2002, 2005, 2006, 2007), so the store, which needs every field on one time axis, could not be built with it.
 - `pism-carra2-bias-correction --sites` and the site outputs it wrote (`site_bias.csv`, `site_bias_monthly.png`, `site_bias_per_site.png`), with `site_bias`, `plot_sites_pooled` and `plot_sites`; also the packaged `data/kennicott-points.gpkg` it was used with.
 
 ### Fixed

@@ -22,7 +22,7 @@ Daily CARRA2 forcing for one RGI7 glacier complex, on CARRA2's own grid.
 daily CARRA2 means (CDS dataset ``reanalysis-pan-carra-means``) over the
 outline's bounding box: air temperature and geopotential on the twelve
 pressure levels from 1000 to 500 hPa, the 2 m air temperature, snow depth, snow depth water
-equivalent, snow-on-ice total depth, total precipitation, surface runoff, and the net and downward
+equivalent, snow-on-ice total depth, total precipitation, and the net and downward
 surface shortwave radiation. The geopotential is converted to the geometric height
 of each pressure level the way :mod:`pism_terra.glacier.climate` converts
 ERA5's geopotential, so a temperature profile can be read at a site's
@@ -191,7 +191,6 @@ FIELDS: dict[str, dict[str, Any]] = {
     },
     # No CF standard name; ecCodes calls it ``sitd`` (UERRA/CARRA local table).
     "snow_on_ice_total_depth": {"standard_name": None, "short": ("sitd", "snow_on_ice_total_depth")},
-    "surface_runoff": {"standard_name": "surface_runoff_amount", "short": ("sro", "surfro", "surface_runoff")},
     "precipitation": {"standard_name": "precipitation_amount", "short": ("tp", "total_precipitation")},
     "surface_net_solar_radiation": {
         "standard_name": "surface_net_downward_shortwave_flux",
@@ -346,7 +345,7 @@ def build_requests(years: Iterable[int]) -> dict[str, dict[str, Any]]:
     pressure-level fields cannot share one with single-level fields, so
     three requests it is. Fields added later -- the geopotential on the same
     pressure levels, the 2 m temperature, the snow depth water equivalent,
-    the snow-on-ice total depth and the surface runoff -- each get a request of their own rather than join
+    the snow-on-ice total depth -- each get a request of their own rather than join
     the one they could share, so that a cache downloaded before they were
     added stays valid. One more goes to :data:`OROGRAPHY_DATASET` for the
     static orography at a single analysis time (the first day of the first
@@ -411,12 +410,6 @@ def build_requests(years: Iterable[int]) -> dict[str, dict[str, Any]]:
             "level_type": "single_levels",
             "product_type": "analysis_based",
             "variable": ["snow_on_ice_total_depth"],
-        },
-        "runoff": {
-            **base,
-            "level_type": "single_levels",
-            "product_type": "forecast_based",
-            "variable": ["surface_runoff"],
         },
         "forecast": {
             **base,
@@ -976,7 +969,6 @@ REQUEST_FIELDS = {
     "surface_temperature": ["air_temp_2m"],
     "snow_water_equivalent": ["snow_depth_water_equivalent"],
     "snow_on_ice": ["snow_on_ice_total_depth"],
-    "runoff": ["surface_runoff"],
     "forecast": ["precipitation", "surface_net_solar_radiation", "surface_solar_radiation_downwards"],
     "geopotential": ["geopotential"],
     "orography": ["orography"],
@@ -1341,7 +1333,7 @@ def run(
     print(
         f"Submitting {len(build_requests([start]))} CDS requests (temperature and geopotential on "
         f"{len(PRESSURE_LEVELS)} pressure levels, two requests each; 2 m temperature; snow depth; "
-        "snow depth water equivalent; snow-on-ice total depth; surface runoff; precipitation + radiation; and one analysis of the orography).",
+        "snow depth water equivalent; snow-on-ice total depth; precipitation + radiation; and one analysis of the orography).",
         flush=True,
     )
     print(

@@ -115,7 +115,7 @@ def write_cds_file(path: Path, year: int, kind: str) -> Path:
         Year of the stamps.
     kind : str
         ``"temperature"``, ``"surface_temperature"``, ``"snow"``,
-        ``"snow_water_equivalent"``, ``"snow_on_ice"``, ``"runoff"``, ``"forecast"``, ``"geopotential"``
+        ``"snow_water_equivalent"``, ``"snow_on_ice"``, ``"forecast"``, ``"geopotential"``
         or ``"orography"``; a
         ``"_extra"`` suffix on a profile gives the second level group.
 
@@ -127,7 +127,7 @@ def write_cds_file(path: Path, year: int, kind: str) -> Path:
     lat, lon = lattice_latlon()
     days = [1] if kind == "orography" else [2, 1, 3, 3, 4]  # out of order, with a duplicate, to be cleaned up
     valid = pd.to_datetime([f"{year}-01-{d:02d} 12:00" for d in days])
-    if kind in ("forecast", "runoff"):
+    if kind == "forecast":
         # Forecast-based: the reference time is the day before the day the
         # mean describes. Stamps must follow valid_time, not time.
         time = valid.normalize() - pd.Timedelta(days=1)
@@ -236,17 +236,6 @@ def write_cds_file(path: Path, year: int, kind: str) -> Path:
                     ("time", "y", "x"),
                     rng.random((len(time), NY, NX)).astype("float32"),
                     {"long_name": "Snow on ice total depth", "units": "m", "GRIB_shortName": "sitd"},
-                )
-            },
-            coords=coords,
-        )
-    elif kind == "runoff":
-        ds = xr.Dataset(
-            {
-                "sro": (
-                    ("time", "y", "x"),
-                    rng.random((len(time), NY, NX)).astype("float32"),
-                    {"long_name": "Surface runoff", "units": "kg m**-2", "GRIB_shortName": "sro"},
                 )
             },
             coords=coords,
@@ -434,7 +423,6 @@ def test_requests_use_the_pan_carra_keys_and_no_area():
         "snow",
         "snow_water_equivalent",
         "snow_on_ice",
-        "runoff",
         "forecast",
         "geopotential",
         "geopotential_extra",
@@ -470,9 +458,6 @@ def test_requests_use_the_pan_carra_keys_and_no_area():
     sitd = reqs["snow_on_ice"]
     assert sitd["level_type"] == "single_levels" and sitd["product_type"] == "analysis_based"
     assert sitd["variable"] == ["snow_on_ice_total_depth"]
-    sro = reqs["runoff"]
-    assert sro["level_type"] == "single_levels" and sro["product_type"] == "forecast_based"
-    assert sro["variable"] == ["surface_runoff"]
     for r in reqs.values():
         assert r["time_aggregation"] == "daily" and r["year"] == ["1990", "1991"]
         assert r["data_format"] == "netcdf" and len(r["day"]) == 31
@@ -537,7 +522,6 @@ def test_run_writes_a_clipped_store_on_the_carra2_grid(tmp_path: Path, fake_down
         "snow_depth",
         "snow_depth_water_equivalent",
         "snow_on_ice_total_depth",
-        "surface_runoff",
         "precipitation",
         "surface_net_solar_radiation",
         "surface_solar_radiation_downwards",
@@ -559,7 +543,7 @@ def test_run_writes_a_clipped_store_on_the_carra2_grid(tmp_path: Path, fake_down
     assert ds["pressure_level"].attrs["positive"] == "down" and ds["pressure_level"].attrs["units"] == "hPa"
     assert ds["air_temp"].dims == ("time", "pressure_level", "y", "x")
     assert ds["snow_depth"].dims == ("time", "y", "x")
-    for name in ("snow_depth_water_equivalent", "snow_on_ice_total_depth", "surface_runoff"):
+    for name in ("snow_depth_water_equivalent", "snow_on_ice_total_depth"):
         assert ds[name].dims == ("time", "y", "x") and not ds[name].isnull().all(("y", "x")).any()
     # The 2 m temperature is single level, apart from the profile's air_temp.
     assert ds["air_temp_2m"].dims == ("time", "y", "x") and ds["air_temp_2m"].attrs["units"] == "K"
@@ -622,17 +606,17 @@ def test_skip_existing_rebuilds_the_store_from_the_cache(
     rgi_id, out = "RGI2000-v7.0-C-01-12784", tmp_path / "out"
     store = mod.run(rgi_id, out, rgi_file=rgi_file, start=1990, end=1990)
     # A store written before a field was added.
-    xr.open_zarr(store, consolidated=True).drop_vars("surface_runoff").load().to_zarr(
+    xr.open_zarr(store, consolidated=True).drop_vars("snow_on_ice_total_depth").load().to_zarr(
         store, mode="w", consolidated=True
     )
 
     fake_download.clear()
     assert mod.run(rgi_id, out, rgi_file=rgi_file, start=1990, end=1990) == store
-    assert not fake_download and "surface_runoff" not in xr.open_zarr(store, consolidated=True)
+    assert not fake_download and "snow_on_ice_total_depth" not in xr.open_zarr(store, consolidated=True)
 
     assert mod.run(rgi_id, out, rgi_file=rgi_file, start=1990, end=1990, skip_existing=True) == store
     assert fake_download and not any(call["force_overwrite"] for call in fake_download.values())
-    assert "surface_runoff" in xr.open_zarr(store, consolidated=True)
+    assert "snow_on_ice_total_depth" in xr.open_zarr(store, consolidated=True)
     assert not store.with_name(store.name + ".partial").exists()
 
 
@@ -701,7 +685,6 @@ def test_forecast_fields_are_stamped_by_valid_time(
     # them with the analysis fields would have produced a 1989-12-31 record
     # with NaN temperature.
     assert not ds["precipitation"].isnull().all(("y", "x")).any()
-    assert not ds["surface_runoff"].isnull().all(("y", "x")).any()
     assert not ds["air_temp"].isnull().all(("pressure_level", "y", "x")).any()
 
 
