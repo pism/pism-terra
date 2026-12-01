@@ -31,6 +31,10 @@
 #PBS -m abe
 #PBS -j oe
 #PBS -o {{ output_path }}/
+# Write stdout/stderr straight to the -o destination while the job runs (d =
+# direct write), instead of spooling on the compute node and copying it there
+# at the end. /nobackup is visible from the compute nodes.
+#PBS -k oed
 # With more than one project (GID), charge the right one at submit time:
 #   qsub -W group_list=sXXXX <this script>
 
