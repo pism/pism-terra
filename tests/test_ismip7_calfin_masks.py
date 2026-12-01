@@ -49,6 +49,7 @@ from pism_terra.ismip7.greenland.stage import (
     retreat_file_for_resolution,
 )
 from pism_terra.raster import rasterize_retreat_masks
+from pism_terra.structure import ensure_local_structure
 
 CONFIG_DIR = Path(__file__).resolve().parents[1] / "pism_terra" / "config"
 
@@ -261,7 +262,7 @@ def _stage_recording(monkeypatch, tmp_path, resolution, present):
     try:
         stage_module.stage(
             cfg.campaign.as_params(),
-            path=tmp_path,
+            paths=ensure_local_structure(work_dir=tmp_path),
             include_projection=False,
             resolution=resolution,
         )

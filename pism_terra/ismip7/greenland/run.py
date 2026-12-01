@@ -57,6 +57,7 @@ from pism_terra.ismip7.ppe_table import (  # noqa: F401  # re-exported
     MEMBERS_CSV,
 )
 from pism_terra.sampling import generate_samples
+from pism_terra.structure import ensure_local_structure
 from pism_terra.workflow import (
     add_profile_option,
     add_provenance,
@@ -108,51 +109,6 @@ def without_unset_retreat(options: dict) -> dict:
     if RETREAT_OPTIONS[0] not in options or not retreat_disabled(str(options[RETREAT_OPTIONS[0]])):
         return options
     return {key: value for key, value in options.items() if key not in RETREAT_OPTIONS}
-
-
-def _make_output_paths(path: str | Path, *, inverse: bool = False, counter: str | None = None) -> dict[str, Path]:
-    """
-    Create the run's output directory tree and return the paths.
-
-    Parameters
-    ----------
-    path : str or pathlib.Path
-        Base output directory.
-    inverse : bool, optional
-        Also create the ``output/inverse`` subdirectory used for pismi
-        products. Default is ``False``.
-    counter : str or None, optional
-        ISMIP7 Core counter, e.g. ``"C003"``. When given, the per-leg
-        directories move under ``output/<counter>/``, so that counters run
-        concurrently cannot write each other's files: every counter runs its
-        own init leg, and that leg's state is named for the forcing GCM
-        rather than the counter, so all five counters sharing a GCM would
-        otherwise write one path at once. ``output`` itself does not move —
-        it roots the ISMIP7 submission tree, which is already keyed by
-        counter one level down.
-
-    Returns
-    -------
-    dict of str to pathlib.Path
-        Keys ``"log"``, ``"output"``, ``"scalar"``, ``"spatial"``,
-        ``"state"`` and (when ``inverse``) ``"inverse"``.
-    """
-    path = Path(path)
-    path.mkdir(parents=True, exist_ok=True)
-    output_path = path / Path("output")
-    leg_path = output_path / Path(counter) if counter else output_path
-    paths = {
-        "log": path / Path("logs"),
-        "output": output_path,
-        "scalar": leg_path / Path("scalar"),
-        "spatial": leg_path / Path("spatial"),
-        "state": leg_path / Path("state"),
-    }
-    if inverse:
-        paths["inverse"] = leg_path / Path("inverse")
-    for p in paths.values():
-        p.mkdir(parents=True, exist_ok=True)
-    return paths
 
 
 def _base_run_dict(cfg) -> dict:
@@ -277,7 +233,7 @@ def _build_init_leg(
         UQ / staged-file overrides (dotted PISM flags). Filtered against
         the init dict's keys before being applied.
     state_path, scalar_path, spatial_path : pathlib.Path
-        Output directories (see :func:`_make_output_paths`).
+        Output directories (see :func:`ensure_local_structure`).
     pism_config_cdl : str or pathlib.Path or None
         Optional PISM CDL master config for option validation.
 
@@ -501,7 +457,7 @@ def _build_forward_legs(
     sample : int or str or None
         Ensemble member identifier (GCM name for ISMIP7 staging).
     output_path, state_path, spatial_path, scalar_path : pathlib.Path
-        Output directories (see :func:`_make_output_paths`).
+        Output directories (see :func:`ensure_local_structure`).
     outline_file : str
         Resolved basin outline path or the literal ``"none"``.
     config_cli : dict
@@ -879,7 +835,7 @@ def _render_forward_run(
     config_file: str | Path,
     template_file: Path | str,
     outline_file: Path | str | None,
-    path: str | Path = "result",
+    paths: dict[str, Path],
     config_cli: dict | None = None,
     debug: bool = False,
     *,
@@ -918,9 +874,9 @@ def _render_forward_run(
         Path to a geopandas file with the basin outline used by
         post-processing. Pass ``None`` to record it as the literal string
         ``"none"``.
-    path : str or pathlib.Path, optional
-        Base output directory. ``output/`` and ``run_scripts/`` subdirectories
-        are created inside it. Default is ``"result"``.
+    paths : dict[str, pathlib.Path]
+        Mapping of the pism-terra directory structure (see :func:`ensure_local_structure`).
+        Expects keys ``"output"`` and ``"run_scripts"``.
     config_cli : dict or None, optional
         CLI-side overrides applied after reading the config. Recognized keys:
         ``"resolution"`` (e.g. ``"500m"``), ``"nodes"`` (int), ``"ntasks"``
@@ -977,9 +933,7 @@ def _render_forward_run(
         cfg.grid.dx = None
         cfg.grid.dy = None
 
-    path = Path(path)
-    paths = _make_output_paths(path, counter=cfg.run_info.counter)
-    log_path = paths["log"]
+    log_path = paths["logs"]
     output_path = paths["output"]
     scalar_path = paths["scalar"]
     spatial_path = paths["spatial"]
@@ -1154,9 +1108,7 @@ def _render_forward_run(
     check_template_legs(template_file, params)
     rendered_script = "" if debug else add_provenance(template.render(params))
 
-    run_script_path = path / Path("run_scripts")
-    run_script_path.mkdir(parents=True, exist_ok=True)
-
+    run_script_path = paths["run_scripts"]
     run_script = run_script_path / Path(f"submit_g{resolution}_{name_options}.sh")
 
     # Save or print the output
@@ -1167,9 +1119,9 @@ def _render_forward_run(
 
 def _render_inverse_run(
     config_file: str | Path,
-    template_file: Path | str,
-    outline_file: Path | str | None,
-    path: str | Path = "result",
+    template_file: str | Path,
+    outline_file: str | Path | None,
+    paths: dict[str, Path],
     config_cli: dict | None = None,
     debug: bool = False,
     *,
@@ -1221,10 +1173,9 @@ def _render_inverse_run(
         Path to a geopandas file with the basin outline used by
         post-processing. Pass ``None`` to record it as the literal string
         ``"none"``.
-    path : str or pathlib.Path, optional
-        Base output directory. ``output/`` (with an extra ``inverse/``
-        subdirectory) and ``run_scripts/`` are created inside it. Default
-        is ``"result"``.
+    paths : dict[str, pathlib.Path]
+        Mapping of the pism-terra directory structure (see :func:`ensure_local_structure`).
+         Expects keys ``"output"``, ``"inverse"`` and ``"run_scripts"``.
     config_cli : dict or None, optional
         CLI-side overrides applied after reading the config. See
         :func:`_render_forward_run` for the recognized keys. ``"start"`` /
@@ -1284,9 +1235,7 @@ def _render_inverse_run(
         cfg.grid.dx = None
         cfg.grid.dy = None
 
-    path = Path(path)
-    paths = _make_output_paths(path, inverse=True, counter=cfg.run_info.counter)
-    log_path = paths["log"]
+    log_path = paths["logs"]
     output_path = paths["output"]
     scalar_path = paths["scalar"]
     spatial_path = paths["spatial"]
@@ -1471,9 +1420,7 @@ def _render_inverse_run(
     check_template_legs(template_file, params)
     rendered_script = "" if debug else add_provenance(template.render(params))
 
-    run_script_path = path / Path("run_scripts")
-    run_script_path.mkdir(parents=True, exist_ok=True)
-
+    run_script_path = paths["run_scripts"]
     run_script = run_script_path / Path(f"submit_g{resolution}_{name_options_fwd}.sh")
 
     run_script.write_text(rendered_script)
@@ -1542,7 +1489,7 @@ def _build_cli_parser(description: str, *, supports_execute: bool) -> ArgumentPa
     )
     parser.add_argument(
         "--data-path",
-        help="Shared directory for staged input data (reused across runs). " "Defaults to <output-path>/input.",
+        help="Shared directory for staged input data (reused across runs). Defaults to <output-path>/input.",
         type=str,
         default=None,
     )
@@ -1735,29 +1682,33 @@ def _run(*, kind: str) -> None:
     options = parser.parse_args()
     force_overwrite = options.force_overwrite
 
-    path = Path(options.output_path)
-    path.mkdir(parents=True, exist_ok=True)
-    # Input data location is handled by ``stage`` (``--data-path`` or <path>/input).
-    data_path = options.data_path
-    output_path = path / Path("output")
-    output_path.mkdir(parents=True, exist_ok=True)
+    # load config first thing so we have all the info we need to create the local directory structure
+    config_path = Path(options.output_path) / "config"
+    config_file = snapshot_project_file(file_localizer(options.CONFIG_FILE, config_path), config_path)
+    cfg = load_config(config_file)
+
+    counter = cfg.run_info.counter
+    paths = ensure_local_structure(work_dir=options.output_path, input_dir=options.data_path, counter=counter)
+
+    path = paths["work"]
+    input_path = paths["input"]
+    output_path = paths["output"]
 
     # Remote (s3:// or https://) project files are downloaded first: handed to
     # ``Path`` as they are, an S3 URI collapses to ``s3:/bucket/...`` and is
     # then looked up on the local disk. As in the glacier runner, a copy of
     # every file that shaped this experiment is kept next to its outputs and
     # the run uses the copies, so the scripts point at the snapshot.
-    config_path, template_path, uq_path = path / "config", path / "templates", path / "uq"
-    config_file = snapshot_project_file(file_localizer(options.CONFIG_FILE, config_path), config_path)
     pism_config_cdl = (
         snapshot_project_file(file_localizer(options.pism_config_cdl, config_path), config_path)
         if options.pism_config_cdl
         else None
     )
-    template_file = snapshot_project_file(file_localizer(options.TEMPLATE_FILE, template_path), template_path)
-    uq_file = snapshot_project_file(file_localizer(options.UQ_FILE, uq_path), uq_path) if options.UQ_FILE else None
+    template_file = snapshot_project_file(file_localizer(options.TEMPLATE_FILE, paths["templates"]), paths["templates"])
+    uq_file = (
+        snapshot_project_file(file_localizer(options.UQ_FILE, paths["uq"]), paths["uq"]) if options.UQ_FILE else None
+    )
 
-    cfg = load_config(config_file)
     # Applied before as_params(): the campaign dict is a plain snapshot, so a
     # later assignment would not reach the value stage() actually reads. Only
     # staging consults it -- the rendered run scripts reference staged files by
@@ -1771,7 +1722,6 @@ def _run(*, kind: str) -> None:
     # historical-only and run no projection continuation. Both the forward and
     # the (chained) inverse workflows end in the same forward legs, so the
     # rules are identical for both kinds.
-    counter = cfg.run_info.counter
     pathway = str(campaign_config.get("pathway") or "").strip().lower()
     if counter:
         # Counter-driven ISMIP7 protocol run: historical experiments (C001/C002)
@@ -1785,12 +1735,12 @@ def _run(*, kind: str) -> None:
         # Single-pathway run: only stage projection forcing when the pathway is
         # itself a projection (a historical run needs no projection continuation).
         include_projection = pathway != "historical"
+
     df = stage(
         campaign_config,
-        path=path,
+        paths=paths,
         force_overwrite=force_overwrite,
         include_projection=include_projection,
-        data_path=data_path,
         # The front-retreat mask is per grid; stage the one this run's
         # resolution was built for (see stage.select_retreat_file).
         resolution=options.resolution or cfg.grid.resolution,
@@ -1801,15 +1751,14 @@ def _run(*, kind: str) -> None:
     # does it. The cache sits beside the shared inputs so the ~500 MB GSFC file
     # is fetched once per campaign. Failures are logged, not raised: these are
     # validation data, not run inputs, and GRACE Tellus needs an Earthdata login.
-    input_dir = Path(data_path) if data_path is not None else path / Path("input")
-    place_dh_observations(campaign_config, input_dir, path)
+    place_dh_observations(campaign_config, input_path, path)
     # The basin outline the per-region post-processing reduces over, so the
     # regions can be recomputed from the submission tree alone.
-    place_outline(campaign_config, input_dir, path)
+    place_outline(campaign_config, input_path, path)
     if not options.no_observations:
         prepare_observations(
             path,
-            cache_path=input_dir / Path("observations"),
+            cache_path=input_path / Path("observations"),
             force_overwrite=force_overwrite,
             skip_errors=True,
         )
@@ -1907,12 +1856,12 @@ def _run(*, kind: str) -> None:
         # ISMIP7 staging uses the GCM name (a string like "CESM2-WACCM") as
         # the sample id, so don't try to coerce to int the way the glacier
         # CLI does.
-        sample = row["sample"] if "sample" in row else idx
+        sample: int = row["sample"] if "sample" in row else idx
         render(
             config_file,
             template_file,
             outline_file,
-            path=path,
+            paths=paths,
             config_cli=config_cli,
             debug=options.debug,
             uq=uq_overrides,
