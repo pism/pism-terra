@@ -26,6 +26,7 @@ import hashlib
 import logging
 import os
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from fnmatch import fnmatch
 from pathlib import Path
 from typing import Iterable
 from urllib.parse import urlparse
@@ -393,6 +394,12 @@ def s3_to_local(
                     p.unlink()
 
 
+# Download caches that only serve re-staging: the hundreds of raw debris tiles
+# would otherwise each become a tagged product the GET_FILES Lambda must visit,
+# and it times out.
+UPLOAD_EXCLUDE = ("staging/debris/*", "*/staging/debris/*")
+
+
 def local_to_s3(
     src_dir: str | Path,
     bucket: str,
@@ -401,6 +408,7 @@ def local_to_s3(
     dry_run: bool = False,
     delete_extra: bool = False,
     max_concurrency: int = 8,
+    exclude: Iterable[str] = UPLOAD_EXCLUDE,
 ) -> None:
     """
     Sync a local directory **to** an S3 prefix (one-way).
@@ -420,6 +428,9 @@ def local_to_s3(
         If True, delete S3 objects under ``prefix`` that do not exist locally.
     max_concurrency : int, default 8
         Maximum worker threads for concurrent transfers.
+    exclude : iterable of str, default ``UPLOAD_EXCLUDE``
+        ``fnmatch`` patterns, matched against paths relative to ``src_dir``,
+        of files not to upload. The default leaves out the raw debris tiles.
 
     Raises
     ------
@@ -448,7 +459,9 @@ def local_to_s3(
     )
 
     # Build local index
+    exclude = tuple(exclude)
     local_files = {str(p.relative_to(src)).replace(os.sep, "/"): p for p in src.rglob("*") if p.is_file()}
+    local_files = {rel: p for rel, p in local_files.items() if not any(fnmatch(rel, pat) for pat in exclude)}
 
     # Existing keys under prefix (for deletes and quick membership checks)
     s3_keys = set()
