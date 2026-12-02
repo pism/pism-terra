@@ -417,7 +417,6 @@ def stage(
     paths: dict[str, Path],
     force_overwrite: bool = False,
     include_projection: bool = True,
-    data_path: str | Path | None = None,
     resolution: int | float | str | None = None,
 ) -> pd.DataFrame:
     """
@@ -480,12 +479,6 @@ def stage(
         columns from the returned index. Historical(-only) runs pass ``False`` because
         they never run a projection continuation, so the (large) projection files
         never need to be downloaded.
-    data_path : str or pathlib.Path or None, default ``None``
-        Directory where the staged input data is written. When given, all inputs go
-        here (a shared location that multiple experiment output directories can
-        reuse to save disk); when ``None``, they go to ``<path>/input`` as before.
-        Files already present are not re-downloaded, so pointing several runs at the
-        same ``data_path`` stages the data once.
     resolution : int, float, str or None, default ``None``
         The run's grid resolution (``"1800m"``). Selects the front-retreat mask
         built for that grid (see :func:`select_retreat_file`); with ``None`` the
@@ -510,9 +503,6 @@ def stage(
     print("")
 
     path = paths["work"]
-
-    # Input data goes to a shared ``data_path`` when given (so several experiment
-    # output dirs can reuse one staged copy), otherwise to ``<output-path>/input``.
     input_path = paths["input"]
     if force_overwrite:
         input_path.unlink(missing_ok=True)

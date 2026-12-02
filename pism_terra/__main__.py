@@ -7,6 +7,7 @@ import os
 import sys
 import warnings
 from importlib.metadata import entry_points
+from netrc import netrc
 from pathlib import Path
 
 
@@ -68,6 +69,20 @@ def main():
             )
     elif cds_url and cds_key:
         cds_rc_file.write_text(f"url: {cds_url}\nkey: {cds_key}\n")
+
+    netrc_file = Path.home() / ".netrc"
+    netrc_file.touch(exist_ok=True)
+    netrc_file.chmod(0o600)
+    try:
+        earthdata_host = "urs.earthdata.nasa.gov"
+        if earthdata_host not in netrc(netrc_file).hosts:
+            with netrc_file.open("a", encoding="utf-8") as nrc:
+                nrc.write(
+                    f"machine {earthdata_host} login {os.environ['EARTHDATA_USERNAME']} password {os.environ['EARTHDATA_PASSWORD']}\n"
+                )
+    except KeyError:
+        print("Earthdata Login credentials must be provided in either the `~/.netrc` file or in environment variables.")
+        raise
 
     (process_entry_point,) = {process for process in eps if process.name == args.process}
 
