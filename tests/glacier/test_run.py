@@ -84,6 +84,20 @@ def test_both_outlines_are_reduced_into_separate_files():
     assert f"/out/processed_scalar/scalar_G_{stem}" in commands[1]
 
 
+def test_glaciers_are_numbered_by_their_complex():
+    """
+    Pass the complex to the per-glacier reduction only, and only when it is an RGI id.
+    """
+    commands = _postprocess_commands(
+        SPATIAL, Path("/out"), OUTLINE_C, OUTLINE_G, {"ntasks": 4}, "RGI2000-v7.0-C-01-04374"
+    ).splitlines()
+    assert "--group" not in commands[0]
+    assert commands[1].endswith("--ntasks 4 --group RGI2000-v7.0-C-01-04374")
+
+    for rgi_id in (None, "my_domain"):
+        assert "--group" not in _postprocess_commands(SPATIAL, Path("/out"), OUTLINE_C, OUTLINE_G, {}, rgi_id)
+
+
 def test_postprocess_workers_are_clamped():
     """
     Keep a wide PISM decomposition from becoming that many Dask workers.

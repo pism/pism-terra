@@ -44,6 +44,7 @@ from pism_terra.glacier.stage import campaign_years, place_observations, stage_g
 from pism_terra.inversion import forward_leg_from_inversion
 from pism_terra.sampling import generate_samples
 from pism_terra.workflow import (
+    RGI_ID_PATTERN,
     add_profile_option,
     add_provenance,
     apply_choice_mapping,
@@ -467,6 +468,7 @@ def _postprocess_commands(
     outline_c_file: str,
     outline_g_file: str,
     config_cli: dict,
+    rgi_id: str | None = None,
 ) -> str:
     """
     Build the per-run post-processing commands.
@@ -489,6 +491,11 @@ def _postprocess_commands(
     config_cli : dict
         CLI overrides; only ``"ntasks"`` is consulted, to size the Dask
         cluster the reduction runs on.
+    rgi_id : str or None, optional
+        RGI id of the run's complex. When it is one, the per-glacier
+        reduction numbers its glaciers by complex and glacier (``--group``),
+        so the ``scalar_G_*`` files of several complexes combine with
+        :func:`xarray.open_mfdataset`.
 
     Returns
     -------
@@ -502,11 +509,13 @@ def _postprocess_commands(
     ntasks = postprocess_ntasks(config_cli)
 
     commands = []
+    group = f" --group {rgi_id}" if rgi_id is not None and RGI_ID_PATTERN.match(rgi_id) else ""
     for kind, outline in (("C", outline_c_file), ("G", outline_g_file)):
         if outline == "none":
             continue
         outfile = scalar_dir / f"scalar_{kind}_{stem}"
-        commands.append(f"pism-postprocess-scalar {spatial_file.resolve()} {outfile.resolve()} {outline}{ntasks}")
+        options = ntasks + (group if kind == "G" else "")
+        commands.append(f"pism-postprocess-scalar {spatial_file.resolve()} {outfile.resolve()} {outline}{options}")
     return "\n".join(commands)
 
 
@@ -1086,7 +1095,7 @@ def _render_inverse_run(
     params.update(
         {
             "post_process_str": _postprocess_commands(
-                spatial_file, output_path, outline_c_file, outline_g_file, config_cli
+                spatial_file, output_path, outline_c_file, outline_g_file, config_cli, rgi_id
             )
         }
     )
@@ -1414,7 +1423,7 @@ def _render_forward_run(
     params.update(
         {
             "post_process_str": _postprocess_commands(
-                spatial_file, output_path, outline_c_file, outline_g_file, config_cli
+                spatial_file, output_path, outline_c_file, outline_g_file, config_cli, rgi_id
             )
         }
     )
