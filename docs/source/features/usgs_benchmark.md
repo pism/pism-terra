@@ -121,6 +121,13 @@ included; `--glaciers` picks a subset by the release's names (`Gulkana
 LemonCreek …`). All figures share their axis ranges; `--plot-start` and
 `--plot-end` override the year axis.
 
+The cumulative balance starts at zero at the beginning of each glacier's
+record. `--reference-year 2000` puts its zero at the start of balance year
+2000 instead (marked by a dotted line), so every glacier's curve is relative
+to the same year; the year after a record's last makes it end at zero. The
+year has to lie within every glacier's record. The total mass change in the
+text and the summary table stays the sum over the whole record.
+
 Outputs:
 
 - `usgs_annual_balance_<Glacier>.png` / `.pdf`.

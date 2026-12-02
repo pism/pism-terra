@@ -121,6 +121,42 @@ def annual_summary(ba: pd.Series) -> dict[str, float | int]:
     }
 
 
+def cumulative_balance(ba: pd.Series, reference_year: int | None = None) -> tuple[np.ndarray, np.ndarray]:
+    """
+    The cumulative balance as a line stepping from year to year.
+
+    Parameters
+    ----------
+    ba : pandas.Series
+        Annual balances (m w.e.) indexed by balance year, sorted, without
+        missing values.
+    reference_year : int or None, optional
+        Balance year at whose start the cumulative balance is zero; the
+        first year of the record when None. The year after the last one
+        makes the line end at zero.
+
+    Returns
+    -------
+    tuple of numpy.ndarray
+        ``x``, the start of the first balance year and the end of each
+        (``year ± 0.5``), and the cumulative balance ``y`` there.
+
+    Raises
+    ------
+    ValueError
+        If ``reference_year`` lies outside the record.
+    """
+    years = ba.index.to_numpy(dtype=float)
+    x = np.concatenate([[years[0] - 0.5], years + 0.5])
+    y = np.concatenate([[0.0], ba.cumsum().to_numpy()])
+    if reference_year is not None:
+        first, last = int(years[0]), int(years[-1])
+        if not first <= reference_year <= last + 1:
+            raise ValueError(f"reference year {reference_year} is outside the record {first}-{last}")
+        y -= np.interp(reference_year - 0.5, x, y)
+    return x, y
+
+
 def balance_limit(series: Iterable[pd.Series]) -> float:
     """
     Symmetric left-axis limit that holds every balance.
@@ -147,6 +183,7 @@ def plot_annual_balance(
     *,
     ylim: float = MIN_BALANCE_LIMIT,
     plot_years: tuple[float | None, float | None] = (None, None),
+    reference_year: int | None = None,
 ) -> tuple[Path, dict[str, float | int]]:
     """
     Draw one glacier's annual balance bars and cumulative balance.
@@ -165,6 +202,9 @@ def plot_annual_balance(
     plot_years : tuple, optional
         ``(left, right)`` balance-year limits from
         :func:`pism_terra.glacier.usgs.plot_year`.
+    reference_year : int or None, optional
+        Balance year at whose start the cumulative balance is zero; the
+        first year of the record when None.
 
     Returns
     -------
@@ -179,8 +219,7 @@ def plot_annual_balance(
     years = ba.index.to_numpy(dtype=float)
     # A bar is centred on its balance year; the cumulative line steps from
     # the start of the first year to the end of each year.
-    line_x = np.concatenate([[years[0] - 0.5], years + 0.5])
-    line_y = np.concatenate([[0.0], ba.cumsum().to_numpy()])
+    line_x, line_y = cumulative_balance(ba, reference_year)
 
     norm = mpl.colors.Normalize(vmin=-BAR_CLIP, vmax=BAR_CLIP)
     colors = mpl.colormaps[BAR_CMAP](norm(ba.to_numpy()))
@@ -198,7 +237,10 @@ def plot_annual_balance(
         cumulative = ax.twinx()
         cumulative.plot(line_x, line_y, color="k", lw=2.5, alpha=0.75, solid_capstyle="round")
         cumulative.set_ylim(-ylim * CUMULATIVE_SCALE, ylim * CUMULATIVE_SCALE)
-        cumulative.set_ylabel("Cumulative $B_a$ (m w.e.)", fontweight="bold")
+        since = "" if reference_year is None else f" rel. to {reference_year}"
+        cumulative.set_ylabel(f"Cumulative $B_a${since} (m w.e.)", fontweight="bold")
+        if reference_year is not None:
+            cumulative.axvline(reference_year - 0.5, color="k", lw=0.8, ls=":", alpha=0.6)
 
         apply_plot_years(ax, plot_years)
         for axis in (ax, cumulative):
@@ -235,6 +277,7 @@ def run_pipeline(
     glaciers: Sequence[str] | None = None,
     force_overwrite: bool = False,
     plot_years: tuple[float | None, float | None] = (None, None),
+    reference_year: int | None = None,
 ) -> pd.DataFrame:
     """
     Download the release and draw every glacier's annual balance figure.
@@ -256,6 +299,9 @@ def run_pipeline(
     plot_years : tuple, optional
         ``(left, right)`` balance-year limits; a None end is set to cover
         every glacier's record.
+    reference_year : int or None, optional
+        Balance year at whose start every cumulative balance is zero; the
+        first year of each glacier's record when None.
 
     Returns
     -------
@@ -280,7 +326,10 @@ def run_pipeline(
         raise FileNotFoundError(f"No glacier-wide annual balances found in {data_path}")
 
     ba_series = [obs["Ba"].to_series() for obs in observations.values()]
-    ylim = balance_limit(ba_series + [s.dropna().cumsum() / CUMULATIVE_SCALE for s in ba_series])
+    cumulative = [
+        pd.Series(cumulative_balance(s.dropna().sort_index(), reference_year)[1] / CUMULATIVE_SCALE) for s in ba_series
+    ]
+    ylim = balance_limit(ba_series + cumulative)
     first = min(int(s.dropna().index.min()) for s in ba_series)
     last = max(int(s.dropna().index.max()) for s in ba_series)
     left, right = plot_years
@@ -291,7 +340,9 @@ def run_pipeline(
 
     rows = []
     for glacier, obs in observations.items():
-        png, summary = plot_annual_balance(obs, glacier, output_dir, ylim=ylim, plot_years=plot_years)
+        png, summary = plot_annual_balance(
+            obs, glacier, output_dir, ylim=ylim, plot_years=plot_years, reference_year=reference_year
+        )
         logger.info(
             "%s %d: Ba=%.2f m w.e., rank %d of %d (%.0f percentile), cumulative %.1f m w.e.",
             glacier,
@@ -348,6 +399,13 @@ def main(argv: Sequence[str] | None = None) -> pd.DataFrame:
         default=None,
         help="Right end of the year axis, as a date or a year. Default: covers every glacier.",
     )
+    parser.add_argument(
+        "--reference-year",
+        "--reference_year",
+        type=int,
+        default=None,
+        help="Balance year at whose start the cumulative balance is zero. Default: the first year of each record.",
+    )
     parser.add_argument("--force-overwrite", action="store_true", default=False, help="Re-download the archives.")
     args = parser.parse_args(list(argv) if argv is not None else None)
 
@@ -361,6 +419,7 @@ def main(argv: Sequence[str] | None = None) -> pd.DataFrame:
         glaciers=args.glaciers,
         force_overwrite=args.force_overwrite,
         plot_years=(plot_year(args.plot_start), plot_year(args.plot_end)),
+        reference_year=args.reference_year,
     )
     print(table.drop(columns="figure").to_string(index=False))
     return table

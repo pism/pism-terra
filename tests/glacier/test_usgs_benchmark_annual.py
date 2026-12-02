@@ -44,6 +44,23 @@ def test_annual_summary_ranks_like_usgs():
     assert ua.annual_summary(pd.Series([-1.0, 3.0], index=[1, 2]))["percentile"] == 100.0
 
 
+def test_cumulative_balance_is_zero_at_the_reference_year():
+    """
+    The line starts at zero by default and passes zero at the start of the reference year.
+    """
+    ba = pd.Series([-1.0, -2.0, 0.5], index=[2000, 2001, 2002])
+    x, y = ua.cumulative_balance(ba)
+    np.testing.assert_allclose(x, [1999.5, 2000.5, 2001.5, 2002.5])
+    np.testing.assert_allclose(y, [0.0, -1.0, -3.0, -2.5])
+
+    _, y = ua.cumulative_balance(ba, 2001)
+    np.testing.assert_allclose(y, [1.0, 0.0, -2.0, -1.5])
+    _, y = ua.cumulative_balance(ba, 2003)
+    np.testing.assert_allclose(y, [2.5, 1.5, -0.5, 0.0])
+    with pytest.raises(ValueError, match="outside the record"):
+        ua.cumulative_balance(ba, 1999)
+
+
 def test_display_name():
     """
     The release's run-together names get their spaces back.
@@ -77,3 +94,9 @@ def test_cli_end_to_end(tmp_path, usgs_release, monkeypatch):
     assert row["cumulative"] == pytest.approx(-3.5)
     assert (output_dir / "usgs_annual_balance_Foo.png").exists()
     assert (output_dir / "usgs_annual_balance_Foo.pdf").exists()
+
+    # The reference year moves the line, not the summary.
+    output_dir = tmp_path / "ref"
+    assert ua.cli(["--data-path", str(tmp_path), "--output-path", str(output_dir), "--reference-year", "2001"]) == 0
+    table = pd.read_csv(output_dir / "usgs_annual_balance_summary.csv").set_index("glacier")
+    assert table.loc["Foo", "cumulative"] == pytest.approx(-3.5)
