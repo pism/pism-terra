@@ -154,7 +154,7 @@ model = "given_carra2bias"
 'atmosphere.models' = "given,elevation_change,carra2_bias"
 ```
 
-See `pism_terra/config/s4f_calib_carra2_debm_enhanced_bias.toml` for a full
+See `pism_terra/config/docs_carra2_bias.toml` for a full
 configuration.
 
 ## Regenerating the figures
