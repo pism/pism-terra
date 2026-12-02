@@ -247,7 +247,6 @@ def test_dh_observations_are_staged_when_the_config_names_them(tmp_path, monkeyp
             cfg.campaign.as_params(),
             paths=ensure_local_structure(work_dir=tmp_path),
             force_overwrite=False,
-            data_path=None,
             include_projection=False,
         )
     except Exception:  # pylint: disable=broad-exception-caught
@@ -307,7 +306,6 @@ def test_a_config_without_dh_files_stages_as_before(tmp_path, monkeypatch):
             config,
             paths=ensure_local_structure(work_dir=tmp_path),
             force_overwrite=False,
-            data_path=None,
             include_projection=False,
         )
     except Exception:  # pylint: disable=broad-exception-caught
@@ -625,7 +623,6 @@ def test_stage_requests_the_grid_from_grids(tmp_path, monkeypatch):
             params,
             paths=ensure_local_structure(work_dir=tmp_path),
             force_overwrite=False,
-            data_path=None,
             include_projection=False,
         )
     except Exception:  # pylint: disable=broad-exception-caught

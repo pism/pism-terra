@@ -77,9 +77,11 @@ def main():
         earthdata_host = "urs.earthdata.nasa.gov"
         if earthdata_host not in netrc(netrc_file).hosts:
             with netrc_file.open("a", encoding="utf-8") as nrc:
-                nrc.write(f"machine {earthdata_host} login {os.environ['EARTHDATA_USERNAME']} password {os.environ['EARTHDATA_PASSWORD']}\n")
+                nrc.write(
+                    f"machine {earthdata_host} login {os.environ['EARTHDATA_USERNAME']} password {os.environ['EARTHDATA_PASSWORD']}\n"
+                )
     except KeyError:
-        log.exception("Earthdata Login credentials must be provided in either the `~/.netrc` file or in environment variables.")
+        print("Earthdata Login credentials must be provided in either the `~/.netrc` file or in environment variables.")
         raise
 
     (process_entry_point,) = {process for process in eps if process.name == args.process}
