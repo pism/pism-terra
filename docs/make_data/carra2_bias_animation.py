@@ -33,6 +33,15 @@ Make the animation on the S4F CARRA2 bias page::
         --outlines glacier_s4f_input/s4f_g.gpkg --elevation 1000 \
         -o docs/source/_static/s4f/carra2_bias_animation.gif \
         ~/storstrommen/terra/s4f_carra2_3d/carra2_daily_S4F_target_01.zarr
+
+``--outlines`` splits the cells into those on a glacier and those off one;
+``--cell`` (``on`` by default) says which to pick from, and ``--elevation``
+picks the one whose terrain is closest to it. The off-glacier animation::
+
+    python docs/make_data/carra2_bias_animation.py \
+        --outlines glacier_s4f_input/s4f_g.gpkg --elevation 1000 --cell off \
+        -o docs/source/_static/s4f/carra2_bias_animation_off_glacier.gif \
+        ~/storstrommen/terra/s4f_carra2_3d/carra2_daily_S4F_target_01.zarr
 """
 
 import sys
@@ -64,7 +73,7 @@ from carra2_bias_profile_figure import (  # noqa: E402
 )
 
 # Frames per stage: terrain, 2 m air, levels, fit, bias, zoom, hold.
-STAGES = {"terrain": 14, "t2m": 14, "levels": 40, "fit": 24, "bias": 14, "zoom": 22, "hold": 36}
+STAGES = {"terrain": 18, "t2m": 18, "levels": 60, "fit": 36, "bias": 18, "zoom": 26, "hold": 40}
 CAPTIONS = {
     "terrain": "1  CARRA2 terrain (orography) of the cell",
     "t2m": "2  CARRA2 2 m air temperature on that terrain",
@@ -258,7 +267,9 @@ def main() -> None:
     parser.add_argument("store", help="Daily CARRA2 store (zarr or NetCDF).")
     parser.add_argument("--outlines", nargs="*", default=None, help="Glacier outlines; pick a cell on/off glacier.")
     parser.add_argument("--cell", choices=("on", "off"), default="on", help="With --outlines, which cell to show.")
-    parser.add_argument("--elevation", type=float, default=1000.0, help="Terrain elevation of the cell, m.")
+    parser.add_argument(
+        "--elevation", type=float, default=1000.0, help="Pick the cell whose terrain is closest to this, m."
+    )
     parser.add_argument("--season", choices=tuple(SEASONS), default="summer", help="Season of the typical day.")
     parser.add_argument("--day", default=None, help="Date to show (default: the season's median-bias day).")
     parser.add_argument("--below", type=_parse_below, default=DEFAULT_BELOW, help="As in pism-carra2-bias-correction.")

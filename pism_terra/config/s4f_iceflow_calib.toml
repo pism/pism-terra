@@ -56,12 +56,12 @@ velocity = "its_live"
 'output.checkpoint.interval' = 24
 'output.compression_level'= 2
 'output.format' = "netcdf4_serial"
-'output.scalar.times' = "daily"
+'output.scalar.times' = "yearly"
 'output.size' = "medium"
-'output.sizes.medium' = "sftgif,velsurf_mag,mask,usurf"
+'output.sizes.medium' = "velsurf_mag"
 'output.spatial.file' = "none"
 'output.spatial.stop_missing' = 'no'
-'output.spatial.times' = 10
+'output.spatial.times' = 1000
 'output.spatial.vars' = "velsurf_mag"
 
 [grid]

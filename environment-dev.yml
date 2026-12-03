@@ -86,6 +86,7 @@ dependencies:
   - myst-parser
   # for notebooks and convenience
   - cdo
+  - gh
   - ncview
   - cmcrameri
   - bokeh
