@@ -380,6 +380,76 @@ def get_itslive_velocities_by_region_code(
     return ds
 
 
+def rotated_velocities(
+    x: np.ndarray,
+    y: np.ndarray,
+    src_x: np.ndarray,
+    src_y: np.ndarray,
+    src_vx: np.ndarray,
+    src_vy: np.ndarray,
+    to_src: Transformer,
+    from_src: Transformer,
+    eps: float = 10.0,
+    block_rows: int = 512,
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Interpolate a velocity field onto a grid in another projection and rotate its components.
+
+    Each grid point is projected into the source frame, the source components
+    are interpolated there, and the point is displaced along the velocity by
+    ``eps`` years forwards and backwards. Projecting the two displaced points
+    back and differencing them gives components along the grid's own axes,
+    whatever the rotation between the two projections.
+
+    The grid is processed ``block_rows`` rows at a time, so memory beyond the
+    two results stays at a few blocks rather than many copies of the grid.
+
+    Parameters
+    ----------
+    x, y : numpy.ndarray
+        1-D coordinates of the target grid, in its projection.
+    src_x, src_y : numpy.ndarray
+        1-D coordinates of the source field.
+    src_vx, src_vy : numpy.ndarray
+        Source components, shape ``(len(src_y), len(src_x))``.
+    to_src, from_src : pyproj.Transformer
+        Transformers from the target to the source projection and back
+        (``always_xy=True``).
+    eps : float, default 10.0
+        Half-length of the displacement, in the time unit of the velocity.
+    block_rows : int, default 512
+        Rows of the target grid handled at once.
+
+    Returns
+    -------
+    tuple of numpy.ndarray
+        The float32 components ``(vx, vy)`` along the target grid's axes, shape
+        ``(len(y), len(x))``; NaN where the source has no value or the point
+        lies outside it.
+    """
+    # ``bounds_error=False`` makes points that land just outside the source
+    # (or in its nodata regions) fall back to NaN instead of raising.
+    interpolator_vx = RegularGridInterpolator((src_y, src_x), src_vx, bounds_error=False, fill_value=np.nan)
+    interpolator_vy = RegularGridInterpolator((src_y, src_x), src_vy, bounds_error=False, fill_value=np.nan)
+
+    x = np.asarray(x, dtype=float)
+    y = np.asarray(y, dtype=float)
+    vx = np.empty((y.size, x.size), dtype=np.float32)
+    vy = np.empty((y.size, x.size), dtype=np.float32)
+    for start in range(0, y.size, block_rows):
+        rows = slice(start, start + block_rows)
+        X, Y = np.meshgrid(x, y[rows])
+        X_, Y_ = to_src.transform(X, Y)
+        del X, Y
+        vx_pts = interpolator_vx((Y_, X_))
+        vy_pts = interpolator_vy((Y_, X_))
+        X0_plus, Y0_plus = from_src.transform(X_ + eps * vx_pts, Y_ + eps * vy_pts)
+        X0_minus, Y0_minus = from_src.transform(X_ - eps * vx_pts, Y_ - eps * vy_pts)
+        vx[rows] = (X0_plus - X0_minus) / (2 * eps)
+        vy[rows] = (Y0_plus - Y0_minus) / (2 * eps)
+    return vx, vy
+
+
 def glacier_velocities_from_grid(
     target_grid: xr.Dataset,
     geometries: collections.abc.Iterable,
@@ -464,40 +534,20 @@ def glacier_velocities_from_grid(
         src_crs = ds.rio.crs
         t = Transformer.from_crs(dst_crs, src_crs, always_xy=True)
         t_inv = Transformer.from_crs(src_crs, dst_crs, always_xy=True)
-        # Define DEM grid
-        X, Y = np.meshgrid(target_grid.x, target_grid.y)
-
-        # Project to ITSLive grid
-        X_, Y_ = t.transform(X, Y)
-
-        # Build ITSLive interpolants. ``bounds_error=False`` makes points that
-        # land just outside the clipped tile (or in ITS_LIVE nodata regions)
-        # fall back to NaN instead of raising; they're zeroed later.
-        interpolator_vx = RegularGridInterpolator(
-            (ds.y, ds.x), ds.vx.values.squeeze(), bounds_error=False, fill_value=np.nan
+        # Interpolate and rotate in blocks of rows: the full-grid version holds
+        # over a dozen float64 copies of the grid at once, which is more than
+        # 80 GB on an aggregate-sized 100 m domain.
+        vx, vy = rotated_velocities(
+            target_grid.x.values,
+            target_grid.y.values,
+            ds.x.values,
+            ds.y.values,
+            ds.vx.values.squeeze(),
+            ds.vy.values.squeeze(),
+            t,
+            t_inv,
+            eps=EPS,
         )
-        interpolator_vy = RegularGridInterpolator(
-            (ds.y, ds.x), ds.vy.values.squeeze(), bounds_error=False, fill_value=np.nan
-        )
-
-        # Interpolate dem grid points
-        vx_pts = interpolator_vx((Y_, X_))
-        vy_pts = interpolator_vy((Y_, X_))
-
-        # Finite difference displacement
-        X_plus = X_ + EPS * vx_pts
-        Y_plus = Y_ + EPS * vy_pts
-
-        X_minus = X_ - EPS * vx_pts
-        Y_minus = Y_ - EPS * vy_pts
-
-        # Transform displaced points back to project grid
-        X0_plus, Y0_plus = t_inv.transform(X_plus, Y_plus)
-        X0_minus, Y0_minus = t_inv.transform(X_minus, Y_minus)
-
-        # Calculate velocities
-        vx = (X0_plus - X0_minus) / (2 * EPS)
-        vy = (Y0_plus - Y0_minus) / (2 * EPS)
 
         # Reproject to the glacier's target CRS to match the PISM grid
         ds_clipped = ds.rio.reproject_match(target_grid, resampling=Resampling.bilinear).rio.clip(
@@ -527,8 +577,9 @@ def glacier_velocities_from_grid(
         ds_clipped["u_observed"] = ds_clipped["vx"].fillna(0)
         ds_clipped["v_observed"] = ds_clipped["vy"].fillna(0)
 
-        ds_clipped["zeta_fixed_mask"] = xr.where(v_missing, 1, 0).fillna(0).astype(int)
-        ds_clipped["vel_misfit_weight"] = xr.where(v_missing, 0, 1).fillna(0).astype(int)
+        # One byte per cell is plenty for a 0/1 mask (and an eighth of the default integer).
+        ds_clipped["zeta_fixed_mask"] = v_missing.astype("int8")
+        ds_clipped["vel_misfit_weight"] = (~v_missing).astype("int8")
         ds_clipped["vel_misfit_weight"].attrs.update(
             {"units": "1", "long_name": "misfit weight (1=trust obs, 0=ignore)"}
         )

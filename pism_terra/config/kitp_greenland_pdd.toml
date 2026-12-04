@@ -47,7 +47,6 @@ version = "v4"
 'geometry.front_retreat.use_cfl' = 'yes'
 'geometry.part_grid.enabled' = 'yes'
 'geometry.remove_icebergs' = 'yes'
-'geometry.update.enabled' = "yes"
 
 ['input']
 
@@ -61,18 +60,17 @@ version = "v4"
 [reporting]
 
 'output.ISMIP' = "no"
-'output.checkpoint.interval' = 24
+'output.checkpoint.interval' = 72
 'output.compression_level' = 2
 'output.experiment_id_max_length' = 100
 'output.format' = "netcdf4_parallel"
 'output.scalar.file' = "none"
 'output.scalar.times' = "monthly"
 'output.size' = "none"
-'output.sizes.medium' = "sftgif,velsurf_mag,mask,usurf"
 'output.spatial.file' = "none"
 'output.spatial.stop_missing' = 'no'
-'output.spatial.times' = "monthly"
-'output.spatial.vars' = "climatic_mass_balance,mass_fluxes,pdd_fluxes"
+'output.spatial.times' = "yearly"
+'output.spatial.vars' = "effective_air_temp,effective_precipitation,thk,velsurf_mag,velbase_mag,mask,usurf,ice_mass,mass_fluxes,ice_mass_transport_across_grounding_line,pdd_fluxes,limnsw"
 
 [grid]
 
@@ -82,7 +80,7 @@ version = "v4"
 'grid.Mz' = 101
 'grid.allow_extrapolation' = "yes"
 'grid.file' = "none"
-resolution = "4500m"
+resolution = "1200m"
 
 [energy]
 
@@ -98,11 +96,7 @@ model = "enthalpy"
 
 [stress_balance]
 
-model = 'none'
-
-[stress_balance.options.none]
-
-'stress_balance.model' = "none"
+model = 'hybrid'
 
 [stress_balance.options.blatter]
 
@@ -156,15 +150,15 @@ model = "pdd"
 
 [surface.options.debm]
 
-'surface.debm_simple.air_temp_all_precip_as_rain' = 275.0
-'surface.debm_simple.air_temp_all_precip_as_snow' = 272.0
+'surface.debm_simple.air_temp_all_precip_as_rain' = 275.15
+'surface.debm_simple.air_temp_all_precip_as_snow' = 273.15
 'surface.debm_simple.albedo_input.file' = "none"
 'surface.debm_simple.albedo_input.periodic' = "yes"
-'surface.debm_simple.c1' = 42
-'surface.debm_simple.c2' = -128
+'surface.debm_simple.c1' = 29
+'surface.debm_simple.c2' = -93
 'surface.debm_simple.insolation_model' = "simple"
 'surface.debm_simple.interpret_precip_as_snow' = "no"
-'surface.debm_simple.refreeze' = 0.4
+'surface.debm_simple.refreeze' = 0.6
 'surface.debm_simple.refreeze_ice_melt' = "no"
 'surface.models' = "debm_simple"
 
@@ -176,7 +170,7 @@ model = "pdd"
 
 [atmosphere]
 
-model = "given"
+model = "given_elevation_change"
 
 [atmosphere.options.given]
 
