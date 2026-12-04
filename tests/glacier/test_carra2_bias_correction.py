@@ -865,3 +865,67 @@ def test_half_record_stability_sees_a_shift(tmp_path):
     np.testing.assert_allclose(linear["annual_rms_diff"], 1.0, atol=0.05)
     np.testing.assert_allclose(linear["jja_diff"], 1.0, atol=0.05)
     assert (linear["cycle_rms_diff"] < 0.05).all()
+
+
+def test_main_writes_presentation_figures(tmp_path):
+    """
+    Write a large-type 16:9 set besides the detailed figures, cropped at --max-elevation.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Pytest temporary directory.
+    """
+    # pylint: disable-next=import-outside-toplevel
+    from PIL import Image
+
+    store = synthetic_store(tmp_path / "carra2_daily_test.zarr", "2004-01-01", "2004-12-31")
+    outlines = tmp_path / "outlines.gpkg"
+    glacier_outline().to_file(outlines)
+    out = tmp_path / "out"
+
+    argv = [str(store), "--outlines", str(outlines), "--output-path", str(out), "--dpi", "50"]
+    assert mod.main([*argv, "--max-elevation", "1500"]) == 0
+    for name in ("bias_by_elevation", "bias_seasonal_fit"):
+        with Image.open(out / f"{name}_presentation.png") as image:
+            width, height = image.size
+        assert abs(width / height - 16 / 9) < 0.02, name
+        assert (out / f"{name}.png").exists()
+
+
+def test_presentation_figure_is_cropped_and_has_large_type(tmp_path):
+    """
+    Show only the bins below the top elevation, in large type, with no equation panel.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Pytest temporary directory.
+    """
+    store = synthetic_store(tmp_path / "carra2_daily_test.zarr", "2004-01-01", "2004-12-31")
+    outlines = tmp_path / "outlines.gpkg"
+    glacier_outline().to_file(outlines)
+    out = tmp_path / "out"
+    assert mod.main([str(store), "--outlines", str(outlines), "--output-path", str(out), "--dpi", "50"]) == 0
+    medians = pd.read_csv(out / "bias_by_elevation_medians.csv")
+    fits = pd.read_csv(out / "bias_seasonal_fit.csv", index_col=["category", "elevation_model"])
+    daily = pd.read_csv(out / "bias_daily_medians.csv")
+    ds = mod.open_carra2(store)
+    hist = mod.bias_histograms(ds, mod.glacier_mask(ds, mod.read_vectors([outlines])))
+    annual = mod.annual_histograms([hist])
+    width = mod.DEFAULT_BIN_WIDTH
+    top = float(np.sort(medians["centre"].unique())[1] + width / 2)
+
+    fig = mod.plot_bias_by_elevation(annual, medians, fits, max_elevation=top, presentation=True)
+    (ax,) = fig.axes
+    assert ax.get_ylim()[1] == top
+    assert ax.xaxis.label.get_fontsize() == mod.FIGURE_STYLES["presentation"]["font"]
+    detailed = mod.plot_bias_by_elevation(annual, medians, fits)
+    assert len(detailed.axes) == 2 and detailed.axes[0].get_ylim()[1] > top
+
+    seasonal = mod.plot_seasonal_fit(daily, fits, max_elevation=top, presentation=True)
+    # Two panels and the colour bar, whose top is the highest bin shown.
+    assert len(seasonal.axes) == 3
+    assert seasonal.axes[2].get_ylim()[1] == top - width / 2
+    with pytest.raises(ValueError, match="no elevation bin"):
+        mod.plot_bias_by_elevation(annual, medians, fits, max_elevation=0.0, presentation=True)

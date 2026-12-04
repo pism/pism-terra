@@ -46,7 +46,9 @@ melt days -- has to count. ``--fit median`` makes it follow the median
 instead (least absolute deviations), the typical day, which that tail does
 not pull up. Several years pool into one cycle. It writes the medians, the fit and the fitted cycle per bin as
 CSV, and figures of the bias against elevation and against the day of the
-year.
+year, each twice: in detail for reports, and with large type on a 16:9
+slide (``*_presentation.png``). ``--max-elevation`` crops the figures, not
+the fits.
 
 The bias is never held for the whole domain: the store is read one chunk
 of the grid at a time and the bias counted into histograms per day,
@@ -1905,12 +1907,83 @@ def _histogram_violin(
     ax.plot([median, median], [position - at_median, position + at_median], color="k", lw=1.5)
 
 
+#: Type and line sizes of the figures: the detailed set for reports, and the
+#: presentation set, with large type, a 16:9 shape and no equation panel.
+FIGURE_STYLES: dict[str, dict[str, float]] = {
+    "report": {"font": 10.0, "small": 7.0, "legend": 8.0, "title": 11.0, "line": 2.2, "cycle": 1.6, "dot": 3.0},
+    "presentation": {
+        "font": 18.0,
+        "small": 13.0,
+        "legend": 15.0,
+        "title": 20.0,
+        "line": 4.0,
+        "cycle": 3.0,
+        "dot": 12.0,
+    },
+}
+
+#: Size of the presentation figures, inches: a 16:9 slide.
+PRESENTATION_SIZE = (13.33, 7.5)
+
+
+def _figure_rc(style: Mapping[str, float]) -> dict[str, Any]:
+    """
+    Set matplotlib's type sizes for a figure style.
+
+    Parameters
+    ----------
+    style : mapping
+        An entry of :data:`FIGURE_STYLES`.
+
+    Returns
+    -------
+    dict
+        The rcParams for :func:`matplotlib.rc_context`.
+    """
+    return {
+        "font.size": style["font"],
+        "axes.labelsize": style["font"],
+        "axes.titlesize": style["title"],
+        "xtick.labelsize": style["font"],
+        "ytick.labelsize": style["font"],
+        "legend.fontsize": style["legend"],
+        "legend.title_fontsize": style["legend"],
+        "figure.titlesize": style["title"],
+    }
+
+
+def _below(centres: np.ndarray, bin_width: float, max_elevation: float | None) -> np.ndarray:
+    """
+    Tell which bins lie wholly below a top elevation.
+
+    Parameters
+    ----------
+    centres : numpy.ndarray
+        Bin centres, m.
+    bin_width : float
+        Width of the bins, m.
+    max_elevation : float or None
+        Top of the range, m; None keeps every bin.
+
+    Returns
+    -------
+    numpy.ndarray
+        Boolean, True for the bins kept.
+    """
+    centres = np.asarray(centres, dtype=float)
+    if max_elevation is None:
+        return np.ones(centres.shape, dtype=bool)
+    return centres + bin_width / 2 <= max_elevation + 1e-6 * bin_width
+
+
 def plot_bias_by_elevation(
     annual: xr.Dataset,
     medians: pd.DataFrame,
     fits: pd.DataFrame,
     bin_width: float = DEFAULT_BIN_WIDTH,
     title: str | None = None,
+    max_elevation: float | None = None,
+    presentation: bool = False,
 ) -> Figure:
     """
     Plot the bias distribution per elevation bin, on and off glacier, with the fitted cycle.
@@ -1922,7 +1995,8 @@ def plot_bias_by_elevation(
     elevations as their annual mean (exponential solid, linear dashed), the
     better one by BIC with a band spanning its seasonal cycle's minimum to
     maximum. A panel below gives every fit's equation, fitted values and
-    statistics.
+    statistics. The presentation version leaves out that panel and the cell
+    counts, and puts the legend beside the axes.
 
     Parameters
     ----------
@@ -1936,70 +2010,104 @@ def plot_bias_by_elevation(
         Width of the bins, m.
     title : str or None, optional
         Figure title.
+    max_elevation : float or None, optional
+        Show only the bins wholly below this, m, and the profiles up to it.
+        The fits are unchanged.
+    presentation : bool, default False
+        Large type on a 16:9 figure, without the equation panel.
 
     Returns
     -------
     matplotlib.figure.Figure
         The figure.
     """
+    style = FIGURE_STYLES["presentation" if presentation else "report"]
+    medians = medians[_below(medians["centre"].to_numpy(), bin_width, max_elevation)]
+    if medians.empty:
+        raise ValueError(f"no elevation bin lies below {max_elevation} m")
     centres = np.sort(medians["centre"].unique())
+    edges = np.append(centres - bin_width / 2, centres[-1] + bin_width / 2)
     values = annual["value"].values
     step = float(annual.attrs["step"])
-    height = max(5.0, 0.5 * centres.size + 2)
-    fig, (ax, text_ax) = plt.subplots(
-        2, 1, figsize=(10, height + 2.0), height_ratios=[height, 2.0], constrained_layout=True
-    )
-    for category, (color, shift) in CATEGORIES.items():
-        rows = medians[(medians["category"] == category) & (medians["count"] > 1)]
-        for centre, cells in zip(rows["centre"], rows["cells"]):
-            counts = annual["counts"].sel(category=category, centre=centre).values
-            position = centre + shift * bin_width
-            _histogram_violin(ax, values, counts, position, 0.225 * bin_width, color, step)
-            ax.annotate(
-                str(int(cells)),
-                (1.0, position),
-                xycoords=("axes fraction", "data"),
-                xytext=(3, 0),
-                textcoords="offset points",
-                va="center",
-                fontsize=7,
-                color=color,
+    with matplotlib.rc_context(_figure_rc(style)):
+        if presentation:
+            fig, ax = plt.subplots(figsize=PRESENTATION_SIZE, constrained_layout=True)
+            text_ax = None
+        else:
+            height = max(5.0, 0.5 * centres.size + 2)
+            fig, (ax, text_ax) = plt.subplots(
+                2, 1, figsize=(10, height + 2.0), height_ratios=[height, 2.0], constrained_layout=True
             )
-        if not rows.empty:
-            ax.plot([], [], "s", color=color, alpha=0.7, label=category.replace("_", " "))
+        for category, (color, shift) in CATEGORIES.items():
+            rows = medians[(medians["category"] == category) & (medians["count"] > 1)]
+            for centre, cells in zip(rows["centre"], rows["cells"]):
+                counts = annual["counts"].sel(category=category, centre=centre).values
+                position = centre + shift * bin_width
+                _histogram_violin(ax, values, counts, position, 0.225 * bin_width, color, step)
+                if presentation:
+                    continue
+                ax.annotate(
+                    str(int(cells)),
+                    (1.0, position),
+                    xycoords=("axes fraction", "data"),
+                    xytext=(3, 0),
+                    textcoords="offset points",
+                    va="center",
+                    fontsize=style["small"],
+                    color=color,
+                )
+            if not rows.empty:
+                ax.plot([], [], "s", color=color, alpha=0.7, label=category.replace("_", " "))
 
-        for fit in _fit_rows(fits, category):
-            z_line = np.linspace(fit["z_min"], fit["z_max"], 200)
-            mean = annual_mean(fit, z_line)
-            if fit["best"]:
-                amplitude, _ = seasonal_cycle(fit, z_line)
-                ax.fill_betweenx(z_line, mean - amplitude, mean + amplitude, color=color, alpha=0.15, lw=0, zorder=3)
-            style = PROFILE_STYLES[fit["elevation_model"]]
-            ax.plot(
-                mean,
-                z_line,
-                color=color,
-                lw=2.2,
-                ls=style,
-                zorder=4,
-                label=f"{category.replace('_', ' ')}, {fit['elevation_model']}",
-            )
+            for fit in _fit_rows(fits, category):
+                z_max = fit["z_max"] if max_elevation is None else min(fit["z_max"], edges[-1])
+                if z_max <= fit["z_min"]:
+                    continue
+                z_line = np.linspace(fit["z_min"], z_max, 200)
+                mean = annual_mean(fit, z_line)
+                if fit["best"]:
+                    amplitude, _ = seasonal_cycle(fit, z_line)
+                    ax.fill_betweenx(
+                        z_line, mean - amplitude, mean + amplitude, color=color, alpha=0.15, lw=0, zorder=3
+                    )
+                ax.plot(
+                    mean,
+                    z_line,
+                    color=color,
+                    lw=style["line"],
+                    ls=PROFILE_STYLES[fit["elevation_model"]],
+                    zorder=4,
+                    label=f"{category.replace('_', ' ')}, {fit['elevation_model']}",
+                )
 
-    edges = np.append(centres - bin_width / 2, centres[-1] + bin_width / 2)
-    ax.axvline(0, color="k", lw=0.8)
-    ax.set_yticks(edges)
-    ax.set_ylim(edges[0], edges[-1])
-    ax.set_xlabel("Level fit at the terrain − 2 m air temperature (K)")
-    ax.set_ylabel(f"CARRA2 terrain elevation (m), {bin_width:g} m bins")
-    ax.set_title(title or "Free-air extrapolation vs CARRA2 2 m temperature, every grid cell", fontsize=11)
-    loss = str(fits["loss"].iloc[0]) if "loss" in fits and not fits.empty else "mean"
-    ax.legend(loc="upper right", title=f"cells and annual {loss} fits", fontsize=8)
-    ax.grid(axis="x", alpha=0.3)
-    _equation_panel(text_ax, fits)
+        ax.axvline(0, color="k", lw=0.8)
+        ax.set_yticks(edges)
+        ax.set_ylim(edges[0], edges[-1])
+        loss = str(fits["loss"].iloc[0]) if "loss" in fits and not fits.empty else "mean"
+        if presentation:
+            ax.set_xlabel("Free-air fit at the terrain − 2 m air temperature (K)")
+            ax.set_ylabel("Terrain elevation (m)")
+            ax.set_title(title or "CARRA2 near-surface temperature bias")
+            ax.legend(loc="upper left", bbox_to_anchor=(1.01, 1.0), frameon=False, title=f"annual {loss} fits")
+        else:
+            ax.set_xlabel("Level fit at the terrain − 2 m air temperature (K)")
+            ax.set_ylabel(f"CARRA2 terrain elevation (m), {bin_width:g} m bins")
+            ax.set_title(title or "Free-air extrapolation vs CARRA2 2 m temperature, every grid cell")
+            ax.legend(loc="upper right", title=f"cells and annual {loss} fits")
+        ax.grid(axis="x", alpha=0.3)
+        if text_ax is not None:
+            _equation_panel(text_ax, fits)
     return fig
 
 
-def plot_seasonal_fit(daily: pd.DataFrame, fits: pd.DataFrame, min_cells: int = DEFAULT_MIN_CELLS) -> Figure:
+def plot_seasonal_fit(
+    daily: pd.DataFrame,
+    fits: pd.DataFrame,
+    min_cells: int = DEFAULT_MIN_CELLS,
+    bin_width: float = DEFAULT_BIN_WIDTH,
+    max_elevation: float | None = None,
+    presentation: bool = False,
+) -> Figure:
     """
     Plot the daily median bias against the day of the year, with the better fit's cycle.
 
@@ -2016,47 +2124,65 @@ def plot_seasonal_fit(daily: pd.DataFrame, fits: pd.DataFrame, min_cells: int = 
         Output of :func:`fit_categories`.
     min_cells : int, default :data:`DEFAULT_MIN_CELLS`
         Fewest cells behind a median shown.
+    bin_width : float, default :data:`DEFAULT_BIN_WIDTH`
+        Width of the bins, m.
+    max_elevation : float or None, optional
+        Show only the bins wholly below this, m. The fits are unchanged.
+    presentation : bool, default False
+        Large type on a 16:9 figure, without the equation panel.
 
     Returns
     -------
     matplotlib.figure.Figure
         The figure.
     """
+    style = FIGURE_STYLES["presentation" if presentation else "report"]
     used = daily[daily["cells"] >= min_cells]
+    used = used[_below(used["centre"].to_numpy(), bin_width, max_elevation)]
+    if used.empty:
+        raise ValueError("no daily median is left to plot")
     norm = matplotlib.colors.Normalize(float(used["centre"].min()), float(used["centre"].max()))
     cmap = matplotlib.colormaps["viridis"]
-    fig = plt.figure(figsize=(13, 7.0), constrained_layout=True)
-    grid = fig.add_gridspec(2, len(CATEGORIES), height_ratios=[4.8, 1.8])
-    axes = [fig.add_subplot(grid[0, 0])]
-    axes += [fig.add_subplot(grid[0, i], sharey=axes[0]) for i in range(1, len(CATEGORIES))]
     days = np.arange(1, 366)
     # Day of the year each month starts on, in a 365-day year.
     month_starts = 1 + np.cumsum([0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30])
-    for ax, category in zip(axes, CATEGORIES):
-        rows = used[used["category"] == category]
-        doy = rows["fraction"].to_numpy() * 365.0 + 0.5
-        ax.scatter(doy, rows["median"], c=cmap(norm(rows["centre"])), s=3, alpha=0.35, lw=0)
-        fit_rows = _fit_rows(fits, category)
-        if fit_rows:
-            fit = fit_rows[0]
-            for centre in np.sort(rows["centre"].unique()):
-                curve = seasonal_curve(fit, centre, (days - 0.5) / 365.0)
-                ax.plot(days, curve, color=cmap(norm(centre)), lw=1.6)
-            ax.set_title(
-                f"{category.replace('_', ' ')}, {fit['elevation_model']} profile: " f"{fit_label(fit)}",
-                fontsize=10,
-            )
+    with matplotlib.rc_context(_figure_rc(style)):
+        if presentation:
+            fig = plt.figure(figsize=PRESENTATION_SIZE, constrained_layout=True)
+            grid = fig.add_gridspec(1, len(CATEGORIES))
         else:
-            ax.set_title(f"{category.replace('_', ' ')}: no fit", fontsize=10)
-        ax.axhline(0, color="k", lw=0.8)
-        ax.set_xticks(month_starts, [m[0] for m in MONTH_LABELS])
-        ax.set_xlim(1, 366)
-        ax.set_xlabel("Day of the year")
-        ax.grid(alpha=0.3)
-    axes[0].set_ylabel("Daily median bias per elevation bin (K)")
-    fig.colorbar(matplotlib.cm.ScalarMappable(norm=norm, cmap=cmap), ax=axes, label="Bin elevation (m)")
-    _equation_panel(fig.add_subplot(grid[1, :]), fits)
-    fig.suptitle("Free-air extrapolation vs CARRA2 2 m temperature: elevation profile with a yearly cycle")
+            fig = plt.figure(figsize=(13, 7.0), constrained_layout=True)
+            grid = fig.add_gridspec(2, len(CATEGORIES), height_ratios=[4.8, 1.8])
+        axes = [fig.add_subplot(grid[0, 0])]
+        axes += [fig.add_subplot(grid[0, i], sharey=axes[0]) for i in range(1, len(CATEGORIES))]
+        for ax, category in zip(axes, CATEGORIES):
+            rows = used[used["category"] == category]
+            doy = rows["fraction"].to_numpy() * 365.0 + 0.5
+            ax.scatter(doy, rows["median"], c=cmap(norm(rows["centre"])), s=style["dot"], alpha=0.35, lw=0)
+            fit_rows = _fit_rows(fits, category)
+            name = category.replace("_", " ")
+            if fit_rows:
+                fit = fit_rows[0]
+                for centre in np.sort(rows["centre"].unique()):
+                    curve = seasonal_curve(fit, centre, (days - 0.5) / 365.0)
+                    ax.plot(days, curve, color=cmap(norm(centre)), lw=style["cycle"])
+                ax.set_title(name if presentation else f"{name}, {fit['elevation_model']} profile: {fit_label(fit)}")
+            else:
+                ax.set_title(f"{name}: no fit")
+            ax.axhline(0, color="k", lw=0.8)
+            ax.set_xticks(month_starts, [m[0] for m in MONTH_LABELS])
+            ax.set_xlim(1, 366)
+            ax.set_xlabel("Month" if presentation else "Day of the year")
+            ax.grid(alpha=0.3)
+        for ax in axes[1:]:
+            ax.tick_params(labelleft=False)
+        axes[0].set_ylabel("Daily median bias (K)" if presentation else "Daily median bias per elevation bin (K)")
+        fig.colorbar(matplotlib.cm.ScalarMappable(norm=norm, cmap=cmap), ax=axes, label="Terrain elevation (m)")
+        if presentation:
+            fig.suptitle("CARRA2 temperature bias through the year")
+        else:
+            _equation_panel(fig.add_subplot(grid[1, :]), fits)
+            fig.suptitle("Free-air extrapolation vs CARRA2 2 m temperature: elevation profile with a yearly cycle")
     return fig
 
 
@@ -2206,6 +2332,12 @@ def _parser() -> ArgumentParser:
     parser.add_argument("--no-anon", dest="anon", action="store_false", help="Read S3 with your AWS credentials.")
     parser.add_argument("--dpi", type=int, default=300, help="Resolution of the figures.")
     parser.add_argument(
+        "--max-elevation",
+        type=float,
+        default=None,
+        help="Show only the elevation bins below this (m) in the figures; the fits still use every bin.",
+    )
+    parser.add_argument(
         "--harmonics",
         type=int,
         default=DEFAULT_HARMONICS,
@@ -2300,12 +2432,33 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not stability.empty:
         halves.to_csv(output / "bias_seasonal_fit_halves.csv")
         stability.to_csv(output / "bias_half_stability.csv")
-    for name, figure in (
-        ("bias_by_elevation.png", plot_bias_by_elevation(annual, medians, fits, bin_width=args.bin_width)),
-        ("bias_seasonal_fit.png", plot_seasonal_fit(daily, fits, min_cells=args.min_cells)),
-    ):
-        figure.savefig(output / name, dpi=args.dpi)
-        plt.close(figure)
+    for suffix, presentation in (("", False), ("_presentation", True)):
+        for name, figure in (
+            (
+                "bias_by_elevation",
+                plot_bias_by_elevation(
+                    annual,
+                    medians,
+                    fits,
+                    bin_width=args.bin_width,
+                    max_elevation=args.max_elevation,
+                    presentation=presentation,
+                ),
+            ),
+            (
+                "bias_seasonal_fit",
+                plot_seasonal_fit(
+                    daily,
+                    fits,
+                    min_cells=args.min_cells,
+                    bin_width=args.bin_width,
+                    max_elevation=args.max_elevation,
+                    presentation=presentation,
+                ),
+            ),
+        ):
+            figure.savefig(output / f"{name}{suffix}.png", dpi=args.dpi)
+            plt.close(figure)
 
     if not fits.empty:
         columns = ["rmse", "mae", "r2", "r2_ceiling", "sigma_extra", "bic", "best"]

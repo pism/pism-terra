@@ -365,7 +365,7 @@ def main() -> None:
         f"temperature\n(below={below}; hollow = level below terrain, grey = not in fit)",
         fontsize=11,
     )
-    fig.savefig(args.output, dpi=200)
+    fig.savefig(args.output, dpi=300)
     print(f"wrote {args.output}")
 
 
