@@ -1178,8 +1178,11 @@ def bathymetry_from_grid(
         accepted (e.g., ``"/vsis3/bucket/key.tif"`` or
         ``"/vsicurl/https://.../bathymetry.tif"``).
     path : str or pathlib.Path, default ``"tmp.nc"``
-        Cache file for the clipped/reprojected output. When present and valid
-        (per :func:`check_rio`), it is opened instead of re-fetching.
+        Cache file for the clipped/reprojected output. When present, valid
+        (per :func:`check_rio`) and on the same ``x``/``y`` coordinates as
+        ``target_grid``, it is opened instead of re-fetching. A cache left by a
+        run on a different grid (another outline buffer or resolution) is
+        rebuilt.
     force_overwrite : bool, default ``False``
         If ``True``, ignore any existing cache at ``path`` and regenerate.
 
@@ -1194,7 +1197,19 @@ def bathymetry_from_grid(
     print("Generate Bathymetry")
     print("-" * 120)
 
-    if (not check_rio(path)) or force_overwrite:
+    cached = None
+    if not force_overwrite and check_rio(path):
+        with xr.open_dataset(path) as ds:
+            same_grid = all(
+                ds[dim].shape == target_grid[dim].shape and np.allclose(ds[dim].values, target_grid[dim].values)
+                for dim in ("x", "y")
+            )
+        if same_grid:
+            cached = xr.open_dataset(path)["bathymetry"]
+        else:
+            print(f"{path} is on a different grid than the target; rebuilding it")
+
+    if cached is None:
 
         path = Path(path)
         path.unlink(missing_ok=True)
@@ -1231,5 +1246,5 @@ def bathymetry_from_grid(
         out.to_netcdf(path)
 
     else:
-        out = xr.open_dataset(path)["bathymetry"]
+        out = cached
     return out
