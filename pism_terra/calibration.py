@@ -129,7 +129,7 @@ def squared_error_blocks(sim, obs, block_size, dim="exp_id"):
     block_y = max(1, min(block_size, sim.sizes["y"]))
     block_x = max(1, min(block_size, sim.sizes["x"]))
     sq_err = (sim - obs) ** 2
-    valid = np.isfinite(sq_err).all(dim=dim)
+    valid = xr.ufuncs.isfinite(sq_err).all(dim=dim)
     windows = {"y": block_y, "x": block_x, "boundary": "trim"}
     sums = sq_err.where(valid, 0.0).coarsen(**windows).sum().stack(block=("y", "x"))
     counts = valid.astype("int64").coarsen(**windows).sum().stack(block=("y", "x"))

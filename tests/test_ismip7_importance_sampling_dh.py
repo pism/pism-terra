@@ -436,7 +436,7 @@ def test_observation_uncertainty_has_a_floor(case):
     obs = load_observations(observed[0], 0.1, 0.5)
     assert "dh_error" in obs
     assert float(obs["dh_error"].min()) == pytest.approx(0.5)
-    expected = np.maximum(0.1 * abs(obs["dh"]), 0.5)
+    expected = (0.1 * abs(obs["dh"])).clip(min=0.5)
     np.testing.assert_allclose(obs["dh_error"].values, expected.values, equal_nan=True)
 
 
@@ -596,7 +596,7 @@ def test_load_observations_falls_back_when_there_is_no_error(case):
     _, _, observed = case
     obs = load_observations(observed[0], 0.1, 0.5, max_error=None)
     assert ERROR_VAR in obs
-    expected = np.maximum(0.1 * abs(obs["dh"]), 0.5)
+    expected = (0.1 * abs(obs["dh"])).clip(min=0.5)
     np.testing.assert_allclose(obs[ERROR_VAR].values, expected.values, equal_nan=True)
 
 
