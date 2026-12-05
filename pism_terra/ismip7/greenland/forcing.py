@@ -1154,6 +1154,134 @@ def prepare_dh_observations(
     return products
 
 
+def inverse_observations(
+    vx: xr.DataArray,
+    vy: xr.DataArray,
+    bed: xr.DataArray,
+    thickness: xr.DataArray,
+    ice_mask: xr.DataArray,
+    basins: xr.DataArray,
+) -> xr.Dataset:
+    """
+    Assemble the observation file of a PISM inversion from velocities and geometry.
+
+    All inputs share one grid. The velocities become ``u_observed`` and
+    ``v_observed`` (and their speed ``v``); grounded ice, by PISM's flotation
+    criterion (``src/util/Mask.hh``), sets where the till yield stress is
+    inverted for and where the misfit counts.
+
+    Parameters
+    ----------
+    vx, vy : xarray.DataArray
+        Observed velocity components (m/yr); NaN where unobserved.
+    bed : xarray.DataArray
+        Bed elevation (m).
+    thickness : xarray.DataArray
+        Ice thickness (m).
+    ice_mask : xarray.DataArray
+        True where the observations show ice.
+    basins : xarray.DataArray
+        Integer basin mask, stored as ``basins``.
+
+    Returns
+    -------
+    xarray.Dataset
+        ``vx``, ``vy``, ``v``, ``u_observed``, ``v_observed``,
+        ``zeta_fixed_mask`` (1 = tauc fixed), ``vel_misfit_weight``
+        (1 = trust the observation), ``basins`` and ``tauc_prior``, with the
+        EPSG:3413 grid mapping ``mapping``.
+    """
+    rho_ice = 910.0  # constants.ice.density
+    rho_sea_water = 1028.0  # constants.sea_water.density
+    ice_free_thickness = 0.01  # geometry.ice_free_thickness_standard
+    sea_level = 0.0
+    alpha = 1.0 - rho_ice / rho_sea_water
+
+    # Grounded ice via PISM's flotation criterion (src/util/Mask.hh): ice is
+    # grounded where its base rests on the bed (not floating) and ice is present.
+    #   hgrounded = bed + thickness;  hfloating = sea_level + alpha * thickness
+    #   alpha = 1 - rho_ice / rho_sea_water;  floating if hfloating > hgrounded;
+    #   ice_free if thickness <= ice_free_thickness_standard.
+    grounded_ice = (bed + thickness >= sea_level + alpha * thickness) & (thickness > ice_free_thickness) & ice_mask
+
+    vel = xr.Dataset({"vx": vx, "vy": vy})
+    vel["v"] = ((vel["vx"].fillna(0) ** 2 + vel["vy"].fillna(0) ** 2) ** 0.5).astype("float32")
+    vel["u_observed"] = vel["vx"].fillna(0).astype("float32")
+    vel["v_observed"] = vel["vy"].fillna(0).astype("float32")
+    # zeta is FREE (0) where there is grounded ice and FIXED (1) elsewhere;
+    # the misfit weight is the inverse (1 = trust obs on grounded ice, 0 = ignore).
+    vel["zeta_fixed_mask"] = xr.where(grounded_ice, 0, 1).astype("int8")
+    vel["zeta_fixed_mask"].attrs.update({"units": "1", "long_name": "tauc_unchanging integer mask (1=fixed)"})
+    vel["vel_misfit_weight"] = xr.where(grounded_ice, 1, 0).astype("int8")
+    vel["vel_misfit_weight"].attrs.update({"units": "1", "long_name": "misfit weight (1=trust obs, 0=ignore)"})
+    vel["basins"] = basins
+    # Constant prior for the till yield stress used by the PISM inverse run.
+    vel["tauc_prior"] = xr.full_like(vel["v"], 1.4e5, dtype="float32")
+    vel["tauc_prior"].attrs.update({"units": "Pa", "long_name": "prior till yield stress (tauc)"})
+
+    vel = vel.rio.write_crs("EPSG:3413", grid_mapping_name="mapping").rio.write_coordinate_system()
+    vel["x"].attrs.update(
+        {
+            "standard_name": "projection_x_coordinate",
+            "long_name": "x coordinate of projection",
+            "units": "m",
+            "axis": "X",
+        }
+    )
+    vel["y"].attrs.update(
+        {
+            "standard_name": "projection_y_coordinate",
+            "long_name": "y coordinate of projection",
+            "units": "m",
+            "axis": "Y",
+        }
+    )
+    vel["x"].encoding["_FillValue"] = None
+    vel["y"].encoding["_FillValue"] = None
+    for v in vel.data_vars:
+        vel[v].attrs.pop("coordinates", None)
+        vel[v].encoding.pop("coordinates", None)
+        vel[v].attrs.pop("grid_mapping", None)
+        for k in ("scale_factor", "add_offset", "AREA_OR_POINT"):
+            vel[v].attrs.pop(k, None)
+            vel[v].encoding.pop(k, None)
+    drop_geotransform_attr(vel)
+    vel = stamp_grid_mapping(vel, name="mapping")
+    return vel.drop_vars(["crs", "spatial_ref"], errors="ignore")
+
+
+def write_inverse_observations(vel: xr.Dataset, path: Path | str) -> Path:
+    """
+    Write an inversion observation file without fill values, compressed.
+
+    Parameters
+    ----------
+    vel : xarray.Dataset
+        Output of :func:`inverse_observations`.
+    path : pathlib.Path or str
+        File to write.
+
+    Returns
+    -------
+    pathlib.Path
+        ``path``.
+    """
+    path = Path(path)
+    vel_encoding: dict[str, dict[str, Any]] = {
+        var: {"_FillValue": None} for var in list(vel.data_vars) + list(vel.coords)
+    }
+    for var in vel.data_vars:
+        vel_encoding[var].update({"zlib": True, "complevel": 2})
+        # A per-variable encoding dict passed to ``to_netcdf`` replaces the
+        # variable's ``.encoding``, so the CF ``grid_mapping`` key set by
+        # stamp_grid_mapping would be dropped. Carry it through explicitly.
+        grid_mapping = vel[var].encoding.get("grid_mapping")
+        if grid_mapping:
+            vel_encoding[var]["grid_mapping"] = grid_mapping
+    vel.to_netcdf(path, encoding=vel_encoding, engine="h5netcdf")
+    return path
+
+
 def prepare_observations(
     url: Path | str,
     input_path: Path | str,
@@ -1203,8 +1331,6 @@ def prepare_observations(
 
     rho_ice = 910.0  # constants.ice.density
     rho_sea_water = 1028.0  # constants.sea_water.density
-    ice_free_thickness = 0.01  # geometry.ice_free_thickness_standard
-    sea_level = 0.0
     alpha = 1.0 - rho_ice / rho_sea_water
 
     # ``url`` may be a Path (when reading from a local mirror) or a string
@@ -1414,75 +1540,11 @@ def prepare_observations(
 
     # Integer GrIS basin mask (1..7, 0 outside) rasterized from the packaged
     # basin polygons onto the target grid.
-    basins = basin_mask(target_grid)
+    vel = inverse_observations(vel["vx"], vel["vy"], boot["bed"], boot["thickness"], ice_mask, basin_mask(target_grid))
 
-    # Grounded ice via PISM's flotation criterion (src/util/Mask.hh): ice is
-    # grounded where its base rests on the bed (not floating) and ice is present.
-    #   hgrounded = bed + thickness;  hfloating = sea_level + alpha * thickness
-    #   alpha = 1 - rho_ice / rho_sea_water;  floating if hfloating > hgrounded;
-    #   ice_free if thickness <= ice_free_thickness_standard.
-    # Uses the (regridded) boot geometry, which is on the same grid as ``vel``.
-    bed = boot["bed"]
-    thk = boot["thickness"]
-    grounded_ice = (bed + thk >= sea_level + alpha * thk) & (thk > ice_free_thickness) & ice_mask
-
-    vel["v"] = ((vel["vx"].fillna(0) ** 2 + vel["vy"].fillna(0) ** 2) ** 0.5).astype("float32")
-    vel["u_observed"] = vel["vx"].fillna(0).astype("float32")
-    vel["v_observed"] = vel["vy"].fillna(0).astype("float32")
-    # zeta is FREE (0) where there is grounded ice and FIXED (1) elsewhere;
-    # the misfit weight is the inverse (1 = trust obs on grounded ice, 0 = ignore).
-    vel["zeta_fixed_mask"] = xr.where(grounded_ice, 0, 1).astype("int8")
-    vel["zeta_fixed_mask"].attrs.update({"units": "1", "long_name": "tauc_unchanging integer mask (1=fixed)"})
-    vel["vel_misfit_weight"] = xr.where(grounded_ice, 1, 0).astype("int8")
-    vel["vel_misfit_weight"].attrs.update({"units": "1", "long_name": "misfit weight (1=trust obs, 0=ignore)"})
-    vel["basins"] = basins
-    # Constant prior for the till yield stress used by the PISM inverse run.
-    vel["tauc_prior"] = xr.full_like(vel["v"], 1.4e5, dtype="float32")
-    vel["tauc_prior"].attrs.update({"units": "Pa", "long_name": "prior till yield stress (tauc)"})
-
-    vel = vel.rio.write_crs("EPSG:3413", grid_mapping_name="mapping").rio.write_coordinate_system()
-    vel["x"].attrs.update(
-        {
-            "standard_name": "projection_x_coordinate",
-            "long_name": "x coordinate of projection",
-            "units": "m",
-            "axis": "X",
-        }
+    obs_file = write_inverse_observations(
+        vel, output_path / Path(f"obs_{dem_year}_g{resolution}m_GreenlandObsISMIP7-v1.3.nc")
     )
-    vel["y"].attrs.update(
-        {
-            "standard_name": "projection_y_coordinate",
-            "long_name": "y coordinate of projection",
-            "units": "m",
-            "axis": "Y",
-        }
-    )
-    vel["x"].encoding["_FillValue"] = None
-    vel["y"].encoding["_FillValue"] = None
-    for v in vel.data_vars:
-        vel[v].attrs.pop("coordinates", None)
-        vel[v].encoding.pop("coordinates", None)
-        vel[v].attrs.pop("grid_mapping", None)
-        for k in ("scale_factor", "add_offset", "AREA_OR_POINT"):
-            vel[v].attrs.pop(k, None)
-            vel[v].encoding.pop(k, None)
-    drop_geotransform_attr(vel)
-    vel = stamp_grid_mapping(vel, name="mapping")
-    vel = vel.drop_vars(["crs", "spatial_ref"], errors="ignore")
-
-    obs_file = output_path / Path(f"obs_{dem_year}_g{resolution}m_GreenlandObsISMIP7-v1.3.nc")
-    vel_encoding: dict[str, dict[str, Any]] = {
-        var: {"_FillValue": None} for var in list(vel.data_vars) + list(vel.coords)
-    }
-    for var in vel.data_vars:
-        vel_encoding[var].update(comp)
-        # A per-variable encoding dict passed to ``to_netcdf`` replaces the
-        # variable's ``.encoding``, so the CF ``grid_mapping`` key set by
-        # stamp_grid_mapping would be dropped. Carry it through explicitly.
-        grid_mapping = vel[var].encoding.get("grid_mapping")
-        if grid_mapping:
-            vel_encoding[var]["grid_mapping"] = grid_mapping
-    vel.to_netcdf(obs_file, encoding=vel_encoding, engine="h5netcdf")
 
     return {"boot_file": boot_file, "heatflux_file": geo_file, "obs_file": obs_file}
 
@@ -1563,6 +1625,66 @@ def calfin_filename(resolution: int, freq: str = "MS") -> str:
     return f"pism_g{int(resolution)}m_frontretreat_calfin_1972_2019_{freq}.nc"
 
 
+#: NSIDC DOI of CALFIN (Cheng et al., 2021), the calving fronts of Greenland's
+#: outlet glaciers from 1972 to 2019, one dated feature per front.
+CALFIN_DOI = "10.5067/7FILV218JZA2"
+
+
+def download_calfin(result_dir: Path | str, product: str = "polygons") -> Path:
+    """
+    Download one of CALFIN's Greenland-wide shapefiles, unless it is already there.
+
+    Parameters
+    ----------
+    result_dir : pathlib.Path or str
+        Directory the shapefile goes to.
+    product : {"polygons", "lines"}, default "polygons"
+        ``polygons``: the area in front of each glacier, closed off with the
+        fjord walls (what the retreat masks are built from). ``lines``: the
+        calving fronts themselves, dated (``Date``) and numbered by glacier
+        (``GlacierID``), for drawing and animating the fronts.
+
+    Returns
+    -------
+    pathlib.Path
+        The ``.shp`` file.
+    """
+    shp = Path(result_dir) / f"termini_1972-2019_Greenland_{product}_v1.0.shp"
+    if not shp.exists():
+        files = download_earthaccess(doi=CALFIN_DOI, filter_str=f"Greenland_{product}", result_dir=result_dir)
+        shp = next(Path(f) for f in files if Path(f).suffix == ".shp")
+    return shp
+
+
+def _load_calfin(tmp_path: Path | str, crs: str = "EPSG:3413") -> tuple[gpd.GeoDataFrame, gpd.GeoSeries]:
+    """
+    Read the CALFIN front polygons and the outline the ice may fill.
+
+    Parameters
+    ----------
+    tmp_path : Path or str
+        Directory the CALFIN shapefile is downloaded to (or already sits in).
+    crs : str, default "EPSG:3413"
+        CRS both are returned in.
+
+    Returns
+    -------
+    tuple
+        ``(calfin, outline)``: the front polygons indexed by ``Date`` (sorted,
+        geometries made valid), and the IMBIE basins united with every front.
+    """
+    retreat_file = download_calfin(tmp_path, "polygons")
+    imbie = gpd.read_file("s3://pism-cloud-data/ismip7_greenland_extra/GRE_Basins_IMBIE2_v1.3_w_shelves.gpkg").to_crs(
+        crs
+    )
+    calfin = gpd.read_file(retreat_file).to_crs(crs)
+    calfin["Date"] = pd.DatetimeIndex(calfin["Date"])
+    calfin = calfin.set_index("Date").sort_index()
+    calfin.geometry = calfin.geometry.make_valid()
+    imbie_union = imbie.dissolve().union(calfin.dissolve())
+    return calfin, imbie_union
+
+
 def prepare_calfin(
     output_path: Path | str,
     resolutions: int | Sequence[int],
@@ -1636,29 +1758,8 @@ def prepare_calfin(
 
         tmp_path = output_path.parent / Path("calfin")
 
-        # Download CALFIN data
-        retreat_files = download_earthaccess(
-            doi="10.5067/7FILV218JZA2", filter_str="Greenland_polygons", result_dir=tmp_path
-        )
-        retreat_file = next(f for f in retreat_files if f.suffix == ".shp")
-
         crs = "EPSG:3413"
-
-        # Load reference data and CALFIN
-        imbie = gpd.read_file(
-            "s3://pism-cloud-data/ismip7_greenland_extra/GRE_Basins_IMBIE2_v1.3_w_shelves.gpkg"
-        ).to_crs(crs)
-        calfin = gpd.read_file(retreat_file).to_crs(crs)
-
-        # Prepare CALFIN timestamps and geometry
-        calfin["Date"] = pd.DatetimeIndex(calfin["Date"])
-        calfin = calfin.set_index("Date").sort_index()
-        calfin.geometry = calfin.geometry.make_valid()
-        calfin_dissolved = calfin.dissolve()
-
-        # Create base union geometry
-        imbie_dissolved = imbie.dissolve()
-        imbie_union = imbie_dissolved.union(calfin_dissolved)
+        calfin, imbie_union = _load_calfin(tmp_path, crs=crs)
 
         # Step 1: Group by month and dissolve each group
         groups = [(date, df) for date, df in calfin.groupby(pd.Grouper(freq=freq)) if len(df) > 0]
@@ -1715,6 +1816,190 @@ def prepare_calfin(
     # last bound in 2019, and the call is a no-op once it does not.
     for target in targets.values():
         extend_final_time_bound(target)
+    return targets
+
+
+def calfin_snapshot_filename(resolution: int, year: int, start: str, end: str) -> str:
+    """
+    Name of the CalFin retreat mask that holds one date's front for a whole run.
+
+    Parameters
+    ----------
+    resolution : int
+        Grid resolution in meters.
+    year : int
+        Year of the CALFIN front the mask shows.
+    start, end : str
+        Time bounds of its single record, ``YYYY-MM-DD``.
+
+    Returns
+    -------
+    str
+        ``pism_g<resolution>m_frontretreat_calfin_<year>_<start>-<end>.nc``.
+    """
+    return f"pism_g{int(resolution)}m_frontretreat_calfin_{int(year)}_{start}-{end}.nc"
+
+
+def write_single_record(
+    source: Path | str,
+    output_file: Path | str,
+    start: str,
+    end: str,
+    calendar: str = "365_day",
+    source_date: str | None = None,
+) -> Path:
+    """
+    Rewrite a one-record mask with a single time entry spanning ``[start, end)``.
+
+    The mask a dated rasterization wrote is moved to ``start`` in ``calendar``,
+    so a run on an idealized time axis (year 1 onwards, no leap days) reads the
+    one observed front for its whole length.
+
+    Parameters
+    ----------
+    source : Path or str
+        NetCDF with one ``land_ice_area_fraction_retreat`` record.
+    output_file : Path or str
+        File to write.
+    start, end : str
+        Bounds of the record, ``YYYY-MM-DD``; the record sits at ``start``.
+    calendar : str, default "365_day"
+        CF calendar of the time axis.
+    source_date : str or None, optional
+        Date of the observed front, kept as an attribute.
+
+    Returns
+    -------
+    pathlib.Path
+        ``output_file``.
+    """
+    units = f"days since {start}"
+
+    def to_num(date: str) -> float:
+        """
+        Convert a ``YYYY-MM-DD`` date to a number on the output time axis.
+
+        Parameters
+        ----------
+        date : str
+            Date, ``YYYY-MM-DD``.
+
+        Returns
+        -------
+        float
+            Days since ``start`` in ``calendar``.
+        """
+        y, m, d = (int(v) for v in date.split("-"))
+        return float(cftime.date2num(cftime.datetime(y, m, d, calendar=calendar), units, calendar))
+
+    with xr.open_dataset(source, decode_times=False) as src:
+        ds = src.load()
+    if ds.sizes["time"] != 1:
+        raise ValueError(f"{source} has {ds.sizes['time']} records, expected 1")
+    ds = ds.assign_coords(
+        time=xr.DataArray(
+            [to_num(start)],
+            dims="time",
+            attrs={"units": units, "calendar": calendar, "axis": "T", "standard_name": "time", "bounds": "time_bnds"},
+        )
+    )
+    ds["time_bnds"] = xr.DataArray([[to_num(start), to_num(end)]], dims=("time", "nv"))
+    if source_date is not None:
+        ds["land_ice_area_fraction_retreat"].attrs["source_date"] = source_date
+    encoding: dict = {var: {"_FillValue": None} for var in list(ds.data_vars) + list(ds.coords)}
+    encoding["land_ice_area_fraction_retreat"].update({"zlib": True, "complevel": 2})
+    ds.to_netcdf(output_file, encoding=encoding, engine="h5netcdf")
+    return Path(output_file)
+
+
+def prepare_calfin_snapshot(
+    output_path: Path | str,
+    resolutions: int | Sequence[int],
+    x_bnds: list | np.ndarray,
+    y_bnds: list | np.ndarray,
+    date: str = "2007-07",
+    start: str = "0001-01-01",
+    end: str = "1001-01-01",
+    calendar: str = "365_day",
+    calfin_path: Path | str | None = None,
+    force_overwrite: bool = False,
+) -> dict[int, Path]:
+    """
+    Build CalFin retreat masks that hold one month's front, one per resolution.
+
+    The mask is the monthly record :func:`prepare_calfin` writes for ``date``
+    (every front observed up to the end of that month cut out of the outline),
+    but stored as a single record over ``[start, end)`` in ``calendar`` for
+    runs on an idealized time axis that should keep that front throughout.
+
+    Parameters
+    ----------
+    output_path : Path or str
+        Directory for output files.
+    resolutions : int or sequence of int
+        Grid resolutions in meters. Each must divide both domain extents.
+    x_bnds, y_bnds : list or numpy.ndarray
+        Domain bounds.
+    date : str, default "2007-07"
+        Month of the front, ``YYYY-MM``.
+    start, end : str, default "0001-01-01", "1001-01-01"
+        Time bounds of the single record.
+    calendar : str, default "365_day"
+        CF calendar of the time axis.
+    calfin_path : Path or str or None, optional
+        Directory the CALFIN shapefile goes to; default ``<output_path>/../calfin``.
+    force_overwrite : bool, default False
+        If True, rebuild even if the output files already exist.
+
+    Returns
+    -------
+    dict of int to Path
+        Output NetCDF per resolution.
+
+    Raises
+    ------
+    ValueError
+        If a resolution does not tile the domain, or no front was observed by ``date``.
+    """
+    if isinstance(resolutions, (int, float)):
+        resolutions = [int(resolutions)]
+    resolutions = [int(r) for r in resolutions]
+    x_extent = abs(float(x_bnds[1]) - float(x_bnds[0]))
+    y_extent = abs(float(y_bnds[1]) - float(y_bnds[0]))
+    off_grid = [
+        r
+        for r in resolutions
+        if not (math.isclose(x_extent / r, round(x_extent / r)) and math.isclose(y_extent / r, round(y_extent / r)))
+    ]
+    if off_grid:
+        raise ValueError(
+            f"the domain ({x_extent:.0f} m x {y_extent:.0f} m) is not a whole number of cells at {off_grid} m; "
+            "a retreat mask PISM has to interpolate is worse than none"
+        )
+
+    month = pd.Period(date, freq="M")
+    output_path = Path(output_path)
+    output_path.mkdir(parents=True, exist_ok=True)
+    targets = {r: output_path / calfin_snapshot_filename(r, month.year, start, end) for r in resolutions}
+    todo = [r for r in resolutions if force_overwrite or not check_xr_lazy(targets[r])]
+    if not todo:
+        return targets
+
+    logger.info("Building CalFin %s retreat masks at %s m", month, ", ".join(str(r) for r in todo))
+    tmp_path = Path(calfin_path) if calfin_path is not None else output_path.parent / Path("calfin")
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    crs = "EPSG:3413"
+    calfin, imbie_union = _load_calfin(tmp_path, crs=crs)
+    retreated = calfin.loc[: month.end_time]
+    if retreated.empty:
+        raise ValueError(f"CALFIN has no front observed by {month}")
+    logger.info("%d CALFIN fronts up to %s", len(retreated), month)
+    dated = rasterize_retreat_masks(
+        tmp_path, month.start_time, retreated[["geometry"]], imbie_union, x_bnds, y_bnds, todo, crs=crs
+    )
+    for r in todo:
+        write_single_record(dated[r], targets[r], start, end, calendar=calendar, source_date=str(month))
+        logger.info("Wrote %s", targets[r].resolve())
     return targets
 
 

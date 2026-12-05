@@ -1,3 +1,5 @@
+# pism-terra
+
 ```{image} _static/pism_logo_transp.png
 :alt: pism-terra
 :width: 240px
@@ -62,6 +64,7 @@ features/velocities
 features/run_configuration
 features/uncertainty_quantification
 features/postprocessing
+features/usgs_benchmark
 ```
 
 
@@ -89,6 +92,14 @@ summer_school/cloud
 :hidden:
 
 s4f/inversion
+s4f/carra2_bias
+```
+
+```{toctree}
+:caption: Model description paper
+:hidden:
+
+paper/index
 ```
 
 ```{toctree}

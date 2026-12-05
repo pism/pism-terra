@@ -33,6 +33,7 @@ version = "v4"
 'time.end' =  "0311-01-01"
 'time.reference_date' = "0001-01-01"
 'time.start' = "0001-01-01"
+'time.ignore_input_file' = "yes"
 
 [time_stepping]
 
@@ -65,8 +66,7 @@ version = "v4"
 'output.format' = "netcdf4_parallel"
 'output.scalar.file' = "none"
 'output.scalar.times' = "monthly"
-'output.size' = "medium"
-'output.sizes.medium' = "sftgif,velsurf_mag,mask,usurf"
+'output.size' = "none"
 'output.spatial.file' = "none"
 'output.spatial.stop_missing' = 'no'
 'output.spatial.times' = "yearly"
@@ -147,22 +147,19 @@ model = "debm"
 'surface.pdd.factor_ice' = 0.00879120879120879
 'surface.pdd.factor_snow' = 0.0032967032967033
 'surface.pdd.refreeze' = 0.6
-'surface.pdd.std_dev.file' = "none"
-'surface.pdd.std_dev.periodic' = "yes"
 
 [surface.options.debm]
 
-'surface.debm_simple.air_temp_all_precip_as_rain' = 274.2
-'surface.debm_simple.air_temp_all_precip_as_snow' = 271.5
+'surface.debm_simple.air_temp_all_precip_as_rain' = 275.15
+'surface.debm_simple.air_temp_all_precip_as_snow' = 273.15
 'surface.debm_simple.albedo_input.file' = "none"
 'surface.debm_simple.albedo_input.periodic' = "yes"
-'surface.debm_simple.c1' = 48
-'surface.debm_simple.c2' = -80
+'surface.debm_simple.c1' = 29
+'surface.debm_simple.c2' = -93
+'surface.debm_simple.insolation_model' = "simple"
 'surface.debm_simple.interpret_precip_as_snow' = "no"
-'surface.debm_simple.refreeze' = 0.5
+'surface.debm_simple.refreeze' = 0.6
 'surface.debm_simple.refreeze_ice_melt' = "no"
-'surface.debm_simple.std_dev.file' = "none"
-'surface.debm_simple.std_dev.periodic' = "yes"
 'surface.models' = "debm_simple"
 
 [calving]
@@ -173,7 +170,7 @@ model = "debm"
 
 [atmosphere]
 
-model = "given"
+model = "given_elevation_change"
 
 [atmosphere.options.given]
 

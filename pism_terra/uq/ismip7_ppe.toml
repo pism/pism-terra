@@ -1,4 +1,4 @@
-samples = 20
+samples = 25
 
 ['calving.vonmises_calving.sigma_max']
 
@@ -6,51 +6,38 @@ loc = 350000
 scale = 400000
 distribution = "uniform"
 
-['basal_yield_stress.mohr_coulomb.topg_to_phi.phi_min']
+['frontal_melt.routing.parameter_a']
 
-loc = 5
-scale = 15
+loc = 4e-4
+scale = 2e-4
 distribution = "uniform"
 
-['basal_yield_stress.mohr_coulomb.topg_to_phi.phi_max']
+['frontal_melt.routing.parameter_b']
 
-loc = 40
-scale = 5
+loc = 0.2
+scale = 0.2
 distribution = "uniform"
 
-['basal_yield_stress.mohr_coulomb.topg_to_phi.topg_min']
+['ocean.plume.power_alpha']
 
-loc = -1000
-scale = 1000
+loc = 0.3
+scale = 0.3
 distribution = "uniform"
 
-['basal_yield_stress.mohr_coulomb.topg_to_phi.topg_max']
+['ocean.plume.drag_coefficient']
 
-loc = 0
-scale = 1000
+loc = 1e-3
+scale = 2e-3
 distribution = "uniform"
 
-['basal_resistance.pseudo_plastic.q']
+['ocean.plume.length_scale_factor']
 
-loc = 0.25
-scale = 0.75
+loc = 0.1
+scale = 0.25
 distribution = "uniform"
 
-['basal_yield_stress.mohr_coulomb.till_effective_fraction_overburden']
+['ocean.plume.melt_rate_parameter']
 
-loc = 0.01
-scale = 0.03
-distribution = "uniform"
-
-
-['stress_balance.sia.enhancement_factor']
-
-loc = 1.0
-scale = 3.0
-distribution = "uniform"
-
-['stress_balance.ssa.Glen_exponent']
-
-loc = 3.0
-scale = 0.5
+loc = 1
+scale = 4
 distribution = "uniform"

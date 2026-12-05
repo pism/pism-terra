@@ -53,6 +53,7 @@ from pism_terra.ismip7.greenland.run import (
 )
 from pism_terra.ismip7.greenland.stage import retreat_disabled
 from pism_terra.ismip7.naming import ISMIP7Names, member_ids, split_sample_id
+from pism_terra.structure import ensure_local_structure
 
 REPO = Path(__file__).resolve().parents[1]
 CONFIG_DIR = REPO / "pism_terra" / "config"
@@ -65,6 +66,26 @@ C004 = CONFIG_DIR / "ismip7_greenland_c004.toml"
 C005 = CONFIG_DIR / "ismip7_greenland_c005.toml"
 OUTLINE = REPO / "pism_terra" / "data" / "mouginot_basins_w_shelves.gpkg"
 C011 = CONFIG_DIR / "ismip7_greenland_c011.toml"
+
+
+def _paths(tmp_path: Path, config_file: Path) -> dict[str, Path]:
+    """
+    Build the run's directory tree in ``tmp_path``, as the run generators' ``main`` does.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Working directory (pytest fixture).
+    config_file : pathlib.Path
+        PISM configuration TOML; its ``run_info.counter`` moves the per-leg
+        directories under ``output/<counter>/``.
+
+    Returns
+    -------
+    dict of str to pathlib.Path
+        The directories, see :func:`ensure_local_structure`.
+    """
+    return ensure_local_structure(work_dir=tmp_path, counter=load_config(config_file).run_info.counter)
 
 
 def _render_inverse(tmp_path: Path, config_file: Path, **kwargs) -> str:
@@ -89,7 +110,7 @@ def _render_inverse(tmp_path: Path, config_file: Path, **kwargs) -> str:
         config_file,
         TEMPLATE_DIR / "debug-ismip7.j2",
         None,
-        path=tmp_path,
+        paths=_paths(tmp_path, config_file),
         **kwargs,
     )
     (script,) = (tmp_path / "run_scripts").glob("submit_*.sh")
@@ -411,7 +432,7 @@ def _render_forward(tmp_path: Path, config_file: Path, outline_file: Path | None
         config_file,
         TEMPLATE_DIR / "debug-ismip7.j2",
         outline_file,
-        path=tmp_path,
+        paths=_paths(tmp_path, config_file),
         **kwargs,
     )
     (script,) = (tmp_path / "run_scripts").glob("submit_*.sh")
@@ -472,6 +493,31 @@ def test_forward_init_leg_single_pathway(tmp_path):
     assert "-basal_yield_stress.model mohr_coulomb" in fwd
     assert "-time.start 2007-01-01" in fwd
     assert "-time.end 2015-01-01" in fwd
+
+
+def test_forward_init_leg_spatial_times(tmp_path):
+    """
+    ``campaign.init_spatial_times`` sets ``output.spatial.times`` on the init leg only.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Pytest-provided temporary output directory.
+    """
+    text = FREE_HY.read_text().replace(
+        'init_start = "2006-01-01"',
+        'init_spatial_times = 10\ninit_start = "2006-01-01"',
+        1,
+    )
+    cfg = tmp_path / "free_init_spatial_times.toml"
+    cfg.write_text(text)
+    main_times = _search(r"-output\.spatial\.times (\S+)", _legs(_render_forward(tmp_path / "plain", FREE_HY))[0])
+    assert main_times != "10"
+
+    init, fwd = _legs(_render_forward(tmp_path, cfg))
+
+    assert "-output.spatial.times 10 " in init
+    assert f"-output.spatial.times {main_times} " in fwd
 
 
 def test_forward_init_leg_surface_model(tmp_path):
@@ -682,11 +728,14 @@ def test_forward_c009_ctrl(tmp_path):
     assert '-run_info.experiment "historical"' in hist
     assert "-surface.ismip7.file ctrl_climate.nc" not in hist
 
-    # Control leg: 2015..2300 on the ctrl forcing, submitted as experiment "ctrl".
+    # Control leg: 2015 through 2300 on the ctrl forcing, submitted as experiment "ctrl".
     hist_state = _search(r"-output\.file (\S+state_\S+_2015-01-01\.nc)", hist)
     assert f"-input.file {hist_state}" in proj
     assert "-time.start 2015-01-01" in proj
-    assert "-time.end 2300-01-01" in proj
+    # 2300 is the last year simulated, so the leg stops when 2301 starts and
+    # the submission is named for the years it covers.
+    assert "-time.end 2301-01-01" in proj
+    assert "_ctrl_C009_2015-2300.nc" in proj
     assert '-run_info.experiment "ctrl"' in proj
     assert "-surface.ismip7.file ctrl_climate.nc" in proj
     # The ISMIP7 product leg writes into the C009 submission tree.
@@ -790,6 +839,36 @@ def test_forward_script_is_named_after_the_counter(tmp_path):
     for leg in (hist, proj):
         assert "id_C003_" in leg
         assert "id_MRI-ESM2-0_ssp370" not in leg
+
+
+def test_counter_ensemble_members_get_their_own_scripts(tmp_path):
+    """
+    Each UQ draw of a counter-driven ensemble writes its own script and outputs.
+
+    Named by the counter alone, every member of a 20-sample ensemble wrote
+    ``submit_g900m_id_C003.sh`` and the last one overwrote the rest.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Pytest-provided temporary output directory.
+    """
+    cfg = _c003_with_init(tmp_path)
+    for draw in (0, 1):
+        _render_forward_run(
+            cfg,
+            TEMPLATE_DIR / "debug-ismip7.j2",
+            None,
+            paths=_paths(tmp_path, cfg),
+            sample=f"MRI-ESM2-0_uq_{draw}",
+            proj_overrides={"atmosphere.given.file": "proj_climate.nc"},
+        )
+    scripts = sorted((tmp_path / "run_scripts").glob("submit_*.sh"))
+    assert [s.name.rsplit("_id_", 1)[1] for s in scripts] == ["C003_uq_0.sh", "C003_uq_1.sh"]
+    for draw, script in enumerate(scripts):
+        _, hist, proj = _legs(script.read_text())
+        for leg in (hist, proj):
+            assert f"id_C003_uq_{draw}_" in leg
 
 
 def test_forward_script_without_a_counter_keeps_the_pathway_name(tmp_path):
@@ -1079,7 +1158,7 @@ def _ppe_config(tmp_path: Path, two_leg: bool) -> Path:
     raw["run_info"]["run_info.experiment"] = "ssp585"
     raw["campaign"]["pathway"] = "ssp585"
     raw["campaign"]["two_leg"] = two_leg
-    raw["time"]["time.end"] = "2300-01-01"
+    raw["time"]["time.end"] = "2301-01-01"
     path = tmp_path / f"ppe_{two_leg}.toml"
     path.write_text(toml.dumps(raw))
     return path
@@ -1106,12 +1185,12 @@ def test_two_leg_splits_a_counterless_run_at_2015(tmp_path: Path):
 
     assert "-time.start 1985-01-01" in hist and "-time.end 2015-01-01" in hist
     assert '-run_info.experiment "historical"' in hist
-    assert "-time.start 2015-01-01" in proj and "-time.end 2300-01-01" in proj
+    assert "-time.start 2015-01-01" in proj and "-time.end 2301-01-01" in proj
     assert '-run_info.experiment "ssp585"' in proj
 
     # Both legs are submission products for a PPE, named off the UQ draw.
     assert "_m004_CESM2-WACCM_f001_historical_P004_1985-2014.nc" in hist
-    assert "_m004_CESM2-WACCM_f001_ssp585_P004_2015-2299.nc" in proj
+    assert "_m004_CESM2-WACCM_f001_ssp585_P004_2015-2300.nc" in proj
 
 
 def test_without_two_leg_a_counterless_run_stays_single(tmp_path: Path):
@@ -1126,7 +1205,7 @@ def test_without_two_leg_a_counterless_run_stays_single(tmp_path: Path):
     script = _render_forward(tmp_path, _ppe_config(tmp_path, two_leg=False), sample="CESM2-WACCM_uq_3")
     legs = [leg for leg in _legs(script) if leg.split()[0] == "pism"]
     assert len(legs) == 2, "expected init and one forward leg"
-    assert "-time.end 2300-01-01" in legs[-1]
+    assert "-time.end 2301-01-01" in legs[-1]
     assert "-time.end 2015-01-01" not in legs[-1]
 
 
@@ -1614,11 +1693,7 @@ def test_ec2_template_launches_the_writer_and_splits_the_scalars(tmp_path):
     tmp_path : pathlib.Path
         Pytest-provided temporary output directory.
     """
-    # ``sample`` is annotated as an int but the runner takes a GCM name, as
-    # every other test passes through the untyped ``_render_forward``.
-    _render_forward_run(
-        C003, TEMPLATE_DIR / "ec2_ismip7.j2", None, path=tmp_path, sample="CESM2-WACCM"  # type: ignore[arg-type]
-    )
+    _render_forward_run(C003, TEMPLATE_DIR / "ec2_ismip7.j2", None, paths=_paths(tmp_path, C003), sample="CESM2-WACCM")
     (script,) = (tmp_path / "run_scripts").glob("submit_*.sh")
     text = script.read_text()
     # The options are rendered over backslash-continued lines; join them back
@@ -1636,3 +1711,45 @@ def test_ec2_template_launches_the_writer_and_splits_the_scalars(tmp_path):
     assert not any("pism_ismip7_writer" in line for line in legs if "-time.end 1985-01-01" in line), "not the init leg"
     assert "postprocess_ismip7_scalar.sh" in text
     assert text.index("postprocess_ismip7_scalar.sh") < text.index("ismip7-compliance-checker")
+
+
+def test_the_command_line_moves_the_ismip7_init_leg(tmp_path: Path):
+    """
+    ``--init-start`` and ``--init-end`` replace the config's init span in a forward run.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Pytest-provided temporary output directory.
+    """
+    script = _render_forward(
+        tmp_path, C009, sample="CESM2-WACCM", config_cli={"init_start": "1975-01-01", "init_end": "1985-01-01"}
+    )
+    init = _legs(script)[0]
+
+    assert "-time.start 1975-01-01" in init and "-time.end 1985-01-01" in init
+    assert "_1975-01-01_1985-01-01.nc" in init
+    # The config's own init start (1980) is not used anywhere.
+    assert "1980-01-01" not in script
+
+
+def test_the_command_line_supplies_the_init_span_an_inversion_needs(tmp_path: Path):
+    """
+    An inverse run whose config has no init span takes it from the command line.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Pytest-provided temporary output directory.
+    """
+    cfg_file = tmp_path / "no_init.toml"
+    cfg_file.write_text(
+        "\n".join(line for line in FREE_HY.read_text().splitlines() if not line.startswith(("init_start", "init_end")))
+    )
+
+    script = _render_inverse(tmp_path, cfg_file, config_cli={"init_start": "2005-01-01", "init_end": "2006-01-01"})
+
+    init = _legs(script)[0]
+    assert "-time.start 2005-01-01" in init and "-time.end 2006-01-01" in init
+    with pytest.raises(SystemExit, match="--init-end needs --init-start"):
+        _render_inverse(tmp_path / "half", cfg_file, config_cli={"init_end": "2006-01-01"})

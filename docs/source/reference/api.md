@@ -25,6 +25,7 @@ generates one page per symbol under `generated/`.
     :toctree: generated/
 
     load_grid
+    sample_points
 ```
 
 ## Configuration
@@ -124,11 +125,40 @@ Read the files PISM writes with `-profile` when `campaign.profile` is set
     era5
     carra2
     carra2_monthly_mean
+    carra2_cutout
     snap
     prepare_carra2
-    prepare_carra2_for_group
     prepare_carra2_monthly_mean
     write_zarr_in_bands
+```
+
+```{eval-rst}
+.. currentmodule:: pism_terra.glacier.carra2_bias_correction
+
+.. autosummary::
+    :toctree: generated/
+
+    open_carra2
+    read_vector
+    fit_to_ground
+    ground_bias
+    glacier_mask
+    value_edges
+    bias_histograms
+    histogram_quantiles
+    annual_histograms
+    binned_medians
+    year_fraction
+    daily_medians
+    fit_seasonal
+    annual_mean
+    seasonal_curve
+    seasonal_cycle
+    equation
+    fit_categories
+    seasonal_by_elevation
+    plot_bias_by_elevation
+    plot_seasonal_fit
 ```
 
 ### Ice thickness
@@ -168,6 +198,7 @@ Read the files PISM writes with `-profile` when `campaign.profile` is set
     :toctree: generated/
 
     load_sites
+    uncertainty_var
     load_glacier_wide
     parse_dates
     load_measurements
@@ -175,12 +206,22 @@ Read the files PISM writes with `-profile` when `campaign.profile` is set
     match_rgi_ids
     rgi_output_dir
     find_model_files
+    datetime_encoding
+    map_files
     open_pism
     grid_spacing
     run_label
+    unique_run_labels
+    to_timestamp
+    year_of
+    plot_year
+    apply_plot_years
+    mean_years
+    month_edges
     interval_edges
     is_monthly
     integrate_rate
+    ensemble_line
     score
     format_skill
 ```
@@ -192,6 +233,7 @@ Read the files PISM writes with `-profile` when `campaign.profile` is set
     :toctree: generated/
 
     to_mass_rate
+    load_model_data
     load_model_series
     model_seasonal_balances
     ice_area
@@ -210,8 +252,16 @@ Read the files PISM writes with `-profile` when `campaign.profile` is set
 
     find_spatial_files
     stake_points
+    all_stake_points
     sample_points
+    extract_stakes
+    load_stake_samples
+    stake_samples_path
     point_smb_rate
+    first_measurement
+    ends_before
+    summer_surface
+    model_start_shifts
     stake_balances
     stake_skill
     plot_stakes
@@ -231,6 +281,19 @@ Read the files PISM writes with `-profile` when `campaign.profile` is set
 
     build_stake_layers
     write_stake_geopackage
+```
+
+```{eval-rst}
+.. currentmodule:: pism_terra.glacier.usgs_benchmark_annual
+
+.. autosummary::
+    :toctree: generated/
+
+    display_name
+    annual_summary
+    balance_limit
+    plot_annual_balance
+    run_pipeline
 ```
 
 ### Run generation & post-processing

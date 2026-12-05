@@ -159,6 +159,46 @@ def test_iter_specs_matches_to_flat_keys():
     assert flat == iter_keys
 
 
+def test_dotted_and_nested_keys_may_be_mixed():
+    """
+    Accept a file that spells one entry ``['a.b.c']`` and another ``[a.b.c]``.
+
+    Notes
+    -----
+    The nested table used to be taken for an entry of its own, named after its
+    first component, and rejected for having no distribution.
+    """
+    raw = {
+        "samples": 1,
+        "method": "factorial",
+        "calving.thickness_calving.threshold": {"distribution": "choices", "choices": [100, 200]},
+        "fracture_density": {"softening_lower_limit": {"distribution": "choices", "choices": [0.5, 0.75, 1.0]}},
+    }
+    uq = UQConfig.model_validate(raw)
+    assert set(_specs_dict(uq)) == {
+        "calving.thickness_calving.threshold",
+        "fracture_density.softening_lower_limit",
+    }
+
+
+def test_dotted_key_without_distribution_fails():
+    """
+    Fail when a dotted entry declares neither a distribution nor a parent.
+
+    Raises
+    ------
+    pydantic.ValidationError
+        If the entry has neither ``distribution`` nor ``derived_from``.
+    """
+    raw = {
+        "calving.thickness_calving.threshold": {"choices": [100, 200]},
+        "fracture_density": {"softening_lower_limit": {"distribution": "choices", "choices": [0.5, 1.0]}},
+    }
+    with pytest.raises(ValidationError) as excinfo:
+        UQConfig.model_validate(raw)
+    assert "calving.thickness_calving.threshold" in str(excinfo.value)
+
+
 def test_samples_must_be_positive():
     """
     Fail when `samples` ≤ 0.
@@ -357,9 +397,14 @@ def test_campaign_init_fields():
     assert params["init_end"] == "2007-01-01"
 
 
-def _campaign(name: str) -> CampaignConfig:
+#: The configs that ship with the package, and those only the tests use.
+PACKAGED_CONFIG_DIR = Path(__file__).resolve().parents[1] / "pism_terra" / "config"
+TEST_CONFIG_DIR = Path(__file__).resolve().parent / "config"
+
+
+def _campaign(name: str, directory: Path = PACKAGED_CONFIG_DIR) -> CampaignConfig:
     """
-    Validate just the ``[campaign]`` table of a packaged config.
+    Validate just the ``[campaign]`` table of a config.
 
     The glacier configs do not satisfy the full ``PismConfig`` schema (they
     predate the required ``bed_deformation`` section), so load the one section
@@ -368,27 +413,27 @@ def _campaign(name: str) -> CampaignConfig:
     Parameters
     ----------
     name : str
-        File name under ``pism_terra/config``.
+        File name under ``directory``.
+    directory : pathlib.Path, optional
+        Where the config lives; the packaged configs by default.
 
     Returns
     -------
     CampaignConfig
         The validated campaign section.
     """
-    path = Path(__file__).resolve().parents[1] / "pism_terra" / "config" / name
+    path = directory / name
     return CampaignConfig.model_validate(toml.loads(path.read_text("utf-8"))["campaign"])
 
 
 def test_campaign_project_directory():
     """Campaign project_directory is parsed and exported by as_params()."""
-    s4f = _campaign("s4f_pytests.toml")
+    s4f = _campaign("s4f_pytests.toml", TEST_CONFIG_DIR)
     assert s4f.prefix == "glacier/input"
     assert s4f.project_directory == "s4f"
     assert s4f.as_params()["project_directory"] == "s4f"
     # The outlines depend on the project's CRS overrides, so they are named for it.
     assert s4f.rgi_complex_file == "s4f_c.gpkg"
-
-    assert _campaign("rgi_era5_frank.toml").project_directory == "rgi"
 
     # Campaigns whose input tree is not split by project leave it unset, and
     # as_params() drops empty fields, so stage's .get() falls back to None.
@@ -399,7 +444,7 @@ def test_campaign_project_directory():
 
 def _config_without(section: str, tmp_path: Path) -> Path:
     """
-    Copy a packaged config with one whole section removed.
+    Copy the test config with one whole section removed.
 
     Parameters
     ----------
@@ -413,7 +458,7 @@ def _config_without(section: str, tmp_path: Path) -> Path:
     pathlib.Path
         The stripped config.
     """
-    source = Path(__file__).resolve().parents[1] / "pism_terra" / "config" / "s4f_pytests.toml"
+    source = TEST_CONFIG_DIR / "s4f_pytests.toml"
     kept, dropping = [], False
     for line in source.read_text(encoding="utf-8").splitlines():
         stripped = line.strip()
@@ -483,6 +528,39 @@ def test_fracture_density_options_reach_the_run(tmp_path):
     assert load_config(source).fracture_density == {}
 
 
+def test_regional_mode_reaches_the_run(tmp_path):
+    """
+    Pass a ``[regional]`` section, the bare ``-regional`` flag included, to the PISM flags.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Pytest-provided scratch directory.
+    """
+    # pylint: disable=import-outside-toplevel
+    from pism_terra.ismip7.greenland.run import _base_run_dict
+    from pism_terra.workflow import dict2str
+
+    source = Path(__file__).resolve().parents[1] / "pism_terra" / "config" / "ismip7_greenland_c001.toml"
+    config = tmp_path / "regional.toml"
+    config.write_text(
+        source.read_text(encoding="utf-8")
+        + "\n[regional]\n\n'regional' = \"\"\n'regional.no_model_strip' = 1.5\n'regional.zero_gradient' = \"true\"\n",
+        encoding="utf-8",
+    )
+    cfg = load_config(config)
+
+    expected = {"regional": "", "regional.no_model_strip": 1.5, "regional.zero_gradient": "true"}
+    assert cfg.regional == expected
+    assert "regional" in PASS_THROUGH_SECTIONS
+    run = _base_run_dict(cfg)
+    assert {k: run[k] for k in expected} == expected
+    # PISM turns regional mode on by the bare flag.
+    flags = [line.strip() for line in dict2str(run).split("\\\n")]
+    assert "-regional" in flags
+    assert load_config(source).regional == {}
+
+
 @pytest.mark.parametrize("walltime", ["1:00:00", "12:00:00", "120:00:00"])
 def test_job_config_walltime_accepts_one_to_three_hour_digits(walltime):
     """
@@ -508,3 +586,68 @@ def test_job_config_walltime_rejects_malformed(walltime):
     """
     with pytest.raises(ValidationError, match="walltime must look like"):
         JobConfig(walltime=walltime)
+
+
+def test_gmd_case_study_1_config_selects_the_documented_models():
+    """
+    Keep the case-study config of the model description paper loadable and as documented.
+    """
+    cfg = load_config(Path(__file__).resolve().parents[1] / "pism_terra" / "config" / "gmd_case_study_1_glacier.toml")
+
+    assert cfg.grid.resolution == "200m"
+    assert (cfg.time.time_start, cfg.time.time_end) == ("1986-01-01", "2025-01-01")
+    assert cfg.energy.selected()["energy.model"] == "enthalpy"
+    assert cfg.stress_balance.selected()["stress_balance.model"] == "blatter"
+    assert cfg.surface.selected()["surface.models"] == "pdd"
+    assert cfg.campaign.dh == "hugonnet"
+
+
+def test_an_unknown_campaign_key_is_an_error():
+    """
+    Refuse a ``[campaign]`` key that is not a field instead of ignoring it.
+
+    ``init_forcing`` was written for ``init_climate`` in ten configs. The key
+    was dropped without a word, so their init legs ran on the transient
+    forcing where a monthly climatology had been asked for.
+    """
+    with pytest.raises(ValidationError, match="init_forcing"):
+        CampaignConfig.model_validate({"climate": "carra2", "init_forcing": "carra2-monthly-mean"})
+
+    campaign = CampaignConfig.model_validate({"climate": "carra2", "init_climate": "carra2-monthly-mean"})
+    assert campaign.as_params()["init_climate"] == "carra2-monthly-mean"
+
+
+@pytest.mark.parametrize("config_dir", [PACKAGED_CONFIG_DIR, TEST_CONFIG_DIR], ids=["packaged", "tests"])
+def test_no_config_carries_an_unknown_campaign_key(config_dir: Path):
+    """
+    Name only campaign keys the code reads, in every packaged and every test config.
+
+    Parameters
+    ----------
+    config_dir : pathlib.Path
+        Directory of configs to check.
+    """
+    checked = 0
+    for path in sorted(config_dir.glob("*.toml")):
+        if path.name.startswith((".", "#")) or not path.is_file():  # an editor's lock or autosave file
+            continue
+        campaign = toml.loads(path.read_text("utf-8")).get("campaign")
+        if campaign is None:  # a setup file, or a fragment without the section
+            continue
+        unknown = sorted(set(campaign) - set(CampaignConfig.model_fields))
+        assert not unknown, f"{path.name}: {unknown}"
+        checked += 1
+    # The glob found something to check.
+    assert checked > 0
+
+
+def test_dict2str_drops_empty_file_options():
+    """
+    An empty ``*.file`` option keeps PISM's default; a bare flag would stop PISM ("requires an argument").
+    """
+    from pism_terra.workflow import dict2str  # pylint: disable=import-outside-toplevel
+
+    out = dict2str({"surface.debris.thickness.file": "", "regional": "", "input.file": "boot.nc"})
+    assert "surface.debris.thickness.file" not in out
+    assert "-regional " in out
+    assert "-input.file boot.nc" in out

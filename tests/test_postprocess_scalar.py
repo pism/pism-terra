@@ -41,6 +41,7 @@ from pathlib import Path
 
 import geopandas as gpd
 import numpy as np
+import pandas as pd
 import pytest
 import rioxarray  # pylint: disable=unused-import
 import xarray as xr
@@ -483,6 +484,40 @@ def test_glacierized_mass_uses_the_configured_ice_free_thickness(tmp_path, basin
         scalar.close()
 
 
+def test_process_file_keeps_the_time_bounds(tmp_path, basins, outlinefile):
+    """
+    ``time_bounds`` survive the reduction, so readers need not guess the reporting interval.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Pytest-provided scratch directory.
+    basins : geopandas.GeoDataFrame
+        Mouginot basin outlines fixture.
+    outlinefile : pathlib.Path
+        Path to the outline GeoPackage handed to ``process_file``.
+    """
+    from dask.distributed import Client  # pylint: disable=import-outside-toplevel
+
+    ds = synthetic_greenland(basins, n_time=2)
+    # Weekly means, stamped mid-week, as the S4F calibrations write them.
+    starts = pd.to_datetime(["2010-01-01", "2010-01-08"])
+    ds = ds.assign_coords(time=("time", starts + pd.Timedelta(hours=84)))
+    ds["time_bounds"] = (("time", "nv"), np.stack([starts, starts + pd.Timedelta(days=7)], axis=1))
+    ds["time"].attrs["bounds"] = "time_bounds"
+    infile = tmp_path / "spatial.nc"
+    outfile = tmp_path / "basin.nc"
+    ds.to_netcdf(infile, engine="h5netcdf")
+
+    with Client(processes=False, n_workers=1, threads_per_worker=2, dashboard_address=None) as client:
+        process_file(infile, outfile, outlinefile, client)
+
+    with xr.open_dataset(outfile) as scalar:
+        assert scalar["time"].attrs["bounds"] == "time_bounds"
+        assert scalar["time_bounds"].dims == ("time", "nv")
+        np.testing.assert_array_equal(scalar["time_bounds"].values, ds["time_bounds"].values)
+
+
 def test_resolve_outfile_names_a_file_inside_a_directory(tmp_path):
     """
     A directory destination is named after the input, ``spatial_`` → ``basin_``.
@@ -824,3 +859,60 @@ def test_basin_masks_rejects_empty_and_mislabeled_outlines(basins):
 
     with pytest.raises(ValueError, match=r"no column 'nope'.*SUBREGION1"):
         basin_masks(ds, basins, column="nope")
+
+
+def test_process_file_numbers_the_glaciers_of_a_complex(tmp_path, basins):
+    """
+    With a group, the regions get complex-and-glacier ids, sorted, and keep their sums.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Pytest-provided scratch directory.
+    basins : geopandas.GeoDataFrame
+        Mouginot basin outlines fixture, relabelled here as RGI glaciers.
+    """
+    from dask.distributed import Client  # pylint: disable=import-outside-toplevel
+
+    # Numbers out of order, as an outline file may list them.
+    glaciers = basins.assign(rgi_id=[f"RGI2000-v7.0-G-05-{n:05d}" for n in (7, 3, 12, 1, 9, 4, 20)][: len(basins)])
+    outlinefile = tmp_path / "glaciers.gpkg"
+    glaciers[["rgi_id", "geometry"]].to_file(outlinefile)
+    infile = tmp_path / "spatial_g1200m_test.nc"
+    synthetic_greenland(basins, n_time=2).to_netcdf(infile, engine="h5netcdf")
+
+    with Client(processes=False, n_workers=1, threads_per_worker=2, dashboard_address=None) as client:
+        process_file(infile, tmp_path / "hashed.nc", outlinefile, client)
+        process_file(infile, tmp_path / "grouped.nc", outlinefile, client, group="RGI2000-v7.0-C-05-00042")
+
+    with xr.open_dataset(tmp_path / "hashed.nc") as hashed, xr.open_dataset(tmp_path / "grouped.nc") as grouped:
+        ids = grouped["glacier_id"].values
+        assert grouped["glacier_id"].dtype == np.int64
+        assert ids.tolist() == sorted(ids.tolist())
+        assert ids.tolist() == [5_00042_00000 + int(n[-5:]) for n in grouped["glacier_id_name"].values.astype(str)]
+        xr.testing.assert_allclose(
+            grouped.set_index(glacier_id="glacier_id_name")["ice_mass"].sortby("glacier_id"),
+            hashed.set_index(glacier_id="glacier_id_name")["ice_mass"].sortby("glacier_id"),
+        )
+
+
+def test_process_file_refuses_a_total_among_numbered_glaciers(tmp_path, outlinefile):
+    """
+    A total region has no RGI number, so a group and a total do not go together.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Pytest-provided scratch directory.
+    outlinefile : pathlib.Path
+        Path to the outline GeoPackage handed to ``process_file``.
+    """
+    with pytest.raises(ValueError, match="total region"):
+        process_file(
+            tmp_path / "missing.nc",
+            tmp_path / "basin.nc",
+            outlinefile,
+            None,
+            total_name="GIS",
+            group="RGI2000-v7.0-C-05-00042",
+        )

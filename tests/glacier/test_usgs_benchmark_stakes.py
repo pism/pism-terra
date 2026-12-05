@@ -24,6 +24,8 @@ has a closed form, one column the model never had ice in, and two stakes
 placed on cell centres from the grid itself. No network access.
 """
 
+import json
+import os
 from pathlib import Path
 
 import numpy as np
@@ -193,9 +195,15 @@ def fixture_stake_release(tmp_path: Path) -> dict[str, Path]:
     return {"data": data, "sites": sites}
 
 
-def expected_balances() -> dict[str, float]:
+def expected_balances(start_at: str = "summer_surface") -> dict[str, float]:
     """
     Closed-form balances at stake A in 2001 (fall 2000-09-15 to fall 2001-09-15).
+
+    Parameters
+    ----------
+    start_at : {"summer_surface", "visit"}, default "summer_surface"
+        Where the modelled winter and annual balances start: the summer
+        surface is 1 October, after the runoff of 15-30 September.
 
     Returns
     -------
@@ -203,15 +211,17 @@ def expected_balances() -> dict[str, float]:
         ``bw``, ``bs``, ``ba`` and ``db`` in m w.e.
     """
     winter_days = 31 + 30 + 31 + 31 + 28 + 31 + 30  # October to April
-    bw = (ACCUMULATION * winter_days - RUNOFF * 16) / 365 / 1000  # 15-30 September is runoff
+    late_runoff = RUNOFF * 16 if start_at == "visit" else 0.0  # 15-30 September is runoff
+    bw = (ACCUMULATION * winter_days - late_runoff) / 365 / 1000
     bs = -RUNOFF * (31 + 30 + 31 + 31 + 14) / 365 / 1000  # 1 May to 15 September
     return {"bw": bw, "bs": bs, "ba": bw + bs, "db": -RUNOFF * 30 / 365 / 1000}
 
 
+@pytest.mark.parametrize("start_at", ["summer_surface", "visit"])
 @pytest.mark.parametrize("method", ["nearest", "linear"])
-def test_sampling_and_integration(tmp_path, stake_release, method):
+def test_sampling_and_integration(tmp_path, stake_release, method, start_at):
     """
-    The stake's cell is integrated over exactly the measured interval; the bare column gives NaN.
+    The stake's cell is integrated over the measured interval; the bare column gives NaN.
 
     Parameters
     ----------
@@ -221,6 +231,8 @@ def test_sampling_and_integration(tmp_path, stake_release, method):
         The synthetic release.
     method : str
         Sampling method.
+    start_at : str
+        Where the winter and annual balances start.
     """
     file = spatial_file(tmp_path / "spatial_g100m_X_id_0_2000-01-01_2002-01-01.nc")
     sites = usgs.load_sites(stake_release["sites"])
@@ -239,11 +251,14 @@ def test_sampling_and_integration(tmp_path, stake_release, method):
     np.testing.assert_allclose(sampled["usurf"].sel(site="Foo:A").values, 1500.0 + 10.0 * STAKE_CELL[1], atol=0.1)
     np.testing.assert_allclose(sampled["lon"].sel(site="Foo:A"), lonlat(*STAKE_CELL)[0])
 
-    table = ubs.stake_balances(sampled, stakes, subseasonal, run="test")
+    table = ubs.stake_balances(sampled, stakes, subseasonal, run="test", start_at=start_at)
     at_a = table[(table["site"] == "A") & (table["year"] == 2001)].set_index("variable")
-    expected = expected_balances()
+    expected = expected_balances(start_at)
     for var, value in expected.items():
         assert at_a.loc[var, "model"] == pytest.approx(value, abs=1e-9), var
+    surface = pd.Timestamp("2000-10-01") if start_at == "summer_surface" else pd.Timestamp("2000-09-15")
+    assert at_a.loc["bw", "model_start"] == surface and at_a.loc["ba", "model_start"] == surface
+    assert at_a.loc["bs", "model_start"] == at_a.loc["bs", "start"]
     assert at_a.loc["bs", "obs"] == pytest.approx(-0.7 - 0.5)
     assert at_a.loc["ba", "usurf"] == pytest.approx(1520.0, abs=0.1)
     # 2000 has no previous fall visit, so no winter or annual model value; summer still integrates
@@ -252,6 +267,30 @@ def test_sampling_and_integration(tmp_path, stake_release, method):
     assert at_a_2000.loc["bs", "model"] == pytest.approx(expected["bs"])
     assert table[table["site"] == "Z"]["model"].isna().all()
     assert (table[table["site"] == "Z"]["obs"].notna()).all()
+
+
+def test_sample_points_returns_the_requested_variables(tmp_path, stake_release, caplog):
+    """
+    Only the listed variables come back; a missing one is skipped and ``smb`` stays masked off the ice.
+
+    Parameters
+    ----------
+    tmp_path : Path
+        Pytest temporary directory.
+    stake_release : dict of str to Path
+        The synthetic release.
+    caplog : pytest.LogCaptureFixture
+        Captured log records.
+    """
+    file = spatial_file(tmp_path / "spatial.nc")
+    sites = usgs.load_sites(stake_release["sites"])
+    stakes = usgs.load_measurements(stake_release["data"], "Foo")
+    with usgs.open_pism(file) as ds:
+        sampled = ubs.sample_points(ds, ubs.stake_points(sites, [stakes]), variables=["usurf", "velsurf_mag"])
+    assert sampled is not None
+    assert set(sampled.data_vars) == {"smb", "usurf"}
+    assert sampled["smb"].sel(site="Foo:Z").isnull().all()
+    assert "velsurf_mag" in caplog.text
 
 
 def test_previous_fall_falls_back_to_the_glacier_wide_date(tmp_path, stake_release):
@@ -276,6 +315,63 @@ def test_previous_fall_falls_back_to_the_glacier_wide_date(tmp_path, stake_relea
     table = ubs.stake_balances(sampled, stakes, glacier_wide=wide).set_index(["site", "variable"])
     assert table.loc[("A", "bw"), "model"] == pytest.approx(expected_balances()["bw"])
     assert ubs.stake_balances(sampled, stakes).set_index(["site", "variable"])["model"].isna().loc[("A", "bw")]
+
+
+def monthly_rate(values: dict[str, float], start: str = "2000-01-01", months: int = 24) -> xr.DataArray:
+    """
+    A monthly balance rate, zero except in the listed months.
+
+    Parameters
+    ----------
+    values : dict of str to float
+        Rate (m w.e./yr) by month, keyed ``"YYYY-MM"``.
+    start : str, default "2000-01-01"
+        First month.
+    months : int, default 24
+        Length of the record.
+
+    Returns
+    -------
+    xarray.DataArray
+        The rate with ``month_start``/``month_end`` coordinates.
+    """
+    starts = pd.date_range(start, periods=months, freq="MS")
+    rate = [values.get(f"{s:%Y-%m}", 0.0) for s in starts]
+    return xr.DataArray(
+        rate,
+        dims="time",
+        coords={"month_start": ("time", starts), "month_end": ("time", starts.shift(1, freq="MS"))},
+    )
+
+
+def test_summer_surface_is_the_lowest_balance_after_the_visit():
+    """
+    Melt after the visit moves the start to where it stops; snow on a visit day leaves it there.
+    """
+    visit, spring = pd.Timestamp("2000-08-15"), pd.Timestamp("2001-05-01")
+    melt = monthly_rate({"2000-08": -3.0, "2000-09": -1.0, "2000-10": 1.0, "2000-11": 1.0})
+    assert ubs.summer_surface(melt, visit, spring) == pd.Timestamp("2000-10-01")
+    snow = monthly_rate({"2000-08": 1.0, "2000-09": 1.0})
+    assert ubs.summer_surface(snow, visit, spring) == visit
+    # melt that goes on past the search window is cut off at its end
+    late = monthly_rate({m: -1.0 for m in ("2000-08", "2000-09", "2000-10", "2000-11", "2000-12", "2001-01")})
+    assert ubs.summer_surface(late, visit, spring, search_days=60) == pd.Timestamp("2000-10-01")
+    # the summer surface never reaches the spring visit
+    assert ubs.summer_surface(late, visit, pd.Timestamp("2000-09-01")) == visit
+
+
+def test_stake_balances_rejects_an_unknown_start(stake_release):
+    """
+    ``start_at`` is one of :data:`~pism_terra.glacier.usgs_benchmark_stakes.START_AT`.
+
+    Parameters
+    ----------
+    stake_release : dict of str to Path
+        The synthetic release.
+    """
+    stakes = usgs.load_measurements(stake_release["data"], "Foo")
+    with pytest.raises(ValueError, match="start_at"):
+        ubs.stake_balances(None, stakes, start_at="spring")
 
 
 def test_skill_per_site_and_pooled():
@@ -341,7 +437,13 @@ def test_cli_end_to_end(tmp_path, stake_release, usgs_rgi, monkeypatch):
     processed = runs / "RGI2000-v7.0-C-01-00001" / "output" / "processed_spatial"
     processed.mkdir(parents=True)
     spatial_file(processed / "spatial_g100m_RGI2000-v7.0-C-01-00001_id_0_2000-01-01_2002-01-01_TM.nc")
-    assert len(ubs.find_spatial_files(runs)) == 3
+    # An init leg is told from the span in its name and never opened, so one
+    # that cannot be read does no harm. A leg of the measured years that cannot
+    # be read costs that run only.
+    (spatial / "spatial_g100m_RGI2000-v7.0-C-01-00001_id_0_0001-01-01_0501-01-01.nc").write_bytes(b"not netCDF")
+    truncated = spatial_file(spatial / "spatial_g100m_RGI2000-v7.0-C-01-00001_id_0_uq_2_2000-01-01_2002-01-01.nc")
+    truncated.write_bytes(truncated.read_bytes()[: truncated.stat().st_size // 2])
+    assert len(ubs.find_spatial_files(runs)) == 5
     output_dir = tmp_path / "out"
 
     argv = [
@@ -358,7 +460,7 @@ def test_cli_end_to_end(tmp_path, stake_release, usgs_rgi, monkeypatch):
     matches = pd.read_csv(output_dir / "usgs_benchmark_stakes_rgi_match.csv").set_index("glacier")
     assert matches.loc["Foo", "rgi_id"] == GLACIER_A
     assert matches.loc["Foo", "n_stakes"] == 2 and matches.loc["Foo", "n_sampled"] == 2
-    assert matches.loc["Foo", "n_runs"] == 2  # the annual file is skipped
+    assert matches.loc["Foo", "n_runs"] == 2  # the annual, init and unreadable files are skipped
     glacier_dir = output_dir / GLACIER_A
     stem = f"usgs_benchmark_stakes_Foo_{GLACIER_A}"
     assert matches.loc["Foo", "figure"] == str(glacier_dir / f"{stem}.png")
@@ -388,6 +490,18 @@ def test_cli_end_to_end(tmp_path, stake_release, usgs_rgi, monkeypatch):
     np.testing.assert_allclose(out["db_model"].values, expected["db"])
     np.testing.assert_allclose(out["lon"].sel(site="A"), lonlat(*STAKE_CELL)[0])
     assert out.attrs["rgi_id"] == GLACIER_A
+    assert (out["ba_model_start"].sel(site="A", time=2001).values == np.datetime64("2000-10-01")).all()
+
+    # The settings and the start shifts are written for the report to document.
+    settings = json.loads((output_dir / ubs.SETTINGS_FILE).read_text())
+    assert settings["start_at"] == "summer_surface" and settings["sampling"] == "nearest"
+    shifts = pd.read_csv(output_dir / ubs.MODEL_START_FILE).set_index("variable")
+    assert shifts.loc["ba", "median_shift_days"] == 16  # 15 September to 1 October
+    late_runoff = -RUNOFF * 16 / 365 / 1000
+    assert shifts.loc["ba", "median_shifted_balance"] == pytest.approx(late_runoff)
+    table = pd.read_csv(glacier_dir / f"{stem}.csv")
+    annual = table[(table["site"] == "A") & (table["year"] == 2001) & (table["variable"] == "ba")]
+    np.testing.assert_allclose(annual["model_from_visit"] - annual["model"], late_runoff)
 
     # Observations alone still produce the per-site figure.
     obs_only = tmp_path / "obs_only"
@@ -468,3 +582,291 @@ def test_plot_window_reaches_the_pipeline(tmp_path, monkeypatch):
     seen.clear()
     ubs.main(["--output-path", str(tmp_path)])
     assert seen["plot_years"] == (None, None)
+
+
+@pytest.mark.parametrize(
+    "name, expected",
+    [
+        ("spatial_g200m_RGI2000-v7.0-C-01-03383_id_0_uq_0_0001-01-01_0501-01-01.nc", True),  # init leg
+        ("spatial_g200m_RGI2000-v7.0-C-01-03383_id_0_uq_0_1900-01-01_1966-04-15.nc", True),  # ends on the day
+        ("spatial_g200m_RGI2000-v7.0-C-01-03383_id_0_uq_0_1900-01-01_1966-04-16.nc", False),
+        ("spatial_g200m_RGI2000-v7.0-C-01-03383_id_0_uq_0_1986-01-01_2025-01-01.nc", False),  # main leg
+        ("spatial_without_dates.nc", False),  # no span to judge by: kept, and opened
+    ],
+)
+def test_a_leg_that_ends_before_the_measurements_is_told_by_its_name(name: str, expected: bool):
+    """
+    The span in the file name decides, with PISM's exclusive end.
+
+    Parameters
+    ----------
+    name : str
+        File name.
+    expected : bool
+        Whether the file ends before the first measurement.
+    """
+    assert ubs.ends_before(Path("spatial") / name, pd.Timestamp("1966-04-15")) is expected
+
+
+def test_first_measurement_is_the_earliest_date_in_any_table():
+    """
+    Every date column of every table counts, and missing tables and dates do not.
+    """
+    stakes = pd.DataFrame(
+        {
+            "site": ["A", "B"],
+            "spring_date": pd.to_datetime(["1967-05-01", "1966-04-15"]),
+            "fall_date": pd.to_datetime(["1967-09-01", None]),
+        }
+    )
+    sub = pd.DataFrame({"Date1": pd.to_datetime(["1970-06-01"]), "Date2": pd.to_datetime(["1970-07-01"])})
+
+    assert ubs.first_measurement([stakes, None, sub]) == pd.Timestamp("1966-04-15")
+    assert ubs.first_measurement([None]) is None
+    assert ubs.first_measurement([pd.DataFrame({"site": ["A"]})]) is None
+
+
+def test_a_repeated_row_does_not_stop_the_dataset(caplog):
+    """
+    Keep the first of two rows for one run, stake, year and season.
+
+    ``from_series`` refuses a repeated index, and one repeated measurement
+    stopped the NetCDF of a whole glacier.
+
+    Parameters
+    ----------
+    caplog : pytest.LogCaptureFixture
+        Pytest fixture capturing the warning.
+    """
+    row = {
+        "glacier": "G",
+        "site": "AB",
+        "year": 2000,
+        "variable": "ba",
+        "start": pd.Timestamp("1999-09-01"),
+        "end": pd.Timestamp("2000-09-01"),
+        "obs": -1.0,
+        "model": -1.5,
+        "elevation": 1500.0,
+        "usurf": 1490.0,
+        "visit": -1,
+        "run": "RGI1 id_0",
+    }
+    table = pd.DataFrame([row, {**row, "model": -9.0}], columns=ubs.TABLE_COLUMNS)
+
+    with caplog.at_level("WARNING", logger="pism_terra.glacier.usgs_benchmark_stakes"):
+        out = ubs.to_dataset(table)
+
+    assert float(out["ba_model"].sel(run="RGI1 id_0", site="AB", time=2000)) == -1.5
+    assert "1 rows repeat a run, stake, year and season" in caplog.text
+
+
+def _release_points(stake_release: dict[str, Path]):
+    """
+    The sites of the synthetic release, as the benchmark builds them.
+
+    Parameters
+    ----------
+    stake_release : dict of str to Path
+        The synthetic release.
+
+    Returns
+    -------
+    geopandas.GeoDataFrame
+        Stakes ``Foo:A`` and ``Foo:Z``.
+    """
+    sites = usgs.load_sites(stake_release["sites"])
+    tables = [usgs.load_measurements(stake_release["data"], "Foo", layer) for layer in ("stakes", "subseasonal")]
+    return ubs.stake_points(sites, tables)
+
+
+def _run_spatial_file(tmp_path: Path, **kwargs) -> Path:
+    """
+    A spatial file in a run's ``output/spatial/`` directory.
+
+    Parameters
+    ----------
+    tmp_path : Path
+        Pytest temporary directory.
+    **kwargs
+        Passed on to :func:`spatial_file`.
+
+    Returns
+    -------
+    Path
+        The file written.
+    """
+    spatial = tmp_path / "run" / "output" / "spatial"
+    spatial.mkdir(parents=True)
+    return spatial_file(spatial / "spatial_g100m_X_id_0_2000-01-01_2002-01-01.nc", **kwargs)
+
+
+def _sample(file: Path, stake_release: dict[str, Path], method: str = "nearest"):
+    """
+    The benchmark's per-file step on *file*.
+
+    Parameters
+    ----------
+    file : Path
+        Spatial file.
+    stake_release : dict of str to Path
+        The synthetic release.
+    method : str, default "nearest"
+        Sampling method.
+
+    Returns
+    -------
+    tuple or None
+        What :func:`ubs._sample_one_file` returns.
+    """
+    stakes = {"Foo": usgs.load_measurements(stake_release["data"], "Foo")}
+    subseasonal = {"Foo": usgs.load_measurements(stake_release["data"], "Foo", "subseasonal")}
+    points = _release_points(stake_release)
+    return ubs._sample_one_file(  # pylint: disable=protected-access
+        file, {file: "run"}, points, stakes, subseasonal, {}, method
+    )
+
+
+def test_stake_samples_sit_beside_the_spatial_directory():
+    """A run's stake file lives in ``output/stakes/`` under the spatial file's stem."""
+    path = ubs.stake_samples_path(Path("/r/output/spatial/spatial_g100m_X_id_0_2000-01-01_2002-01-01.nc"))
+    assert path == Path("/r/output/stakes/stakes_g100m_X_id_0_2000-01-01_2002-01-01.nc")
+
+
+@pytest.mark.parametrize("method", ["nearest", "linear"])
+def test_extracted_stakes_stand_in_for_the_spatial_file(tmp_path, stake_release, monkeypatch, method):
+    """
+    The benchmark gives the same balances from the stake file, without sampling the spatial file.
+
+    Parameters
+    ----------
+    tmp_path : Path
+        Pytest temporary directory.
+    stake_release : dict of str to Path
+        The synthetic release.
+    monkeypatch : pytest.MonkeyPatch
+        Fixture used to skip the download and to forbid sampling.
+    method : str
+        Sampling method.
+    """
+    monkeypatch.setattr(ubs, "download_usgs_benchmark", lambda data_dir, force_overwrite=False: stake_release)
+    file = _run_spatial_file(tmp_path)
+    direct = _sample(file, stake_release, method)
+    assert ubs.extract_cli([str(file), "--data-path", str(tmp_path), "--method", method]) == 0
+    assert ubs.stake_samples_path(file).is_file()
+
+    def refuse(*args, **kwargs):
+        """
+        Stand in for :func:`ubs.sample_points` and fail.
+
+        Parameters
+        ----------
+        *args, **kwargs
+            Ignored.
+        """
+        raise AssertionError("the spatial file was sampled")
+
+    monkeypatch.setattr(ubs, "sample_points", refuse)
+    extracted = _sample(file, stake_release, method)
+    assert direct is not None and extracted is not None
+    pd.testing.assert_frame_equal(extracted[0]["Foo"], direct[0]["Foo"])
+    assert extracted[2] == direct[2]
+    xr.testing.assert_allclose(extracted[1]["Foo"].reset_coords(drop=True), direct[1]["Foo"].reset_coords(drop=True))
+
+
+def test_a_stake_file_that_does_not_answer_falls_back(tmp_path, stake_release, caplog):
+    """
+    Another sampling method, a moved stake or a newer spatial file mean reading the spatial file.
+
+    Parameters
+    ----------
+    tmp_path : Path
+        Pytest temporary directory.
+    stake_release : dict of str to Path
+        The synthetic release.
+    caplog : pytest.LogCaptureFixture
+        Fixture capturing the fallback messages.
+    """
+    file = _run_spatial_file(tmp_path)
+    points = _release_points(stake_release)
+    ubs.extract_stakes(file, points=points)
+    loaded = ubs.load_stake_samples(file, points, "nearest")
+    assert loaded is not None
+    status, sampled = loaded
+    assert status == "sampled" and sampled is not None and sampled["site"].values.tolist() == ["Foo:A", "Foo:Z"]
+    # A subset of the sites is answered from the same file.
+    loaded = ubs.load_stake_samples(file, points.iloc[:1], "nearest")
+    assert loaded is not None
+    _, sampled = loaded
+    assert sampled is not None and sampled["site"].values.tolist() == ["Foo:A"]
+
+    caplog.set_level("INFO", logger="pism_terra.glacier.usgs_benchmark_stakes")
+    assert ubs.load_stake_samples(file, points, "linear") is None
+    moved = points.copy()
+    moved.geometry = moved.geometry.translate(xoff=0.01)
+    assert ubs.load_stake_samples(file, moved, "nearest") is None
+    assert "sampled differently" in caplog.text
+
+    stake_file = ubs.stake_samples_path(file)
+    stamp = stake_file.stat().st_mtime
+    os.utime(file, (stamp + 10, stamp + 10))
+    assert ubs.load_stake_samples(file, points, "nearest") is None
+    assert "is older than" in caplog.text
+
+
+def test_runs_without_stakes_or_seasons_get_a_marker(tmp_path, stake_release):
+    """
+    Annual output and a grid without stakes are recorded, so the spatial file is never opened.
+
+    Parameters
+    ----------
+    tmp_path : Path
+        Pytest temporary directory.
+    stake_release : dict of str to Path
+        The synthetic release.
+    """
+    points = _release_points(stake_release)
+    annual = _run_spatial_file(tmp_path / "annual", monthly=False)
+    ubs.extract_stakes(annual, points=points)
+    assert ubs.load_stake_samples(annual, points, "nearest") == ("not_monthly", None)
+    assert _sample(annual, stake_release) is None
+
+    far = points.copy()
+    far.geometry = far.geometry.translate(xoff=5.0)
+    elsewhere = _run_spatial_file(tmp_path / "elsewhere")
+    ubs.extract_stakes(elsewhere, points=far)
+    assert ubs.load_stake_samples(elsewhere, far, "nearest") == ("sampled", None)
+
+
+def test_extraction_without_the_usgs_release_does_not_fail_the_job(tmp_path, monkeypatch, caplog):
+    """
+    A release that cannot be fetched leaves no stake file and exits 0.
+
+    Parameters
+    ----------
+    tmp_path : Path
+        Pytest temporary directory.
+    monkeypatch : pytest.MonkeyPatch
+        Fixture used to fail the download.
+    caplog : pytest.LogCaptureFixture
+        Fixture capturing the warning.
+    """
+
+    def offline(data_dir, force_overwrite=False):
+        """
+        Stand in for the download and fail.
+
+        Parameters
+        ----------
+        data_dir : Path
+            Ignored.
+        force_overwrite : bool
+            Ignored.
+        """
+        raise OSError("no network")
+
+    monkeypatch.setattr(ubs, "download_usgs_benchmark", offline)
+    file = _run_spatial_file(tmp_path)
+    assert ubs.extract_cli([str(file), "--data-path", str(tmp_path / "cache")]) == 0
+    assert not ubs.stake_samples_path(file).exists()
+    assert "USGS sites unavailable" in caplog.text

@@ -26,9 +26,10 @@ paths for datasets that need neither.
 from __future__ import annotations
 
 import numpy as np
+import pytest
 import xarray as xr
 
-from pism_terra.workflow import make_cdo_readable, region_id
+from pism_terra.workflow import grouped_region_id, make_cdo_readable, region_id
 
 
 def labelled(dim: str = "basin", labels=("CE", "CW", "GIS"), n_time: int = 4) -> xr.Dataset:
@@ -153,3 +154,79 @@ def test_labels_are_written_as_a_char_array(tmp_path):
         assert float(back.set_index(basin="basin_name")["ice_mass"].sel(basin="GIS").isel(time=0)) == float(
             out["ice_mass"].sel(basin=region_id("GIS")).isel(time=0)
         )
+
+
+COMPLEX_A = "RGI2000-v7.0-C-01-03383"
+COMPLEX_B = "RGI2000-v7.0-C-01-04024"
+# Their glacier numbers interleave, as neighbouring complexes' do.
+GLACIERS_A = ("RGI2000-v7.0-G-01-06506", "RGI2000-v7.0-G-01-03841", "RGI2000-v7.0-G-01-05500")
+GLACIERS_B = ("RGI2000-v7.0-G-01-05415", "RGI2000-v7.0-G-01-05069")
+
+
+def test_grouped_region_id():
+    """
+    Read region, complex number and glacier number off the digits; refuse what is no RGI id.
+    """
+    assert grouped_region_id(COMPLEX_A, "RGI2000-v7.0-G-01-03841") == 1_03383_03841
+    assert grouped_region_id("RGI2000-v7.0-C-19-00002", "RGI2000-v7.0-G-19-99999") == 19_00002_99999
+    with pytest.raises(ValueError, match="not an RGI id"):
+        grouped_region_id(COMPLEX_A, "GIS")
+    with pytest.raises(ValueError, match="RGI region"):
+        grouped_region_id(COMPLEX_A, "RGI2000-v7.0-G-02-00001")
+    with pytest.raises(ValueError, match="more than 5 digits"):
+        grouped_region_id(COMPLEX_A, "RGI2000-v7.0-G-01-100000")
+
+
+def test_glaciers_of_a_complex_are_numbered_and_sorted():
+    """
+    With a group, ids are int64 by complex and glacier, sorted, and values follow their glacier.
+    """
+    ds = labelled(dim="glacier_id", labels=GLACIERS_A)
+
+    out = make_cdo_readable(ds, "glacier_id", group=COMPLEX_A)
+
+    assert out["glacier_id"].dtype == np.int64
+    assert out["glacier_id"].values.tolist() == [1_03383_03841, 1_03383_05500, 1_03383_06506]
+    assert out["glacier_id_name"].values.tolist() == sorted(GLACIERS_A)
+    assert out.attrs["rgi_complex"] == COMPLEX_A
+    np.testing.assert_array_equal(
+        out.set_index(glacier_id="glacier_id_name")["ice_mass"].sel(glacier_id=GLACIERS_A[0]).values,
+        ds["ice_mass"].sel(glacier_id=GLACIERS_A[0]).values,
+    )
+
+
+def test_files_of_several_complexes_combine(tmp_path):
+    """
+    Open the per-glacier files of two complexes and their members with plain open_mfdataset.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Pytest-provided scratch directory.
+    """
+    # pylint: disable-next=import-outside-toplevel
+    from pism_terra.processing import preprocess_netcdf
+
+    for group, glaciers in ((COMPLEX_A, GLACIERS_A), (COMPLEX_B, GLACIERS_B)):
+        for uq in range(2):
+            ds = labelled(dim="glacier_id", labels=glaciers) + 100 * uq
+            out = make_cdo_readable(ds, "glacier_id", group=group)
+            out.to_netcdf(tmp_path / f"scalar_G_g250m_{group}_id_0_uq_{uq}_2000-01-01_2001-01-01.nc")
+
+    combined = xr.open_mfdataset(
+        sorted(tmp_path.glob("scalar_G_*.nc")),
+        preprocess=lambda d: preprocess_netcdf(d, rgi_dim=None),
+        data_vars="minimal",
+        coords="minimal",
+        compat="override",
+        join="outer",
+    ).load()
+
+    assert combined.sizes["glacier_id"] == 5 and combined.sizes["uq_id"] == 2
+    assert combined["glacier_id_name"].values.tolist() == sorted(GLACIERS_A) + sorted(GLACIERS_B)
+    assert not combined["ice_mass"].isnull().any()
+    by_name = combined.set_index(glacier_id="glacier_id_name")["ice_mass"]
+    expected = labelled(dim="glacier_id", labels=GLACIERS_B)["ice_mass"].sel(glacier_id=GLACIERS_B[1])
+    np.testing.assert_array_equal(
+        by_name.sel(glacier_id=GLACIERS_B[1], uq_id="1").squeeze().values, expected.values + 100
+    )

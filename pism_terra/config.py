@@ -548,9 +548,9 @@ class UQConfig(BaseModel):
         Notes
         -----
         - If input contains a key ``"tree"``, that block is used as the source.
-        - If any keys appear already dotted (contain ``'.'``), they are copied
-          into ``tree`` if their values are ``dict``; otherwise nested flattening
-          via :meth:`_flatten_leaves` is applied.
+        - Keys that are already dotted (contain ``'.'``) are copied into ``tree``
+          if their values are ``dict``; the other tables are flattened via
+          :meth:`_flatten_leaves`. Both spellings may appear in one file.
 
         Examples
         --------
@@ -600,12 +600,18 @@ class UQConfig(BaseModel):
         raw.pop("mapping", None)
         raw.pop("derived", None)
 
-        # If keys are already dotted (['a.b.c']), keep only dict-valued items
-        if any(isinstance(k, str) and "." in k for k in raw):
-            entries = {k: v for k, v in raw.items() if isinstance(v, dict)}
-        else:
-            # Nested TOML tables -> flatten by finding leaves
-            entries = cls._flatten_leaves(raw)
+        # A file may mix both spellings: ['a.b.c'] arrives as one dotted key,
+        # [a.b.c] as nested tables. Dotted keys are kept as they are, so one
+        # without a distribution is reported below; nested tables are
+        # flattened by finding their leaves.
+        entries: dict[str, Any] = {}
+        for key, value in raw.items():
+            if not isinstance(value, dict):
+                continue
+            if "." in key or cls._is_leaf(value) or cls._is_derived(value):
+                entries[key] = value
+            else:
+                entries.update(cls._flatten_leaves(value, key))
 
         # An entry either draws from a distribution or follows another entry.
         both = sorted(k for k, v in entries.items() if cls._is_leaf(v) and cls._is_derived(v))
@@ -998,6 +1004,7 @@ PASS_THROUGH_SECTIONS = (
     "reporting",
     "input",
     "time_stepping",
+    "regional",
 )
 
 
@@ -1061,6 +1068,10 @@ class PismConfig(BaseModelWithDot):
         Input file options to pass through. Defaults to ``{}``.
     time_stepping : dict of str to Any, optional
         Time-stepping-related options to pass through. Defaults to ``{}``.
+    regional : dict of str to Any, optional
+        PISM's regional (outlet glacier) mode: the ``regional`` flag, which
+        turns it on whatever its value, and the ``regional.*`` options, passed
+        through. Defaults to ``{}`` (no regional mode).
     inverse : dict of str to Any, optional
         Inverse options to pass through. Defaults to ``{}``.
     solver : dict of str to Any, optional
@@ -1112,6 +1123,7 @@ class PismConfig(BaseModelWithDot):
     reporting: dict[str, Any] = {}
     input: dict[str, Any] = {}
     time_stepping: dict[str, Any] = {}
+    regional: dict[str, Any] = {}
     inverse: dict[str, Any] = {}
     solver: dict[str, Any] = {}
 
@@ -1124,9 +1136,9 @@ class PismConfig(BaseModelWithDot):
         single source of truth for the experiment identity: it fills
         ``run_info.experiment``, ``campaign.pathway``, ``campaign.gcms``,
         ``campaign.climate_version`` / ``campaign.ocean_version`` (kept if
-        explicitly set), and the projection end -- both ``time.end`` and the
-        last year in the projection forcing filenames,
-        ``campaign.projection_end_year`` -- from
+        explicitly set), and the projection end -- the last year in the
+        projection forcing filenames, ``campaign.projection_end_year``, and
+        ``time.end``, which is January 1 of the year after it -- from
         :data:`pism_terra.ismip7.experiments.CORE_EXPERIMENTS`. This runs for both
         the staging and running entry points (both call :func:`load_config`), so a
         single field drives the whole ISMIP7 pipeline. Non-counter (legacy) configs
@@ -1145,7 +1157,9 @@ class PismConfig(BaseModelWithDot):
         self.run_info.experiment = spec.experiment_id
         self.campaign.pathway = spec.pathway
         self.campaign.gcms = [spec.esm_id]
-        self.time.time_end = f"{spec.proj_end_year}-01-01"
+        # ``proj_end_year`` is the last year that is simulated, so the run
+        # stops when the next one starts: 2300 means ``time.end 2301-01-01``.
+        self.time.time_end = f"{spec.proj_end_year + 1}-01-01"
         # The published projection forcing spans 2015 to the pathway's end
         # year (2100 for ssp370, 2300 otherwise), so the counter also fixes
         # the year in the staged filenames; a config saying 2300 for an
@@ -1791,6 +1805,11 @@ class CampaignConfig(BaseModel):
         the spin-up run a different surface scheme — typically one adding
         ``forcing`` to hold the geometry — before the run of interest continues
         with ``[surface] model``. When unset the init leg keeps that model.
+    init_spatial_times : int, float, str, or None
+        ``output.spatial.times`` of the init leg only, e.g. ``10`` for every
+        ten model years or ``"yearly"``. A spin-up does not need the monthly
+        fields the run of interest writes. When unset the init leg keeps the
+        config's ``output.spatial.times``.
     init_start : str or None
         Start of the inverse-workflow init (prior) leg as ``YYYY-MM-DD``
         (e.g. ``"2006-01-01"``); required by
@@ -1853,6 +1872,11 @@ class CampaignConfig(BaseModel):
         over ``climate_version`` / ``ocean_version``.
     """
 
+    # A key that is not a field is a mistake, not an extension: ``init_forcing``
+    # for ``init_climate`` was ignored in ten configs for two weeks, and their
+    # init legs ran on the wrong forcing without a word.
+    model_config = ConfigDict(extra="forbid")
+
     bathymetry: str | None = Field(default=None)
     bucket: str | None = Field(default=None)
     climate: str | None = Field(default=None)
@@ -1884,6 +1908,7 @@ class CampaignConfig(BaseModel):
     rgi_glacier_file: str | None = Field(default=None)
     init_climate: str | None = Field(default=None)
     init_surface_model: str | None = Field(default=None)
+    init_spatial_times: int | float | str | None = Field(default=None)
     init_start: str | None = Field(default=None)
     init_end: str | None = Field(default=None)
     historical_start_year: str | float | None = Field(default=None)

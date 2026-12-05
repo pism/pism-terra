@@ -332,6 +332,7 @@ def process_file(
     total_name: str | None = None,
     all_touched: bool = False,
     aggregate: str = "sum",
+    group: str | None = None,
 ):
     """
     Reduce a NetCDF dataset to per-region scalars and write them to ``outfile``.
@@ -387,14 +388,26 @@ def process_file(
         are skipped; a region with none gives 0 for the sum and NaN for the
         others. The median needs each time chunk's whole grid in memory at
         once, unlike the others, which reduce chunk by chunk.
+    group : str or None, optional
+        RGI id of the complex whose glaciers the outlines are. The regions are
+        then numbered by complex and glacier (see
+        :func:`pism_terra.workflow.grouped_region_id`) and sorted, so the
+        files of several complexes combine with :func:`xarray.open_mfdataset`.
+        ``None`` (default) numbers them with
+        :func:`pism_terra.workflow.region_id`.
 
     Raises
     ------
     ValueError
-        On an unknown ``aggregate``.
+        On an unknown ``aggregate``, or a ``group`` together with
+        ``total_name``.
     """
     if aggregate not in AGGREGATES:
         raise ValueError(f"unknown aggregate {aggregate!r}; expected one of {AGGREGATES}")
+    if group is not None and total_name is not None:
+        # A total is no glacier and has no RGI number to be numbered by; the
+        # complex's own file (scalar_C_*) holds it.
+        raise ValueError("group numbers RGI glaciers; a total region cannot be given one")
 
     infile_name = Path(infile).name
     outfile = resolve_outfile(infile, outfile)
@@ -513,15 +526,19 @@ def process_file(
     scalar.attrs["aggregate"] = aggregate
 
     logger.info("Writing %s", outfile)
-    # Keep non-spatial vars (e.g. pism_config)
-    extra_vars = [v for v in ds_non_spatial.data_vars if "time" not in ds_non_spatial[v].dims]
+    # Keep non-spatial vars (e.g. pism_config), and the time bounds: without
+    # them a reader has to guess each record's reporting interval from the
+    # stamps, and the USGS benchmarks once guessed a calendar month for weekly
+    # output.
+    bounds = ds_non_spatial["time"].attrs.get("bounds") if "time" in ds_non_spatial.coords else None
+    extra_vars = [v for v in ds_non_spatial.data_vars if "time" not in ds_non_spatial[v].dims or v == bounds]
     if extra_vars:
         scalar = xr.merge([scalar, ds_non_spatial[extra_vars].compute()])
     # The grid mapping describes a grid this output no longer has.
     scalar = drop_grid_mapping(scalar)
     # Put time first and swap the string region labels for an integer index, so
     # CDO can open the result at all. See ``make_cdo_readable``.
-    scalar = make_cdo_readable(scalar, dim_name)
+    scalar = make_cdo_readable(scalar, dim_name, group=group)
     comp = {"zlib": True, "complevel": 2}
     encoding_scalar = {var: comp for var in scalar.data_vars}
     scalar.to_netcdf(outfile, encoding=encoding_scalar)
@@ -566,7 +583,7 @@ def postprocess_scalar(
         honours ``$TMPDIR`` (SLURM sets it to node-local storage).
     **kwargs
         Forwarded to :func:`process_file` (``column``, ``crs``, ``dim_name``,
-        ``total_name``, ``all_touched``, ``aggregate``).
+        ``total_name``, ``all_touched``, ``aggregate``, ``group``).
     """
 
     start = time.time()
@@ -652,6 +669,13 @@ def main():
         default="sum",
     )
     parser.add_argument(
+        "--group",
+        help="RGI id of the complex whose glaciers the outlines are. Numbers the regions by complex and glacier, "
+        "sorted, so the files of several complexes combine with xarray.open_mfdataset.",
+        type=str,
+        default=None,
+    )
+    parser.add_argument(
         "INFILE",
         help="input file.",
         nargs=1,
@@ -691,6 +715,7 @@ def main():
         total_name=options.total_name,
         all_touched=options.all_touched,
         aggregate=options.aggregate,
+        group=options.group,
     )
 
 

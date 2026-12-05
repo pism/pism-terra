@@ -28,10 +28,11 @@ import hashlib
 import logging
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Iterable, Mapping, TypeVar
+from typing import Any, Iterable, Mapping, Sequence, TypeVar
 
 import jinja2
 import jinja2.meta
@@ -321,16 +322,25 @@ def dict2str(d: dict) -> str:
     -------
     str
         A string representation of the dictionary, where each key-value pair is
-        formatted as `-key value` and pairs are separated by spaces.
+        formatted as ``-key value`` indented by two spaces, one per line,
+        with every line but the last ending in a shell line continuation
+        (two spaces and ``\\``).
+
+    Notes
+    -----
+    An empty ``*.file`` option (e.g. ``surface.debris.thickness.file = ""``)
+    is left out: PISM's default for every file option is already empty, and
+    a bare ``-surface.debris.thickness.file`` stops PISM with "requires an
+    argument". Other empty values stay bare flags (``-regional``).
 
     Examples
     --------
-    >>> d = {"a": 1, "b": 2}
-    >>> dict2str(d)
-    '-a 1
-     -b 2'
+    >>> print(dict2str({"a": 1, "b": 2}))
+      -a 1  \\
+      -b 2
     """
-    return """  \\\n""".join(f"  -{k} {v}" for k, v in d.items())
+    kept = {k: v for k, v in d.items() if not (str(k).endswith(".file") and str(v).strip() == "")}
+    return """  \\\n""".join(f"  -{k} {v}" for k, v in kept.items())
 
 
 def filter_overrides_by_config(
@@ -949,8 +959,8 @@ def check_xr_lazy(path: Path | str, verbose: bool = True) -> bool:
     """
     p = Path(path).resolve()
     is_ok: bool
-    time_coder = xr.coders.CFDatetimeCoder(use_cftime=True)
-    delta_coder = xr.coders.CFTimedeltaCoder()
+    time_coder = xr.coders.CFDatetimeCoder(use_cftime=True)  # pylint: disable=no-member
+    delta_coder = xr.coders.CFTimedeltaCoder()  # pylint: disable=no-member
     try:
         ds = xr.open_dataset(p, decode_times=time_coder, decode_timedelta=delta_coder)
         check_dataset_lazy(ds)  # your sampled checker
@@ -1000,8 +1010,8 @@ def check_xr_fully(path: Path | str) -> bool:
     """
     p = Path(path).resolve()
     is_ok: bool
-    time_coder = xr.coders.CFDatetimeCoder(use_cftime=True)
-    delta_coder = xr.coders.CFTimedeltaCoder()
+    time_coder = xr.coders.CFDatetimeCoder(use_cftime=True)  # pylint: disable=no-member
+    delta_coder = xr.coders.CFTimedeltaCoder()  # pylint: disable=no-member
     try:
         ds = xr.open_dataset(p, decode_times=time_coder, decode_timedelta=delta_coder)
         check_dataset_fully(ds)  # your full-load checker
@@ -1193,7 +1203,91 @@ def region_id(label: object) -> int:
     return int.from_bytes(digest[:4], "big") & 0x7FFFFFFF
 
 
-def make_cdo_readable(ds: xr.Dataset, label_dim: str, name_var: str | None = None) -> xr.Dataset:
+#: An RGI id: inventory year, version, outline type, region and number,
+#: ``RGI2000-v7.0-G-01-03841``.
+RGI_ID_PATTERN = re.compile(r"^RGI\d{4}-v[\d.]+-[A-Z]-(\d{2})-(\d+)$")
+#: Decimal digits a glacier's and its complex's RGI number each take in
+#: :func:`grouped_region_id`; RGI 7 numbers stay below 10**5 in every region.
+RGI_NUMBER_DIGITS = 5
+
+
+def rgi_number(label: object) -> tuple[int, int]:
+    """
+    Split an RGI id into its region and its number.
+
+    Parameters
+    ----------
+    label : object
+        RGI id, e.g. ``"RGI2000-v7.0-G-01-03841"``; coerced with ``str``.
+
+    Returns
+    -------
+    tuple of int
+        ``(region, number)``, e.g. ``(1, 3841)``.
+
+    Raises
+    ------
+    ValueError
+        If ``label`` is not an RGI id, or its number has more than
+        :data:`RGI_NUMBER_DIGITS` digits.
+    """
+    match = RGI_ID_PATTERN.match(str(label))
+    if match is None:
+        raise ValueError(f"{label!r} is not an RGI id (like RGI2000-v7.0-G-01-03841)")
+    region, number = int(match.group(1)), int(match.group(2))
+    if number >= 10**RGI_NUMBER_DIGITS:
+        raise ValueError(f"{label!r}: the number has more than {RGI_NUMBER_DIGITS} digits")
+    return region, number
+
+
+def grouped_region_id(group: object, label: object) -> int:
+    """
+    Number a glacier after the complex it belongs to, then after its own RGI id.
+
+    The digits read region, complex number, glacier number::
+
+        RGI2000-v7.0-C-01-03383, RGI2000-v7.0-G-01-03841  ->  1_03383_03841
+
+    Sorted, these ids keep every complex's glaciers together, in a range of
+    their own. That is what :func:`xarray.open_mfdataset` needs to put the
+    per-glacier files of several complexes side by side along the glacier
+    dimension: glacier numbers alone interleave between neighbouring
+    complexes, and :func:`region_id` hashes are in no order at all. Like
+    :func:`region_id`, the id means the same glacier in every file.
+
+    Parameters
+    ----------
+    group : object
+        RGI id of the complex, e.g. ``"RGI2000-v7.0-C-01-03383"``.
+    label : object
+        RGI id of the glacier, e.g. ``"RGI2000-v7.0-G-01-03841"``.
+
+    Returns
+    -------
+    int
+        The id; it needs 64 bits.
+
+    Raises
+    ------
+    ValueError
+        If either is not an RGI id, or they lie in different RGI regions.
+
+    Examples
+    --------
+    >>> grouped_region_id("RGI2000-v7.0-C-01-03383", "RGI2000-v7.0-G-01-03841")
+    10338303841
+    """
+    group_region, group_number = rgi_number(group)
+    region, number = rgi_number(label)
+    if region != group_region:
+        raise ValueError(f"{label} is not in the RGI region of {group}")
+    scale = 10**RGI_NUMBER_DIGITS
+    return (region * scale + group_number) * scale + number
+
+
+def make_cdo_readable(
+    ds: xr.Dataset, label_dim: str, name_var: str | None = None, group: str | None = None
+) -> xr.Dataset:
     """
     Rewrite a per-region scalar dataset into a form CDO can open.
 
@@ -1224,6 +1318,10 @@ def make_cdo_readable(ds: xr.Dataset, label_dim: str, name_var: str | None = Non
 
         ds.set_index(basin="basin_name").sel(basin="GIS")
 
+    With ``group``, the regions are the glaciers of one RGI complex and get
+    :func:`grouped_region_id` ids instead, sorted, so that the files of
+    several complexes combine with :func:`xarray.open_mfdataset`.
+
     Both steps are skipped when they do not apply, so calling this on an
     already-numeric or time-less dataset is a no-op.
 
@@ -1236,6 +1334,9 @@ def make_cdo_readable(ds: xr.Dataset, label_dim: str, name_var: str | None = Non
     name_var : str or None, optional
         Name for the companion label coordinate. Defaults to
         ``f"{label_dim}_name"``.
+    group : str or None, optional
+        RGI id of the complex whose glaciers the regions are; ``None``
+        (default) numbers them with :func:`region_id`.
 
     Returns
     -------
@@ -1247,13 +1348,21 @@ def make_cdo_readable(ds: xr.Dataset, label_dim: str, name_var: str | None = Non
         if labels.dtype.kind in {"U", "S", "O"}:
             name_var = name_var or f"{label_dim}_name"
             attrs = dict(ds[label_dim].attrs)
-            ds = ds.assign_coords({label_dim: np.array([region_id(label) for label in labels], dtype="int32")})
-            ds[label_dim].attrs = {
-                **attrs,
-                "long_name": f"{label_dim} id",
-                "description": f"stable id derived from the label; labels are in '{name_var}'",
-            }
+            if group is None:
+                ids = np.array([region_id(label) for label in labels], dtype="int32")
+                description = f"stable id derived from the label; labels are in '{name_var}'"
+            else:
+                ids = np.array([grouped_region_id(group, label) for label in labels], dtype="int64")
+                description = (
+                    f"RGI region, complex number and glacier number of the label ({group} and its glaciers), "
+                    f"digits R_CCCCC_GGGGG; labels are in '{name_var}'"
+                )
+            ds = ds.assign_coords({label_dim: ids})
+            ds[label_dim].attrs = {**attrs, "long_name": f"{label_dim} id", "description": description}
             ds = ds.assign_coords({name_var: (label_dim, labels.astype(str))})
+            if group is not None:
+                ds = ds.sortby(label_dim)
+                ds.attrs["rgi_complex"] = str(group)
             ds[name_var].attrs = {"long_name": f"{label_dim} name"}
             # Write the labels as a NetCDF char array rather than the
             # variable-length NC_STRING xarray would choose by default.
@@ -1547,3 +1656,43 @@ def drop_grid_mapping(ds: xr.Dataset) -> xr.Dataset:
         var.attrs.pop("grid_mapping", None)
         var.encoding.pop("grid_mapping", None)
     return ds
+
+
+def place_files(output_path: Path | str, files: Sequence[Path | str]) -> list[Path]:
+    """
+    Copy observation files into a run's ``output/observations`` directory.
+
+    Everything a run is compared against afterwards lives in that one
+    directory, whether it was built for the analysis (the ISMIP7 mass-balance
+    products) or staged with the inputs (the ISMIP7 ``campaign.dh_files``, a
+    glacier's ``obs_{rgi_id}.nc`` and dh raster), so the analysis tools find
+    it beside the output without knowing where the inputs went.
+
+    Parameters
+    ----------
+    output_path : Path or str
+        Run directory; the files land in ``<output_path>/output/observations``.
+    files : sequence of Path or str
+        Files to copy. A missing one is logged and skipped: the run's inputs
+        must not fail over data that is only wanted for the analysis.
+
+    Returns
+    -------
+    list of pathlib.Path
+        The copies, in the order given, without the ones that were missing.
+    """
+    destination = Path(output_path) / "output" / "observations"
+    destination.mkdir(parents=True, exist_ok=True)
+    placed = []
+    for source in map(Path, files):
+        if not source.is_file():
+            logger.warning("No observation file at %s; not placed", source)
+            continue
+        target = destination / source.name
+        # copy2 rather than a link: the source may be a shared directory that
+        # outlives, or is cleaned independently of, this run.
+        if not (target.exists() and target.samefile(source)):
+            shutil.copy2(source, target)
+        logger.info("Placed %s", target)
+        placed.append(target)
+    return placed

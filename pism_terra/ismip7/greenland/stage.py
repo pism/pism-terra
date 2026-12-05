@@ -22,26 +22,20 @@ Staging.
 """
 
 import re
-import time
 from argparse import ArgumentDefaultsHelpFormatter, ArgumentParser
-from collections.abc import Mapping
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import Callable
 
-import cf_xarray
-import geopandas as gpd
 import pandas as pd
-import rioxarray
 import xarray as xr
 from pyfiglet import Figlet
-from shapely.geometry import Polygon
 from tqdm.auto import tqdm
 
 from pism_terra.aws import download_from_s3, list_s3_keys, local_to_s3, s3_key_exists
 from pism_terra.config import load_config, version_tag
 from pism_terra.ismip7.greenland.observations import place_files, prepare_observations
-from pism_terra.workflow import check_dataset_fully, check_xr_fully, check_xr_lazy
+from pism_terra.structure import ensure_local_structure
+from pism_terra.workflow import check_xr_fully, check_xr_lazy
 
 xr.set_options(keep_attrs=True)
 
@@ -120,6 +114,70 @@ def retreat_disabled(name: str | None) -> bool:
         no mask is staged and PISM's front is not prescribed.
     """
     return name is None or str(name).strip().lower() in {"", "none"}
+
+
+# Subdirectory of the inputs (locally and in the bucket) that holds the grid
+# files: the ice-sheet-wide grid and the regional ones.
+GRIDS_DIR = "grids"
+
+
+def select_grid_file(configured: str, input_path: Path, bucket: str, prefix: str) -> str:
+    """
+    Locate the grid file among the inputs.
+
+    Grid files live in the ``grids`` subdirectory of the inputs, and the
+    campaign names only the file. Inputs uploaded before that layout keep the
+    grid file beside the other inputs, which is still found.
+
+    Parameters
+    ----------
+    configured : str
+        ``campaign.grid_file`` as written in the config. A name that already
+        carries a directory is used as is.
+    input_path : pathlib.Path
+        Local staging directory (a file already there needs no bucket lookup).
+    bucket : str
+        Bucket the inputs are staged from.
+    prefix : str
+        Key prefix (with version) the inputs live under.
+
+    Returns
+    -------
+    str
+        The file to stage, relative to ``prefix``.
+    """
+    if Path(configured).parent != Path("."):
+        return configured
+    wanted = f"{GRIDS_DIR}/{configured}"
+
+    def present(name: str) -> bool:
+        """
+        Whether a file is staged already or in the bucket.
+
+        Parameters
+        ----------
+        name : str
+            File, relative to ``prefix``.
+
+        Returns
+        -------
+        bool
+            ``False`` also when the bucket cannot be asked.
+        """
+        if (input_path / Path(name)).exists():
+            return True
+        try:
+            return s3_key_exists(bucket, f"{prefix}/{name}")
+        except Exception:  # pylint: disable=broad-exception-caught
+            return False
+
+    if not present(wanted) and present(configured):
+        print(
+            f"Grid file: {wanted} is neither in {input_path} nor in s3://{bucket}/{prefix}/; "
+            f"using {configured} beside the other inputs (the layout before '{GRIDS_DIR}/')."
+        )
+        return configured
+    return wanted
 
 
 def select_retreat_file(
@@ -356,10 +414,9 @@ def place_outline(config: dict, input_dir: Path | str, path: Path | str) -> list
 
 def stage(
     config: dict,
-    path: str | Path = "input_files",
+    paths: dict[str, Path],
     force_overwrite: bool = False,
     include_projection: bool = True,
-    data_path: str | Path | None = None,
     resolution: int | float | str | None = None,
 ) -> pd.DataFrame:
     """
@@ -410,8 +467,9 @@ def stage(
         - ``"projection_end_year"`` : int
             Last (inclusive) year of the projection forcing file
             (differs per pathway — 2100 for ssp370, 2300 for ssp126/585).
-    path : str or pathlib.Path, default ``"input_files"``
-        Output directory. Created if missing. All staged artifacts are written here.
+    paths : dict[str, pathlib.Path]
+        Dictionary of local directory structure expected containing an output path
+        item (see :func:`ensure_local_structure`).
     force_overwrite : bool, default ``False``
         If ``True``, downstream helpers may regenerate intermediate/final artifacts
         even if cache files exist.
@@ -421,12 +479,6 @@ def stage(
         columns from the returned index. Historical(-only) runs pass ``False`` because
         they never run a projection continuation, so the (large) projection files
         never need to be downloaded.
-    data_path : str or pathlib.Path or None, default ``None``
-        Directory where the staged input data is written. When given, all inputs go
-        here (a shared location that multiple experiment output directories can
-        reuse to save disk); when ``None``, they go to ``<path>/input`` as before.
-        Files already present are not re-downloaded, so pointing several runs at the
-        same ``data_path`` stages the data once.
     resolution : int, float, str or None, default ``None``
         The run's grid resolution (``"1800m"``). Selects the front-retreat mask
         built for that grid (see :func:`select_retreat_file`); with ``None`` the
@@ -450,13 +502,8 @@ def stage(
     print("-" * 120)
     print("")
 
-    # Outputs dir
-    path = Path(path)
-    path.mkdir(parents=True, exist_ok=True)
-
-    # Input data goes to a shared ``data_path`` when given (so several experiment
-    # output dirs can reuse one staged copy), otherwise to ``<output-path>/input``.
-    input_path = Path(data_path) if data_path is not None else path / Path("input")
+    path = paths["work"]
+    input_path = paths["input"]
     if force_overwrite:
         input_path.unlink(missing_ok=True)
     input_path.mkdir(parents=True, exist_ok=True)
@@ -499,7 +546,8 @@ def stage(
     hist_start = int(config["historical_start_year"])
     hist_end = int(config["historical_end_year"])
 
-    grid_file = input_path / Path(config["grid_file"])
+    grid_name = select_grid_file(config["grid_file"], input_path, bucket, prefix)
+    grid_file = input_path / Path(grid_name)
     boot_file = input_path / Path(config["boot_file"])
     heatflux_file = input_path / Path(config["heatflux_file"])
     regrid_file = input_path / Path(config["regrid_file"])
@@ -520,7 +568,7 @@ def stage(
     # running, plus assorted bookkeeping files). ``required_files`` pairs
     # the rel-key under ``prefix`` with its target local path.
     required_files: list[tuple[str, Path]] = [
-        (config["grid_file"], grid_file),
+        (grid_name, grid_file),
         (config["boot_file"], boot_file),
         (config["heatflux_file"], heatflux_file),
         (config["regrid_file"], regrid_file),
@@ -746,28 +794,29 @@ def main():
     )
 
     options, unknown = parser.parse_known_args()
-    path = options.output_path
-    data_path = options.data_path
-    config_file = options.CONFIG_FILE[0]
+
     force_overwrite = options.force_overwrite
 
+    config_file = options.CONFIG_FILE[0]
     cfg = load_config(config_file)
+
+    counter = cfg.run_info.counter
+    paths = ensure_local_structure(work_dir=options.output_path, input_dir=options.data_path, counter=counter)
+    path = paths["work"]
+    input_dir = paths["input"]
+
     # Applied before as_params(): the campaign dict is a plain snapshot, so a
     # later assignment would not reach the value stage() actually reads.
     if options.dataset_version is not None:
         cfg.campaign.version = options.dataset_version
     config = cfg.campaign.as_params()
 
-    path.mkdir(parents=True, exist_ok=True)
-
     is_df = stage(
         config,
-        path=path,
+        paths=paths,
         force_overwrite=force_overwrite,
-        data_path=data_path,
         resolution=options.resolution or cfg.grid.resolution,
     )
-    input_dir = Path(data_path) if data_path is not None else path / Path("input")
     is_df.to_csv(input_dir / Path("ismip7_greenland_files.csv"))
     # The observed thickness change goes beside the output like the
     # mass-balance products below, whatever --no-observations says: it is

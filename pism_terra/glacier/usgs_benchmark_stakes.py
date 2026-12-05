@@ -27,8 +27,11 @@ a winter balance ``bw`` measured at the spring visit and an annual balance
 sub-seasonal ``db`` between two visits. A stake records the surface mass
 balance at one spot, so its model counterpart is the surface mass balance of
 the grid cell the stake sits in — ``surface_accumulation_flux`` minus
-``surface_runoff_flux`` — integrated over exactly the interval between the
-visits. This module samples every monthly ``spatial_*.nc`` file under a run
+``surface_runoff_flux`` — integrated over the interval between the visits.
+A winter or annual balance is measured against the previous summer surface,
+so its model counterpart starts at the summer surface the model reaches
+after the previous fall visit rather than at the visit itself (see
+:func:`summer_surface`). This module samples every monthly ``spatial_*.nc`` file under a run
 directory at the stake locations, integrates the balances, scores them per
 site and pooled per glacier, and writes per glacier a figure with a panel per
 site, a modelled-against-observed scatter, a balance-against-elevation
@@ -36,10 +39,13 @@ gradient plot per season with two-piece linear fits hinged at the ELA, and a
 NetCDF file into a ``<rgi_id>`` sub-directory.
 """
 
+import fcntl
+import json
 import logging
 import math
+import re
 from argparse import ArgumentDefaultsHelpFormatter, ArgumentParser
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -62,6 +68,8 @@ from pism_terra.glacier.usgs import (
     OBS_STYLE,
     RHO_WATER,
     SEASON_DATE_COLUMNS,
+    SKILL_MIN_YEARS,
+    SKIPPED_GLACIERS,
     SPECIFIC_LABEL,
     SPECIFIC_UNITS,
     apply_plot_years,
@@ -80,11 +88,12 @@ from pism_terra.glacier.usgs import (
     open_pism,
     plot_year,
     rgi_output_dir,
-    run_label,
     score,
+    unique_run_labels,
 )
 from pism_terra.kitp.analyze import rc_params
 from pism_terra.log import setup_logging
+from pism_terra.ntasks_option import add_ntasks_argument
 from pism_terra.workflow import dataset_crs, drop_grid_mapping
 
 logger = logging.getLogger("pism_terra.glacier.usgs_benchmark_stakes")
@@ -111,6 +120,17 @@ STAKE_MODEL_STYLE = {
     "db": {"color": "#CCBB44", "ls": "--"},
 }
 SPATIAL_PATTERN = "spatial_*.nc"
+#: The ``_<start>_<end>.nc`` every PISM-TERRA output file name ends in.
+SPAN_PATTERN = re.compile(r"_(\d{4})-(\d{2})-(\d{2})_(\d{4})-(\d{2})-(\d{2})\.nc$")
+#: Where the modelled winter and annual balances start: at the summer surface
+#: the model reaches after the previous fall visit, or at the visit itself.
+START_AT = ("summer_surface", "visit")
+#: How far past the fall visit the modelled summer surface is looked for.
+SUMMER_SURFACE_SEARCH_DAYS = 120
+#: Settings of a run, written next to its tables for the report to document.
+SETTINGS_FILE = "usgs_benchmark_stakes_settings.json"
+#: How far the modelled winter and annual balances start past the fall visit.
+MODEL_START_FILE = "usgs_benchmark_stakes_model_start.csv"
 TABLE_COLUMNS = [
     "glacier",
     "site",
@@ -118,8 +138,10 @@ TABLE_COLUMNS = [
     "variable",
     "start",
     "end",
+    "model_start",
     "obs",
     "model",
+    "model_from_visit",
     "elevation",
     "usurf",
     "visit",
@@ -165,6 +187,56 @@ def find_spatial_files(root: Path | str, pattern: str = SPATIAL_PATTERN) -> list
         for f in find_model_files(root, pattern)
         if "processed_spatial" not in f.parts and not f.name.endswith("_TM.nc")
     ]
+
+
+def first_measurement(tables: Iterable[pd.DataFrame | None]) -> pd.Timestamp | None:
+    """
+    Find the earliest date in the measurement tables.
+
+    Parameters
+    ----------
+    tables : iterable of pandas.DataFrame or None
+        Stake and sub-seasonal tables, with their dates parsed.
+
+    Returns
+    -------
+    pandas.Timestamp or None
+        The earliest date in any date column; None when there is none.
+    """
+    dates = [table.select_dtypes("datetime").stack() for table in tables if table is not None]
+    dates = [column for column in dates if len(column)]
+    return min(column.min() for column in dates) if dates else None
+
+
+def ends_before(file: Path, date: pd.Timestamp) -> bool:
+    """
+    Tell from its name whether a file ends before a date.
+
+    A run's init leg, and any other spin-up, covers model years that end
+    before the first measurement. Such a file has nothing to compare, so it
+    is recognised by the span in its name and never opened: it can be large,
+    and one that is unreadable should not stop the benchmark.
+
+    Parameters
+    ----------
+    file : Path
+        Output file named ``..._<start>_<end>.nc``.
+    date : pandas.Timestamp
+        Date the file has to reach.
+
+    Returns
+    -------
+    bool
+        True when the name carries a span that ends on or before *date*
+        (PISM's end is exclusive); False when it reaches past it or the name
+        carries no span.
+    """
+    match = SPAN_PATTERN.search(file.name)
+    if match is None:
+        return False
+    # Compared as numbers: year 1 is outside what a timestamp can hold.
+    end = tuple(int(part) for part in match.groups()[3:])
+    return end <= (date.year, date.month, date.day)
 
 
 def stake_points(sites: gpd.GeoDataFrame, tables: Iterable[pd.DataFrame | None]) -> gpd.GeoDataFrame:
@@ -214,7 +286,12 @@ def _nearest_indices(coord: pd.Index, values: np.ndarray) -> np.ndarray:
     return np.asarray(coord.get_indexer(values, method="nearest"))
 
 
-def sample_points(ds: xr.Dataset, points: gpd.GeoDataFrame, method: str = "nearest") -> xr.Dataset | None:
+def sample_points(
+    ds: xr.Dataset,
+    points: gpd.GeoDataFrame,
+    method: str = "nearest",
+    variables: Sequence[str] = POINT_VARS,
+) -> xr.Dataset | None:
     """
     Sample a spatial file at the stakes that fall inside its grid.
 
@@ -236,12 +313,17 @@ def sample_points(ds: xr.Dataset, points: gpd.GeoDataFrame, method: str = "neare
         bilinear value that touches a masked cell falls back to the nearest
         cell for that site and time step, and ``thk`` — which only masks
         ice-free cells — is always the stake's own cell.
+    variables : sequence of str, default :data:`POINT_VARS`
+        Variables sampled alongside ``smb`` and returned as stored in the
+        file. Those the file lacks are skipped with a warning. ``thk`` is
+        read whenever the file has it, to mask ``smb`` off the ice, but is
+        returned only when listed.
 
     Returns
     -------
     xarray.Dataset or None
         ``smb`` in m w.e./yr (see :func:`point_smb_rate`) and whichever of
-        :data:`POINT_VARS` the file has, on ``(site, time)``, with
+        *variables* the file has, on ``(site, time)``, with
         ``glacier``/``site_name``/``x``/``y``/``lon``/``lat`` coordinates
         on ``site`` and ``month_start``/``month_end`` on ``time``. None
         when no stake lies inside the grid or the file has no usable
@@ -277,11 +359,18 @@ def sample_points(ds: xr.Dataset, points: gpd.GeoDataFrame, method: str = "neare
     else:
         logger.warning("no surface mass balance variables (%s or %s); skipping", SMB_VARS, SMB_TENDENCY_VAR)
         return None
-    variables = balance_vars + [v for v in POINT_VARS if v in ds]
+    missing = [v for v in variables if v not in ds]
+    if missing:
+        logger.warning("requested variables not in the file: %s; skipping them", missing)
+    requested = list(dict.fromkeys(v for v in variables if v in ds))
+    extra = [v for v in requested if v not in balance_vars]
+    if "thk" in ds and "thk" not in extra:
+        extra.append("thk")
+    to_read = balance_vars + extra
 
     ix = _nearest_indices(ds.indexes["x"], xs)
     iy = _nearest_indices(ds.indexes["y"], ys)
-    crop = ds[variables].isel(
+    crop = ds[to_read].isel(
         x=slice(max(int(ix.min()) - 1, 0), int(ix.max()) + 2),
         y=slice(max(int(iy.min()) - 1, 0), int(iy.max()) + 2),
     )
@@ -294,7 +383,7 @@ def sample_points(ds: xr.Dataset, points: gpd.GeoDataFrame, method: str = "neare
         sampled = nearest
     elif method == "linear":
         sampled = crop.interp(x=x_sel, y=y_sel, method="linear")
-        for var in variables:
+        for var in to_read:
             gaps = sampled[var].isnull() & nearest[var].notnull()
             if bool(gaps.any()):
                 logger.info(
@@ -311,9 +400,8 @@ def sample_points(ds: xr.Dataset, points: gpd.GeoDataFrame, method: str = "neare
 
     smb = point_smb_rate(sampled, spacing)
     out = xr.Dataset({"smb": smb})
-    for var in POINT_VARS:
-        if var in sampled:
-            out[var] = sampled[var]
+    for var in requested:
+        out[var] = sampled[var]
     starts, ends = interval_edges(ds)
     out = out.assign_coords(
         site=("site", points["site"].to_numpy()),
@@ -401,12 +489,56 @@ def _mean_over(values: xr.DataArray, start: pd.Timestamp, end: pd.Timestamp) -> 
     return float(np.average(data[keep], weights=weights[keep]))
 
 
+def summer_surface(
+    smb: xr.DataArray,
+    visit: pd.Timestamp,
+    end: pd.Timestamp,
+    search_days: float = SUMMER_SURFACE_SEARCH_DAYS,
+) -> pd.Timestamp:
+    """
+    The modelled summer surface after a fall visit.
+
+    A winter or annual balance is measured against the previous summer
+    surface, the lowest the surface gets at the end of the melt season. A
+    visit before the melt season ends -- July on the Juneau Icefield, August
+    or September elsewhere -- leaves later melt out of the measurement, so
+    the model's balance should start where its own balance since the visit
+    is lowest: the visit itself, or a month end up to *search_days* later.
+
+    Parameters
+    ----------
+    smb : xarray.DataArray
+        Monthly balance rate with ``month_start``/``month_end`` coordinates.
+    visit : pandas.Timestamp
+        The fall visit opening the interval.
+    end : pandas.Timestamp
+        The visit closing it; the summer surface falls before it.
+    search_days : float, optional
+        How far past the visit to look.
+
+    Returns
+    -------
+    pandas.Timestamp
+        The visit, or the month end with the lowest balance since the visit;
+        the earliest on a tie. The visit when the record does not cover the
+        search window.
+    """
+    ends = pd.DatetimeIndex(smb["month_end"].values)
+    limit = min(visit + pd.Timedelta(days=search_days), end)
+    candidates = ends[(ends > visit) & (ends < limit)]
+    balances = np.array([integrate_rate(smb, visit, t) for t in candidates])
+    if balances.size == 0 or np.isnan(balances).any() or balances.min() >= 0.0:
+        return visit
+    return pd.Timestamp(candidates[int(np.argmin(balances))])
+
+
 def stake_balances(
     sampled: xr.Dataset | None,
     stakes: pd.DataFrame,
     subseasonal: pd.DataFrame | None = None,
     glacier_wide: xr.Dataset | None = None,
     run: str = NO_RUN,
+    start_at: str = "summer_surface",
 ) -> pd.DataFrame:
     """
     Integrate the modelled balance over each measurement's own interval.
@@ -426,6 +558,11 @@ def stake_balances(
         year stands in for a missing previous fall visit.
     run : str, optional
         Label of the run the samples come from.
+    start_at : {"summer_surface", "visit"}, default "summer_surface"
+        Where the modelled ``bw`` and ``ba`` start: at the summer surface
+        the model reaches after the previous fall visit (see
+        :func:`summer_surface`), which is what the stake measures against,
+        or at the visit itself.
 
     Returns
     -------
@@ -435,14 +572,23 @@ def stake_balances(
         from the site's previous fall visit (else the previous balance
         year's ``Ba_Date``) to the spring visit, ``bs`` from spring to fall
         (observed as ``ba − bw``), ``ba`` from the previous fall to this
-        fall, ``db`` between the two visits; ``usurf`` is the modelled
-        surface over the same interval.
+        fall, ``db`` between the two visits; ``model_start`` is where the
+        modelled balance starts, ``model_from_visit`` the modelled balance
+        from the visit instead, and ``usurf`` the modelled surface from
+        ``model_start`` to the end of the interval.
+
+    Raises
+    ------
+    ValueError
+        If *start_at* is not one of :data:`START_AT`.
 
     Notes
     -----
     Intervals the model record does not fully cover give a NaN model value
     (see :func:`pism_terra.glacier.usgs.integrate_rate`).
     """
+    if start_at not in START_AT:
+        raise ValueError(f"start_at must be one of {START_AT}, got {start_at!r}")
     ba_dates: dict[int, pd.Timestamp] = {}
     if glacier_wide is not None and "Ba_Date" in glacier_wide:
         for year, date in zip(glacier_wide["time"].values, pd.to_datetime(glacier_wide["Ba_Date"].values)):
@@ -468,7 +614,7 @@ def stake_balances(
         at = sampled.sel(site=site)
         return at["smb"], at["usurf"] if "usurf" in at else None
 
-    def integrate(smb, usurf, start, end) -> tuple[float, float]:
+    def integrate(smb, usurf, start, end, from_surface=False) -> tuple[float, float, Any, float]:
         """
         Integrate the balance and average the surface over an interval.
 
@@ -480,17 +626,23 @@ def stake_balances(
             Surface elevation.
         start, end : pandas.Timestamp
             Interval.
+        from_surface : bool, default False
+            Start at the modelled summer surface after *start* instead.
 
         Returns
         -------
-        tuple of float
-            ``(balance, surface)``.
+        tuple
+            ``(balance, surface, model_start, from_visit)``, the last the
+            balance from *start* itself.
         """
         if smb is None or pd.isna(start) or pd.isna(end) or end <= start:
-            return float("nan"), float("nan")
+            return float("nan"), float("nan"), pd.NaT, float("nan")
+        from_visit = integrate_rate(smb, start, end)
+        if from_surface:
+            start = summer_surface(smb, start, end)
         balance = integrate_rate(smb, start, end)
         surface = _mean_over(usurf, start, end) if usurf is not None else float("nan")
-        return balance, surface
+        return balance, surface, start, from_visit
 
     rows: list[dict[str, Any]] = []
     for (glacier, site_name), group in stakes.groupby(["glacier", "site_name"], sort=True):
@@ -510,7 +662,8 @@ def stake_balances(
                 ("bs", ba_obs - bw_obs, (spring, fall)),
                 ("ba", ba_obs, (start, fall)),
             ):
-                model, surface = integrate(smb, usurf, *interval)
+                from_surface = start_at == "summer_surface" and var != "bs"
+                model, surface, model_start, from_visit = integrate(smb, usurf, *interval, from_surface=from_surface)
                 if np.isnan(obs) and np.isnan(model):
                     continue
                 rows.append(
@@ -521,8 +674,10 @@ def stake_balances(
                         "variable": var,
                         "start": interval[0],
                         "end": interval[1],
+                        "model_start": model_start,
                         "obs": obs,
                         "model": model,
+                        "model_from_visit": from_visit,
                         "elevation": elevation,
                         "usurf": surface,
                         "visit": -1,
@@ -534,7 +689,7 @@ def stake_balances(
         for row in subseasonal.itertuples(index=True):
             site = f"{row.glacier}:{row.site_name}"
             smb, usurf = series(site)
-            model, surface = integrate(smb, usurf, row.Date1, row.Date2)
+            model, surface, model_start, from_visit = integrate(smb, usurf, row.Date1, row.Date2)
             obs = float(row.db) if pd.notna(row.db) else np.nan
             if np.isnan(obs) and np.isnan(model):
                 continue
@@ -546,8 +701,10 @@ def stake_balances(
                     "variable": "db",
                     "start": row.Date1,
                     "end": row.Date2,
+                    "model_start": model_start,
                     "obs": obs,
                     "model": model,
+                    "model_from_visit": from_visit,
                     "elevation": (
                         float(row.Elevation) if hasattr(row, "Elevation") and pd.notna(row.Elevation) else np.nan
                     ),
@@ -557,6 +714,53 @@ def stake_balances(
                 }
             )
     return pd.DataFrame(rows, columns=TABLE_COLUMNS)
+
+
+MODEL_START_COLUMNS = [
+    "variable",
+    "n",
+    "n_shifted",
+    "median_shift_days",
+    "max_shift_days",
+    "median_shifted_balance",
+]
+
+
+def model_start_shifts(table: pd.DataFrame) -> pd.DataFrame:
+    """
+    How far past the fall visit the modelled winter and annual balances start.
+
+    Parameters
+    ----------
+    table : pandas.DataFrame
+        Rows from :func:`stake_balances` for one glacier (all runs).
+
+    Returns
+    -------
+    pandas.DataFrame
+        :data:`MODEL_START_COLUMNS`, one row per ``bw``/``ba``: modelled
+        values ``n``, how many start past the visit ``n_shifted``, the
+        median and largest shift in days, and ``median_shifted_balance``,
+        the median balance (m w.e.) the model accumulates between the visit
+        and its summer surface where it does -- the melt the stake does not
+        see, as a negative number.
+    """
+    rows = []
+    for var in ("bw", "ba"):
+        sub = table[(table["variable"] == var) & table["model"].notna() & table["model_start"].notna()]
+        days = (pd.to_datetime(sub["model_start"]) - pd.to_datetime(sub["start"])).dt.days
+        left_out = (sub["model_from_visit"] - sub["model"])[days > 0]
+        rows.append(
+            {
+                "variable": var,
+                "n": len(sub),
+                "n_shifted": int((days > 0).sum()),
+                "median_shift_days": float(days.median()) if len(days) else np.nan,
+                "max_shift_days": float(days.max()) if len(days) else np.nan,
+                "median_shifted_balance": float(left_out.median()) if len(left_out) else np.nan,
+            }
+        )
+    return pd.DataFrame(rows, columns=MODEL_START_COLUMNS)
 
 
 def _model_line(table: pd.DataFrame) -> pd.DataFrame:
@@ -1126,13 +1330,26 @@ def to_dataset(table: pd.DataFrame, sampled: Sequence[xr.Dataset] = ()) -> xr.Da
     -------
     xarray.Dataset
         ``bw``/``bs``/``ba`` observed on ``(site, time)`` (balance years)
-        with ``<var>_model`` and ``usurf`` on ``(run, site, time)``, the
-        interval bounds as ``<var>_start``/``<var>_end``, the stake
+        with ``<var>_model``, ``<var>_model_start`` and ``usurf`` on
+        ``(run, site, time)``, the measured interval bounds as
+        ``<var>_start``/``<var>_end``, the stake
         ``elevation``; sub-seasonal ``db``/``db_model`` on a ``visit``
         dimension numbered like the rows of the release's sub-seasonal table. Site ``lon``/``lat``/``x``/``y`` are attached when
         *sampled* provides them.
     """
     seasonal = table[table["variable"] != "db"]
+    # One row per run, stake, year and season. A measurement listed twice in
+    # a release would otherwise stop the whole conversion; the observations
+    # below keep the first of them, and so do the model values.
+    repeated = seasonal.duplicated(subset=["run", "site", "year", "variable"])
+    if repeated.any():
+        twice = seasonal[repeated].drop_duplicates(subset=["site", "year", "variable"])
+        logger.warning(
+            "%d rows repeat a run, stake, year and season and are left out, e.g. %s",
+            int(repeated.sum()),
+            ", ".join(f"{r.site} {r.year} {r.variable}" for r in twice.head(5).itertuples(index=False)),
+        )
+        seasonal = seasonal[~repeated]
     runs = sorted(r for r in table["run"].unique() if r != NO_RUN) or [NO_RUN]
     out = xr.Dataset()
     if not seasonal.empty:
@@ -1147,12 +1364,18 @@ def to_dataset(table: pd.DataFrame, sampled: Sequence[xr.Dataset] = ()) -> xr.Da
                 out[f"{var}_{column}"] = xr.DataArray.from_series(sub.set_index(["site", "year"])[column]).rename(
                     {"year": "time"}
                 )
-            model = seasonal[seasonal["variable"] == var].set_index(["run", "site", "year"])["model"]
-            out[f"{var}_model"] = xr.DataArray.from_series(model).rename({"year": "time"}).reindex(run=runs)
+            modelled = seasonal[seasonal["variable"] == var].set_index(["run", "site", "year"])
+            out[f"{var}_model"] = xr.DataArray.from_series(modelled["model"]).rename({"year": "time"}).reindex(run=runs)
             out[f"{var}_model"].attrs = {
                 "units": SPECIFIC_UNITS,
                 "long_name": f"modelled {STAKE_VARS[var]} balance (m w.e.)",
             }
+            out[f"{var}_model_start"] = (
+                xr.DataArray.from_series(pd.to_datetime(modelled["model_start"]))
+                .rename({"year": "time"})
+                .reindex(run=runs)
+            )
+            out[f"{var}_model_start"].attrs = {"long_name": f"start of the modelled {STAKE_VARS[var]} balance"}
         annual = seasonal[seasonal["variable"] == "ba"] if (seasonal["variable"] == "ba").any() else seasonal
         out["elevation"] = xr.DataArray.from_series(
             annual.drop_duplicates(subset=["site", "year"]).set_index(["site", "year"])["elevation"]
@@ -1194,14 +1417,226 @@ def to_dataset(table: pd.DataFrame, sampled: Sequence[xr.Dataset] = ()) -> xr.Da
     return drop_grid_mapping(out)
 
 
+#: Sub-directory of a run's ``output/`` that holds the per-run stake samples.
+STAKES_DIR = "stakes"
+
+#: Tolerance (degrees) for a stake to count as unchanged between the site
+#: list a stake file was extracted with and the one the benchmark uses.
+SITE_TOLERANCE_DEG = 1e-6
+
+
+def stake_samples_path(spatial_file: Path | str) -> Path:
+    """
+    Where the per-run stake samples of a spatial file live.
+
+    Parameters
+    ----------
+    spatial_file : Path or str
+        ``<output>/spatial/spatial_<stem>.nc``.
+
+    Returns
+    -------
+    pathlib.Path
+        ``<output>/stakes/stakes_<stem>.nc``, the sibling of ``spatial/``.
+    """
+    spatial_file = Path(spatial_file)
+    stem = spatial_file.name
+    stem = stem[len("spatial_") :] if stem.startswith("spatial_") else stem
+    return spatial_file.parent.parent / STAKES_DIR / f"stakes_{stem}"
+
+
+def all_stake_points(data_dir: Path | str = DEFAULT_DATA_DIR, force_overwrite: bool = False) -> gpd.GeoDataFrame:
+    """
+    Every measured site of the release, whatever RGI outline it matches.
+
+    The benchmark keeps the glaciers it can match to an outline; a run's
+    extraction does not know which those are, so it samples them all and
+    the benchmark picks its own afterwards.
+
+    Parameters
+    ----------
+    data_dir : Path or str, optional
+        Cache for the ScienceBase archives.
+    force_overwrite : bool, default False
+        Re-download the archives.
+
+    Returns
+    -------
+    geopandas.GeoDataFrame
+        The sites, as :func:`stake_points` returns them.
+    """
+    paths = download_usgs_benchmark(data_dir, force_overwrite=force_overwrite)
+    sites = load_sites(paths["sites"], skip=SKIPPED_GLACIERS)
+    tables = [
+        load_measurements(paths["data"], glacier, layer)
+        for glacier in sorted(sites["Glacier"].unique())
+        for layer in ("stakes", "subseasonal")
+    ]
+    return stake_points(sites, tables)
+
+
+def _site_list(points: gpd.GeoDataFrame) -> list[list[Any]]:
+    """
+    The sites of *points* as ``[site, lon, lat]`` rows.
+
+    Parameters
+    ----------
+    points : geopandas.GeoDataFrame
+        Sites from :func:`stake_points`.
+
+    Returns
+    -------
+    list of list
+        One row per site.
+    """
+    return [[str(s), float(g.x), float(g.y)] for s, g in zip(points["site"], points.geometry)]
+
+
+def extract_stakes(
+    spatial_file: Path | str,
+    outfile: Path | str | None = None,
+    *,
+    data_dir: Path | str = DEFAULT_DATA_DIR,
+    method: str = "nearest",
+    points: gpd.GeoDataFrame | None = None,
+) -> Path:
+    """
+    Sample one run's spatial file at every USGS stake and write the series.
+
+    Meant to run in the job right after PISM: a spatial file is chunked one
+    whole grid per time step, so a handful of stakes costs a pass over the
+    whole file, and doing that for every run at report time is the slow
+    part of the benchmark. The result is what :func:`sample_points`
+    returns, plus the site list it was sampled against, so the benchmark
+    can tell whether the file still answers its question (see
+    :func:`load_stake_samples`). A run without stakes in its grid, or
+    without monthly output, still gets a small file saying so, which spares
+    the benchmark from opening the spatial file at all.
+
+    Parameters
+    ----------
+    spatial_file : Path or str
+        The run's ``spatial_*.nc``.
+    outfile : Path or str or None, optional
+        Destination; defaults to :func:`stake_samples_path`.
+    data_dir : Path or str, optional
+        Cache for the ScienceBase archives.
+    method : {"nearest", "linear"}, optional
+        How the grid is sampled at a stake (see :func:`sample_points`).
+    points : geopandas.GeoDataFrame or None, optional
+        Sites to sample; defaults to :func:`all_stake_points`.
+
+    Returns
+    -------
+    pathlib.Path
+        The file written.
+    """
+    spatial_file = Path(spatial_file)
+    outfile = Path(outfile) if outfile is not None else stake_samples_path(spatial_file)
+    if points is None:
+        points = all_stake_points(data_dir)
+    attrs: dict[str, Any] = {
+        "source": str(spatial_file.resolve()),
+        "sampling": method,
+        "candidate_sites": json.dumps(_site_list(points)),
+    }
+    with open_pism(spatial_file) as ds:
+        if not is_monthly(ds["time"].values):
+            attrs["status"] = "not_monthly"
+            out = xr.Dataset(attrs=attrs)
+        else:
+            sampled = sample_points(ds, points, method=method)
+            if sampled is None:
+                attrs["status"] = "no_sites"
+                out = xr.Dataset(attrs=attrs)
+            else:
+                attrs["status"] = "sampled"
+                out = sampled.assign_attrs({**sampled.attrs, **attrs})
+    outfile.parent.mkdir(parents=True, exist_ok=True)
+    partial = outfile.with_name(outfile.name + ".partial")
+    out.to_netcdf(partial, encoding=datetime_encoding(out))
+    partial.replace(outfile)
+    logger.info("%s: %s, %d site(s) -> %s", spatial_file.name, attrs["status"], out.sizes.get("site", 0), outfile)
+    return outfile
+
+
+def load_stake_samples(
+    spatial_file: Path | str, points: gpd.GeoDataFrame, method: str
+) -> tuple[str, xr.Dataset | None] | None:
+    """
+    The per-run stake samples of a spatial file, when they can stand in for it.
+
+    The file from :func:`extract_stakes` is used only when it is newer than
+    the spatial file, was sampled with the same *method*, and was sampled
+    against a site list holding every one of *points* at the same place.
+    Anything else falls back to reading the spatial file.
+
+    Parameters
+    ----------
+    spatial_file : Path or str
+        The run's ``spatial_*.nc``.
+    points : geopandas.GeoDataFrame
+        The benchmark's sites, from :func:`stake_points`.
+    method : {"nearest", "linear"}
+        The benchmark's sampling method.
+
+    Returns
+    -------
+    tuple or None
+        ``("not_monthly", None)``; ``("sampled", ds)`` with *points*' sites
+        inside the grid, ``ds`` being None when there are none; or None when
+        there is no usable file.
+    """
+    spatial_file = Path(spatial_file)
+    path = stake_samples_path(spatial_file)
+    if not path.is_file():
+        return None
+    if spatial_file.is_file() and spatial_file.stat().st_mtime > path.stat().st_mtime:
+        logger.info("%s is older than %s; reading the spatial file", path.name, spatial_file.name)
+        return None
+    try:
+        ds = open_pism(path)
+    except (OSError, ValueError) as exc:
+        logger.warning("%s cannot be read (%s); reading the spatial file", path, exc)
+        return None
+    with ds:
+        status = ds.attrs.get("status")
+        if status == "not_monthly":
+            return "not_monthly", None
+        candidates = {site: (lon, lat) for site, lon, lat in json.loads(ds.attrs.get("candidate_sites", "[]"))}
+        covered = all(
+            site in candidates
+            and abs(candidates[site][0] - lon) < SITE_TOLERANCE_DEG
+            and abs(candidates[site][1] - lat) < SITE_TOLERANCE_DEG
+            for site, lon, lat in _site_list(points)
+        )
+        if ds.attrs.get("sampling") != method or not covered:
+            logger.info("%s was sampled differently; reading the spatial file", path.name)
+            return None
+        if status != "sampled":
+            return "sampled", None
+        keep = np.isin(ds["site"].values, points["site"].to_numpy())
+        if not keep.any():
+            return "sampled", None
+        sampled = ds.isel(site=np.flatnonzero(keep)).load()
+    # Written as datetimes, the interval edges come back as cftime objects
+    # under ``open_pism``; the balances expect what sample_points made.
+    with xr.open_dataset(path) as plain:
+        sampled = sampled.assign_coords(
+            {name: ("time", pd.DatetimeIndex(plain[name].values)) for name in ("month_start", "month_end")}
+        )
+    return "sampled", sampled
+
+
 def _sample_one_file(
     file: Path,
-    run_dir: Path | str | None,
+    labels: Mapping[Path, str],
     points: gpd.GeoDataFrame,
     stakes: dict[str, pd.DataFrame],
     subseasonal: dict[str, pd.DataFrame],
     glacier_wide: dict[str, xr.Dataset],
     method: str,
+    start_at: str = "summer_surface",
 ) -> tuple[dict[str, pd.DataFrame], dict[str, xr.Dataset], dict[tuple[str, str], int]] | None:
     """
     Sample one spatial file at every stake and integrate its balances.
@@ -1214,8 +1649,9 @@ def _sample_one_file(
     ----------
     file : pathlib.Path
         PISM spatial output file.
-    run_dir : Path or str or None
-        Run directory the ``run`` labels are made relative to.
+    labels : Mapping[pathlib.Path, str]
+        The ``run`` label of every file, from
+        :func:`pism_terra.glacier.usgs.unique_run_labels`.
     points : geopandas.GeoDataFrame
         Measured sites from :func:`stake_points`.
     stakes : dict
@@ -1226,6 +1662,9 @@ def _sample_one_file(
         Glacier-wide balances per glacier.
     method : {"nearest", "linear"}
         How the grid is sampled at a stake (see :func:`sample_points`).
+    start_at : {"summer_surface", "visit"}, default "summer_surface"
+        Where the modelled winter and annual balances start (see
+        :func:`stake_balances`).
 
     Returns
     -------
@@ -1234,12 +1673,26 @@ def _sample_one_file(
         number of ice-free months per ``(glacier, site)``; None when the
         file is not monthly or no stake falls inside its grid.
     """
-    label = run_label(file, run_dir)
-    with open_pism(file) as ds:
-        if not is_monthly(ds["time"].values):
+    label = labels[Path(file)]
+    extracted = load_stake_samples(file, points, method)
+    if extracted is not None:
+        status, sampled = extracted
+        if status == "not_monthly":
             logger.info("%s: not monthly output; skipping", label)
             return None
-        sampled = sample_points(ds, points, method=method)
+    else:
+        try:
+            ds = open_pism(file)
+        except (OSError, ValueError) as exc:
+            # One file that cannot be read -- truncated, or still being written --
+            # costs that run, not the benchmark of every other one.
+            logger.warning("%s: cannot be read (%s); skipping %s", label, exc, file)
+            return None
+        with ds:
+            if not is_monthly(ds["time"].values):
+                logger.info("%s: not monthly output; skipping", label)
+                return None
+            sampled = sample_points(ds, points, method=method)
     if sampled is None:
         logger.info("%s: no stake inside the grid", label)
         return None
@@ -1250,7 +1703,7 @@ def _sample_one_file(
         at = sampled.sel(site=sampled["glacier"].values == glacier)
         logger.info("%s: %d sites of %s sampled", label, at.sizes["site"], glacier)
         tables[str(glacier)] = stake_balances(
-            at, stakes[glacier], subseasonal.get(glacier), glacier_wide.get(glacier), run=label
+            at, stakes[glacier], subseasonal.get(glacier), glacier_wide.get(glacier), run=label, start_at=start_at
         )
         samples[str(glacier)] = at
         if "thk" in at:
@@ -1266,6 +1719,7 @@ def run_pipeline(
     output_dir: Path | str = ".",
     rgi_file: Path | str | None = None,
     method: str = "nearest",
+    start_at: str = "summer_surface",
     n_jobs: int = 1,
     force_overwrite: bool = False,
     plot_years: tuple[float | None, float | None] = (None, None),
@@ -1287,6 +1741,9 @@ def run_pipeline(
         Outline file to match against instead of the downloaded regions.
     method : {"nearest", "linear"}, optional
         How the grid is sampled at a stake (see :func:`sample_points`).
+    start_at : {"summer_surface", "visit"}, optional
+        Where the modelled winter and annual balances start (see
+        :func:`stake_balances`).
     n_jobs : int, optional
         Worker processes used to sample the spatial files (see
         :func:`pism_terra.glacier.usgs.map_files`).
@@ -1308,7 +1765,7 @@ def run_pipeline(
     output_dir.mkdir(parents=True, exist_ok=True)
 
     paths = download_usgs_benchmark(data_dir, force_overwrite=force_overwrite)
-    sites = load_sites(paths["sites"])
+    sites = load_sites(paths["sites"], skip=SKIPPED_GLACIERS)
     rgi = load_rgi_glaciers(data_dir, rgi_file=rgi_file, force_overwrite=force_overwrite)
     matches = match_rgi_ids(sites, rgi)
 
@@ -1334,18 +1791,35 @@ def run_pipeline(
 
     files = find_spatial_files(run_dir) if run_dir is not None else []
     logger.info("%d spatial files under %s", len(files), run_dir)
+    first = first_measurement([*stakes.values(), *subseasonal.values()])
+    if first is not None:
+        early = [file for file in files if ends_before(file, first)]
+        if early:
+            logger.info(
+                "%d of them end before the first measurement (%s), e.g. init legs; left out", len(early), first.date()
+            )
+            files = [file for file in files if file not in early]
+    if files:
+        extracted = sum(stake_samples_path(file).is_file() for file in files)
+        logger.info(
+            "%d of %d spatial files have per-run stake samples (%s/); the rest are read in full",
+            extracted,
+            len(files),
+            STAKES_DIR,
+        )
     tables: dict[str, list[pd.DataFrame]] = {glacier: [] for glacier in stakes}
     samples: dict[str, list[xr.Dataset]] = {glacier: [] for glacier in stakes}
     ice_free: dict[tuple[str, str], int] = {}
     for result in map_files(
         _sample_one_file,
         files,
-        run_dir,
+        unique_run_labels(files, run_dir),
         points,
         stakes,
         subseasonal,
         glacier_wide,
         method,
+        start_at,
         n_jobs=n_jobs,
         desc="Sampling spatial files",
     ):
@@ -1360,6 +1834,7 @@ def run_pipeline(
             ice_free[key] = max(ice_free.get(key, 0), months)
 
     figures: list[str | None] = []
+    shifts: list[pd.DataFrame] = []
     n_runs: list[int] = []
     n_stakes: list[int] = []
     n_sampled: list[int] = []
@@ -1378,6 +1853,8 @@ def run_pipeline(
             if tables[glacier]
             else stake_balances(None, stakes[glacier], subseasonal.get(glacier), glacier_wide.get(glacier))
         )
+        if tables[glacier]:
+            shifts.append(model_start_shifts(table).assign(glacier=glacier, rgi_id=row.rgi_id))
         glacier_dir = rgi_output_dir(output_dir, row.rgi_id)
         series = pd.Series(ice_free, dtype=float) if ice_free else None
         if series is not None:
@@ -1412,6 +1889,19 @@ def run_pipeline(
     gradient_columns = ["glacier", "rgi_id", *GRADIENT_COLUMNS]
     gradient_table = pd.concat(gradients, ignore_index=True) if gradients else pd.DataFrame(columns=gradient_columns)
     gradient_table[gradient_columns].to_csv(output_dir / "usgs_benchmark_stakes_gradients.csv", index=False)
+    shift_columns = ["glacier", "rgi_id", *MODEL_START_COLUMNS]
+    shift_table = pd.concat(shifts, ignore_index=True) if shifts else pd.DataFrame(columns=shift_columns)
+    shift_table[shift_columns].to_csv(output_dir / MODEL_START_FILE, index=False)
+    settings = {
+        "sampling": method,
+        "start_at": start_at,
+        "summer_surface_search_days": SUMMER_SURFACE_SEARCH_DAYS,
+        "n_files": len(files),
+        "rho_water": RHO_WATER,
+        "skill_min_years": SKILL_MIN_YEARS,
+        "gradient_min_points": GRADIENT_MIN_POINTS,
+    }
+    (output_dir / SETTINGS_FILE).write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
     return matches
 
 
@@ -1459,10 +1949,18 @@ def main(argv: Sequence[str] | None = None) -> pd.DataFrame:
         help="Sample the nearest cell, or interpolate bilinearly from the four neighbours.",
     )
     parser.add_argument(
-        "--n-jobs",
-        type=int,
+        "--start-at",
+        choices=("summer-surface", "visit"),
+        default="summer-surface",
+        help="Start the modelled winter and annual balances at the summer surface the model reaches after the "
+        "previous fall visit (what the stake measures against), or at the visit itself.",
+    )
+    add_ntasks_argument(
+        parser,
         default=4,
-        help="Worker processes for sampling the spatial files; 1 runs serially.",
+        help_text="Worker processes for sampling the spatial files; 1 runs serially.",
+        dest="n_jobs",
+        deprecated=("--n-jobs",),
     )
     parser.add_argument(
         "--plot-start",
@@ -1489,6 +1987,7 @@ def main(argv: Sequence[str] | None = None) -> pd.DataFrame:
         output_dir=output_dir,
         rgi_file=args.rgi_glacier_file,
         method=args.method,
+        start_at=args.start_at.replace("-", "_"),
         n_jobs=args.n_jobs,
         force_overwrite=args.force_overwrite,
         plot_years=(plot_year(args.plot_start), plot_year(args.plot_end)),
@@ -1513,6 +2012,73 @@ def cli(argv: Sequence[str] | None = None) -> int:
     """
     _ = main(argv=argv)
     return 0
+
+
+def extract_cli(argv: Sequence[str] | None = None) -> int:
+    """
+    Console entry point of the per-run stake extraction.
+
+    Parameters
+    ----------
+    argv : sequence of str or None, optional
+        Command-line arguments (excluding the program name).
+
+    Returns
+    -------
+    int
+        Exit code (``0`` on success).
+    """
+    parser = ArgumentParser(
+        description="Sample one PISM spatial file at every USGS benchmark stake, for "
+        "pism-glacier-usgs-benchmark-stakes to read instead of the spatial file.",
+        formatter_class=ArgumentDefaultsHelpFormatter,
+    )
+    parser.add_argument("SPATIAL_FILE", help="The run's spatial_*.nc.")
+    parser.add_argument(
+        "--output", default=None, help="Destination; defaults to <output>/stakes/stakes_<stem>.nc beside spatial/."
+    )
+    parser.add_argument("--data-path", default=DEFAULT_DATA_DIR, help="Cache for the USGS archives.")
+    parser.add_argument("--method", choices=("nearest", "linear"), default="nearest", help="Stake sampling.")
+    args = parser.parse_args(list(argv) if argv is not None else None)
+    # A job step: its log is the job's, so INFO goes to the console.
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", datefmt="%H:%M:%S")
+    data_dir = Path(args.data_path).expanduser()
+    try:
+        points = _locked_stake_points(data_dir)
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+        # Losing the stake file only costs the benchmark a slower read of the
+        # spatial file; it should not fail a job whose run has finished.
+        logger.warning("USGS sites unavailable (%s); no stake file written", exc)
+        return 0
+    extract_stakes(args.SPATIAL_FILE, args.output, method=args.method, points=points)
+    return 0
+
+
+def _locked_stake_points(data_dir: Path) -> gpd.GeoDataFrame:
+    """
+    :func:`all_stake_points`, one process at a time.
+
+    Every member of an ensemble finishes at about the same time, and the
+    first to find the cache empty would otherwise download and extract the
+    archives on top of the others.
+
+    Parameters
+    ----------
+    data_dir : pathlib.Path
+        Cache for the ScienceBase archives.
+
+    Returns
+    -------
+    geopandas.GeoDataFrame
+        The sites.
+    """
+    data_dir.mkdir(parents=True, exist_ok=True)
+    with open(data_dir / ".download.lock", "a", encoding="utf-8") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        except OSError:
+            logger.info("%s does not support locks; reading the cache unlocked", data_dir)
+        return all_stake_points(data_dir)
 
 
 if __name__ == "__main__":

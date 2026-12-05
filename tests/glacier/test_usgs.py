@@ -160,6 +160,21 @@ def test_interval_edges_prefer_decoded_bounds():
     assert usgs.is_monthly(np.array(stamps))
 
 
+def test_interval_edges_of_sub_monthly_stamps_without_bounds():
+    """
+    Weekly means stamped mid-week, with no bounds, cover their week, not their calendar month.
+    """
+    stamps = [cftime.DatetimeProlepticGregorian(2010, 1, d, 12) for d in (4, 11, 18, 25)]
+    ds = xr.Dataset(coords={"time": ("time", stamps)})
+    starts, ends = usgs.interval_edges(ds)
+    assert list(starts) == list(pd.to_datetime(["2010-01-01", "2010-01-08", "2010-01-15", "2010-01-22"]))
+    assert list(ends) == list(pd.to_datetime(["2010-01-08", "2010-01-15", "2010-01-22", "2010-01-29"]))
+
+    # A rate of 1 per year over four weeks integrates to 28 days' worth.
+    rate = xr.DataArray(np.ones(4), dims="time").assign_coords(month_start=("time", starts), month_end=("time", ends))
+    assert usgs.integrate_rate(rate, pd.Timestamp("2010-01-01"), pd.Timestamp("2010-01-29")) == pytest.approx(28 / 365)
+
+
 def test_run_label_keeps_ensemble_members_apart():
     """
     ``id_<n>`` and ``uq_<m>`` tokens both make it into the label.
@@ -170,6 +185,36 @@ def test_run_label_keeps_ensemble_members_apart():
     assert usgs.run_label(base / "spatial_g100m_X_id_0_uq_3_1986-01-01_2025-01-01.nc", root) == "exp id_0 uq_3"
     assert usgs.run_label(base / "other.nc", root) == "exp/other.nc"
     assert usgs.run_label(base / "other.nc", None) == "other.nc"
+
+
+def test_two_files_of_one_run_are_told_apart(caplog):
+    """
+    Name two outputs of one member by their paths, and say so.
+
+    A rerun at another resolution (or for another span) in the same directory
+    has the same ``id`` and ``uq``; with one label for both, their rows were
+    taken for one run, twice.
+
+    Parameters
+    ----------
+    caplog : pytest.LogCaptureFixture
+        Pytest fixture capturing the warning.
+    """
+    root = Path("/runs")
+    base = root / "RGI1" / "output" / "spatial"
+    files = [
+        base / "spatial_g200m_RGI1_id_0_uq_3_1986-01-01_2025-01-01.nc",
+        base / "spatial_g500m_RGI1_id_0_uq_3_1986-01-01_2025-01-01.nc",
+        base / "spatial_g200m_RGI1_id_0_uq_4_1986-01-01_2025-01-01.nc",
+    ]
+
+    with caplog.at_level("WARNING", logger="pism_terra.glacier.usgs"):
+        labels = usgs.unique_run_labels(files, root)
+
+    assert len(set(labels.values())) == 3
+    assert labels[files[2]] == "RGI1 id_0 uq_4"
+    assert labels[files[0]] == "RGI1/output/spatial/spatial_g200m_RGI1_id_0_uq_3_1986-01-01_2025-01-01.nc"
+    assert "2 files are run 'RGI1 id_0 uq_3'" in caplog.text
 
 
 def test_score_on_plain_arrays():
@@ -238,3 +283,27 @@ def test_apply_plot_years_leaves_an_absent_end_alone():
     left, right = ax.get_xlim()
     assert left == 1986.0 and right == 2010.0
     plt.close("all")
+
+
+def test_sites_of_skipped_glaciers_are_left_out(usgs_release):
+    """
+    Drop the named glaciers and keep the rest; by default keep all.
+
+    Parameters
+    ----------
+    usgs_release : dict of str to Path
+        The synthetic release directories.
+    """
+    assert usgs.load_sites(usgs_release["sites"], skip=["Bar"])["Glacier"].tolist() == ["Foo", "Foo", "Foo", "Baz"]
+    assert len(usgs.load_sites(usgs_release["sites"])) == 5
+
+
+def test_the_benchmarks_skip_the_glaciers_snow4flow_does_not_model():
+    """
+    Leave South Cascade and Sperry out, and with them RGI region 2.
+
+    Both lie outside the Snow4Flow regions, so no run ever covers them; the
+    other glaciers of the release are all in Alaska.
+    """
+    assert usgs.SKIPPED_GLACIERS == ("SouthCascade", "Sperry")
+    assert usgs.RGI_REGIONS == ("01_alaska",)

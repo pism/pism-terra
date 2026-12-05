@@ -40,10 +40,11 @@ from pism_terra.config import PASS_THROUGH_SECTIONS, JobConfig, load_config, loa
 from pism_terra.download import file_localizer
 from pism_terra.glacier.execute import find_first_and_execute
 from pism_terra.glacier.observations import DH_END, DH_START
-from pism_terra.glacier.stage import campaign_years, stage_glacier
+from pism_terra.glacier.stage import campaign_years, place_observations, stage_glacier
 from pism_terra.inversion import forward_leg_from_inversion
 from pism_terra.sampling import generate_samples
 from pism_terra.workflow import (
+    RGI_ID_PATTERN,
     add_profile_option,
     add_provenance,
     apply_choice_mapping,
@@ -62,12 +63,13 @@ _JINJA = Environment(undefined=StrictUndefined, autoescape=False)
 
 # Dotted PISM flags that name the climate forcing file. The init leg swaps
 # them to ``campaign.init_climate``'s file so a run can spin up on a
-# climatology and then continue on the transient forcing.
+# climatology and then continue on the transient forcing. The lapse-rate
+# correction (``atmosphere.elevation_change.file``) reads the surface of the
+# forcing it corrects, so it follows ``atmosphere.given.file``.
 CLIMATE_FILE_OPTIONS = (
+    "atmosphere.elevation_change.file",
     "atmosphere.given.file",
     "surface.debm_simple.albedo_input.file",
-    "surface.debm_simple.std_dev.file",
-    "surface.pdd.std_dev.file",
 )
 
 #: Fields regridded from a spin-up state when ``['input']`` does not pin
@@ -99,14 +101,67 @@ def _debris_transport_on(run: Mapping[str, object]) -> bool:
     return "transport" in [m.strip() for m in models.split(",")]
 
 
+#: Surface options that read the staged debris file. PISM takes one or the
+#: other: ``thickness`` turns ``debris_thickness`` into a melt factor
+#: (Verhaegen et al.), ``ice_melt_scaling`` reads ``ice_melt_scaling_factor``.
+DEBRIS_SURFACE_FILE_OPTIONS = ("surface.debris.thickness.file", "surface.debris.ice_melt_scaling.file")
+
+
+def _is_placeholder(value: object) -> bool:
+    """
+    Tell whether a config value is the ``"none"`` placeholder that staging fills in.
+
+    Parameters
+    ----------
+    value : object
+        The config value.
+
+    Returns
+    -------
+    bool
+        ``True`` for ``"none"`` in any case and spacing.
+    """
+    return isinstance(value, str) and value.strip().lower() == "none"
+
+
+def _fill_debris_placeholders(overrides: Mapping[str, object], options: Mapping[str, object]) -> dict[str, object]:
+    """
+    Keep the staged debris file only for the debris surface options the config asks to fill.
+
+    The run offers the staged debris file to both
+    :data:`DEBRIS_SURFACE_FILE_OPTIONS`; a surface model takes it where its
+    config holds the ``"none"`` placeholder. An empty value means the option
+    is unused and stays so, since PISM refuses both set at once.
+
+    Parameters
+    ----------
+    overrides : Mapping[str, object]
+        Overrides already filtered to the options of *options*.
+    options : Mapping[str, object]
+        The config's options for the leg.
+
+    Returns
+    -------
+    dict[str, object]
+        *overrides* without the debris surface options *options* leaves unset.
+    """
+    return {
+        key: value
+        for key, value in overrides.items()
+        if key not in DEBRIS_SURFACE_FILE_OPTIONS or _is_placeholder(options.get(key, ""))
+    }
+
+
 def _require_debris_input(run: Mapping[str, object]) -> None:
     """
-    Stop when the debris transport model is on but no debris file was staged.
+    Stop when a debris option needs the debris file but none was staged.
 
-    The config carries ``debris.transport.input.file = "none"`` as a
-    placeholder that staging fills with ``debris_{rgi_id}.nc``; it only does
-    so when ``campaign.debris`` names a dataset. Left as ``"none"``, PISM would
-    try to open a file of that name.
+    The config carries ``debris.transport.input.file = "none"`` (debris
+    transport) and ``surface.debris.thickness.file`` or
+    ``surface.debris.ice_melt_scaling.file = "none"`` (debris melt scaling)
+    as placeholders that staging fills with ``debris_{rgi_id}.nc``; it only
+    does so when ``campaign.debris`` names a dataset. Left as ``"none"``, PISM
+    would try to open a file of that name.
 
     Parameters
     ----------
@@ -116,15 +171,55 @@ def _require_debris_input(run: Mapping[str, object]) -> None:
     Raises
     ------
     ValueError
-        If the placeholder is still in place with the debris model on.
+        If a placeholder is still in place: a melt scaling one at all, the
+        transport one with the debris transport model on.
     """
+    for option in DEBRIS_SURFACE_FILE_OPTIONS:
+        if _is_placeholder(run.get(option, "")):
+            raise ValueError(
+                f"{option} is still 'none': no debris file was staged. Set "
+                'campaign.debris (e.g. debris = "rounce") so pism-glacier-stage writes debris_{rgi_id}.nc '
+                "and the run points at it, or pick a surface model without debris melt scaling."
+            )
     if not _debris_transport_on(run):
         return
-    if str(run.get("debris.transport.input.file", "")).strip().lower() == "none":
+    if _is_placeholder(run.get("debris.transport.input.file", "")):
         raise ValueError(
             "debris.models = transport but no debris file was staged, so debris.transport.input.file is still "
             "'none'. Set campaign.debris (e.g. debris = \"rounce\") so pism-glacier-stage writes "
             "debris_{rgi_id}.nc and the run points at it."
+        )
+
+
+#: Options that would read a temperature spread from a file.
+SPREAD_FILE_OPTIONS = ("surface.debm_simple.std_dev.file", "surface.pdd.std_dev.file")
+
+
+def _require_spread_file(run: Mapping[str, object]) -> None:
+    """
+    Stop when a surface model reads the temperature spread from no file.
+
+    No climate forcing carries a temperature spread (``air_temp_sd``): the
+    surface models use a constant ``std_dev.value``. A config that still
+    declares ``surface.pdd.std_dev.file`` or ``surface.debm_simple.std_dev.file``
+    is left with its ``"none"`` placeholder, and PISM would try to open a file
+    of that name.
+
+    Parameters
+    ----------
+    run : Mapping[str, object]
+        Option dict after the staged files were applied.
+
+    Raises
+    ------
+    ValueError
+        If a spread-file option is still ``"none"``.
+    """
+    unset = [option for option in SPREAD_FILE_OPTIONS if str(run.get(option, "")).strip().lower() == "none"]
+    if unset:
+        raise ValueError(
+            f"{', '.join(unset)} still 'none': no climate forcing carries air_temp_sd. Set a constant "
+            "spread instead (surface.pdd.std_dev.value, surface.debm_simple.std_dev.value) and drop the file option."
         )
 
 
@@ -144,6 +239,45 @@ def _debris_vars_in(path: Path) -> list[str]:
     """
     with xr.open_dataset(path, decode_times=False, decode_cf=False) as ds:
         return [name for name in DEBRIS_REGRID_VARS if name in ds.variables]
+
+
+def _bootstrap_from_init_state(cfg, run: dict, state_init: Path) -> None:
+    """
+    Start the main leg of a forward run from the init leg's state, in place.
+
+    The init leg runs on a 365-day calendar counted from year 1
+    (:data:`INIT_TIME_OPTIONS`) and the main leg on the config's, so the main
+    leg cannot restart from the init state: a restart takes the time axis of
+    the file it reads. It bootstraps from the state instead, which carries
+    over the spun-up geometry, and regrids the rest of the spun-up state from
+    the same file: ``['input'] input.regrid.vars`` when the config pins it,
+    otherwise :data:`DEFAULT_REGRID_VARS`, plus :data:`DEBRIS_REGRID_VARS`
+    when the debris transport model is on. The init leg is built from the
+    same options, so it ran the debris model too and its state holds them.
+
+    Parameters
+    ----------
+    cfg : PismConfig
+        Loaded configuration; its ``['input']`` table may pin the variables.
+    run : dict
+        Assembled option dict of the main leg. Mutated.
+    state_init : pathlib.Path
+        State file the init leg writes.
+    """
+    pinned = str(cfg.input.get("input.regrid.vars", "none")).strip()
+    if pinned.lower() == "none":
+        regrid_vars = DEFAULT_REGRID_VARS.split(",")
+        if _debris_transport_on(run):
+            regrid_vars += list(DEBRIS_REGRID_VARS)
+        pinned = ",".join(regrid_vars)
+    run.update(
+        {
+            "input.file": state_init.resolve(),
+            "input.bootstrap": "yes",
+            "input.regrid.file": state_init.resolve(),
+            "input.regrid.vars": pinned,
+        }
+    )
 
 
 def _resolve_regrid_file(spec: str | Path | None, input_path: Path) -> Path | None:
@@ -302,12 +436,39 @@ def _dh_command(spatial_file: Path, output_path: Path, rgi_id: str, name_options
     )
 
 
+def _stakes_command(spatial_file: Path) -> str:
+    """
+    Build the per-run USGS stake extraction command.
+
+    Renders a ``pism-glacier-extract-stakes`` call that samples the run's
+    spatial output at every USGS benchmark stake and writes the series to
+    ``output/stakes/`` beside ``spatial/``. A spatial file holds one whole
+    grid per chunk, so reading a few stakes costs a pass over it; doing that
+    once in the job, while the file is fresh, spares
+    ``pism-glacier-usgs-benchmark-stakes`` (and ``pism-s4f-report``) from
+    re-reading every run's spatial file. A run without stakes in its grid
+    gets a small file saying so.
+
+    Parameters
+    ----------
+    spatial_file : pathlib.Path
+        The run's spatial output, the input to the extraction.
+
+    Returns
+    -------
+    str
+        The command line.
+    """
+    return f"pism-glacier-extract-stakes {spatial_file.resolve()}"
+
+
 def _postprocess_commands(
     spatial_file: Path,
     output_path: Path,
     outline_c_file: str,
     outline_g_file: str,
     config_cli: dict,
+    rgi_id: str | None = None,
 ) -> str:
     """
     Build the per-run post-processing commands.
@@ -330,6 +491,11 @@ def _postprocess_commands(
     config_cli : dict
         CLI overrides; only ``"ntasks"`` is consulted, to size the Dask
         cluster the reduction runs on.
+    rgi_id : str or None, optional
+        RGI id of the run's complex. When it is one, the per-glacier
+        reduction numbers its glaciers by complex and glacier (``--group``),
+        so the ``scalar_G_*`` files of several complexes combine with
+        :func:`xarray.open_mfdataset`.
 
     Returns
     -------
@@ -343,12 +509,78 @@ def _postprocess_commands(
     ntasks = postprocess_ntasks(config_cli)
 
     commands = []
+    group = f" --group {rgi_id}" if rgi_id is not None and RGI_ID_PATTERN.match(rgi_id) else ""
     for kind, outline in (("C", outline_c_file), ("G", outline_g_file)):
         if outline == "none":
             continue
         outfile = scalar_dir / f"scalar_{kind}_{stem}"
-        commands.append(f"pism-postprocess-scalar {spatial_file.resolve()} {outfile.resolve()} {outline}{ntasks}")
+        options = ntasks + (group if kind == "G" else "")
+        commands.append(f"pism-postprocess-scalar {spatial_file.resolve()} {outfile.resolve()} {outline}{options}")
     return "\n".join(commands)
+
+
+#: Time axis of the init leg. It is a spin-up in model years (0001, 0002, ...)
+#: on a forcing that is cycled, normally a monthly climatology written on a
+#: 365-day axis counted from year 1; the leg uses that same calendar and
+#: reference date whatever the main leg's ``[time]`` section says.
+INIT_TIME_OPTIONS = {"time.calendar": "365_day", "time.reference_date": "0001-01-01"}
+
+
+def _init_span(cfg, config_cli: dict | None) -> tuple[str | None, str | None]:
+    """
+    Resolve the bounds of the init leg: command line first, then the config.
+
+    Parameters
+    ----------
+    cfg : PismConfig
+        Loaded config, whose ``[campaign]`` section may carry ``init_start``
+        and ``init_end``.
+    config_cli : dict or None
+        Command-line overrides; ``init_start``/``init_end`` win over the config.
+
+    Returns
+    -------
+    tuple of (str or None, str or None)
+        ``(init_start, init_end)``; ``None`` where neither source sets one.
+
+    Raises
+    ------
+    SystemExit
+        If the command line gives one bound and nothing supplies the other:
+        the init leg would silently not be rendered.
+    """
+    config_cli = config_cli or {}
+    init_start = config_cli.get("init_start") or cfg.campaign.init_start
+    init_end = config_cli.get("init_end") or cfg.campaign.init_end
+    given = [name for name in ("init_start", "init_end") if config_cli.get(name)]
+    if given and not (init_start and init_end):
+        missing = "init_end" if init_start else "init_start"
+        raise SystemExit(
+            f"--{given[0].replace('_', '-')} needs --{missing.replace('_', '-')} as well "
+            f"(or [campaign] {missing} in the config): an init leg has both a start and an end."
+        )
+    return init_start, init_end
+
+
+def _init_surface_keys(cfg) -> set[str]:
+    """
+    List the options of the init leg's own surface model.
+
+    Parameters
+    ----------
+    cfg : PismConfig
+        Loaded configuration.
+
+    Returns
+    -------
+    set of str
+        The dotted PISM flags of ``[surface.options.<init_surface_model>]``;
+        empty when ``campaign.init_surface_model`` is unset or names no table.
+    """
+    init_surface_model = cfg.campaign.init_surface_model
+    if not init_surface_model:
+        return set()
+    return set(cfg.surface.options.get(init_surface_model) or ())
 
 
 def _build_init_leg(
@@ -362,6 +594,7 @@ def _build_init_leg(
     name_options: str,
     init_climate_file: str | Path | None,
     init_surface_model: str | None = None,
+    overrides: Mapping[str, object] | None = None,
     state_path: Path,
     scalar_path: Path,
     spatial_path: Path,
@@ -374,12 +607,16 @@ def _build_init_leg(
     letting the geometry and thermal state settle before the run of interest.
     ``campaign.init_climate`` optionally swaps the forcing for this leg only —
     typically a monthly climatology, which PISM cycles, so the spin-up is not
-    tied to a particular stretch of the historical record.
+    tied to a particular stretch of the historical record. The leg runs on a
+    365-day calendar counted from year 1 (:data:`INIT_TIME_OPTIONS`), the time
+    axis such a climatology is written on; the main leg keeps the config's.
+    ``campaign.init_spatial_times`` sets this leg's ``output.spatial.times``.
 
     Parameters
     ----------
     cfg : PismConfig
-        Loaded configuration; only used for option validation context.
+        Loaded configuration: the surface option tables and the
+        ``[campaign]`` keys of the init leg.
     run : Mapping[str, object]
         The fully assembled main-leg option dict. Copied, then re-timed and
         re-pointed at the init outputs; nothing is mutated in place.
@@ -399,6 +636,12 @@ def _build_init_leg(
         Key of ``cfg.surface.options`` selecting a surface model for this leg
         only, from ``campaign.init_surface_model``. When ``None`` the init leg
         keeps the main leg's surface model.
+    overrides : Mapping[str, object] or None, optional
+        The staged files and UQ samples (dotted PISM flags) the main leg was
+        built with, before they were filtered against its options. Those that
+        name an option of the init surface model are applied to it, so a file
+        only that model reads (``surface.force_to_thickness.file`` when the
+        main leg runs without forcing) is still filled in.
     state_path, scalar_path, spatial_path : pathlib.Path
         Output directories.
     pism_config_cdl : str or pathlib.Path or None
@@ -420,7 +663,7 @@ def _build_init_leg(
     run_init = dict(run)
     run_init.pop("time.start", None)
     run_init.pop("time.end", None)
-    run_init.update({"time.start": init_start, "time.end": init_end})
+    run_init.update({"time.start": init_start, "time.end": init_end, **INIT_TIME_OPTIONS})
 
     if init_surface_model is not None:
         if init_surface_model not in cfg.surface.options:
@@ -434,9 +677,23 @@ def _build_init_leg(
         # forcing files to unset.
         for option in cfg.surface.selected():
             run_init.pop(option, None)
-        for option, value in cfg.surface.options[init_surface_model].items():
+        init_surface = dict(cfg.surface.options[init_surface_model])
+        for option, value in init_surface.items():
             placeholder = isinstance(value, str) and value.strip().lower() == "none"
-            run_init[option] = run[option] if placeholder and option in run else value
+            if placeholder and option in run:
+                init_surface[option] = run[option]
+        # The main leg's overrides were filtered against the main leg's
+        # options, which dropped every one that only this model knows. Apply
+        # them here: without this the init leg ran with
+        # ``surface.force_to_thickness.file none`` whenever the main leg had
+        # no forcing, and with the config's value of any sampled parameter.
+        init_overrides, _ = filter_overrides_by_config(dict(overrides or {}), init_surface.keys())
+        init_surface.update(_fill_debris_placeholders(init_overrides, init_surface))
+        run_init.update(init_surface)
+
+    # A spin-up rarely needs the fields as often as the run of interest.
+    if cfg.campaign.init_spatial_times is not None:
+        run_init["output.spatial.times"] = cfg.campaign.init_spatial_times
 
     if init_climate_file is not None:
         # Only re-point the options the main leg actually carries: which of
@@ -604,17 +861,16 @@ def _render_inverse_run(
     # The inverse chain is init -> pismi -> main run: pismi inverts on the
     # init leg's state file, so the init bounds are required here (unlike the
     # forward chain, where the init leg is optional).
-    init_start = cfg.campaign.init_start
-    init_end = cfg.campaign.init_end
+    config_cli = config_cli or {}
+    init_start, init_end = _init_span(cfg, config_cli)
     if not init_start or not init_end:
         raise SystemExit(
             "run-inverse requires [campaign] init_start and init_end (e.g. "
             'init_start = "0001-01-01", init_end = "0021-01-01") to bound the '
             "init/prior leg the inversion restarts from; add them to the "
-            "campaign section of the config TOML."
+            "campaign section of the config TOML, or pass --init-start and --init-end."
         )
 
-    config_cli = config_cli or {}
     resolution = config_cli.get("resolution")
     if resolution:
         resolution = re.sub(r"\s+", "", resolution)
@@ -740,13 +996,15 @@ def _render_inverse_run(
     all_overrides = {k: v for k, v in uq_clean.items() if k != "sample"}
     run_overrides, _ = filter_overrides_by_config(all_overrides, run.keys())
     inv_overrides, _ = filter_overrides_by_config(all_overrides, inv.keys())
-    skipped = [k for k in all_overrides if k not in run and k not in inv]
+    init_surface_keys = _init_surface_keys(cfg)
+    skipped = [k for k in all_overrides if k not in run and k not in inv and k not in init_surface_keys]
     if skipped:
         print(f"Skipping uq overrides not in config: {skipped}")
     # Apply to both runtime dicts (these should be dotted PISM flags)
-    run.update(run_overrides)
-    inv.update(inv_overrides)
+    run.update(_fill_debris_placeholders(run_overrides, run))
+    inv.update(_fill_debris_placeholders(inv_overrides, inv))
     _require_debris_input(run)
+    _require_spread_file(run)
 
     # The prior leg is the one that bootstraps, so an optional spin-up state
     # (``--regrid-file`` / ``campaign.regrid_file``) is regridded there; the
@@ -782,6 +1040,7 @@ def _render_inverse_run(
         name_options=name_options,
         init_climate_file=init_climate_file,
         init_surface_model=cfg.campaign.init_surface_model,
+        overrides=all_overrides,
         state_path=state_path,
         scalar_path=scalar_path,
         spatial_path=spatial_path,
@@ -836,11 +1095,12 @@ def _render_inverse_run(
     params.update(
         {
             "post_process_str": _postprocess_commands(
-                spatial_file, output_path, outline_c_file, outline_g_file, config_cli
+                spatial_file, output_path, outline_c_file, outline_g_file, config_cli, rgi_id
             )
         }
     )
     params.update({"dh_str": _dh_command(spatial_file, output_path, rgi_id, name_options)})
+    params.update({"stakes_str": _stakes_command(spatial_file)})
     # Jinja drops a variable the template never mentions, so a template
     # written for the other runner yields a script missing its main leg.
     check_template_legs(template_file, params)
@@ -1075,13 +1335,17 @@ def _render_forward_run(
 
     # Remove 'sample' from flag overrides; drop any key not in the config-derived
     # run dict (e.g., surface.debm_simple.std_dev.file when surface.model == "pdd").
-    overrides = {k: v for k, v in uq_clean.items() if k != "sample"}
-    overrides, skipped = filter_overrides_by_config(overrides, run.keys())
+    all_overrides = {k: v for k, v in uq_clean.items() if k != "sample"}
+    overrides, skipped = filter_overrides_by_config(all_overrides, run.keys())
+    # Options only the init leg's surface model knows are applied there.
+    init_surface_keys = _init_surface_keys(cfg)
+    skipped = [k for k in skipped if k not in init_surface_keys]
     if skipped:
         print(f"Skipping uq overrides not in config: {skipped}")
     # Apply to runtime dict (these should be dotted PISM flags)
-    run.update(overrides)
+    run.update(_fill_debris_placeholders(overrides, run))
     _require_debris_input(run)
+    _require_spread_file(run)
 
     # Optional spin-up state to regrid from (``--regrid-file`` /
     # ``campaign.regrid_file``). Applied before the init leg is split off so
@@ -1100,13 +1364,14 @@ def _render_forward_run(
     )
     add_profile_option(run, cfg.campaign.profile)
 
-    # Optional init leg: when the campaign config carries init_start/init_end,
-    # render a short bootstrap run first and restart the main leg from its
-    # state instead of bootstrapping directly. ``campaign.init_climate`` swaps
-    # the forcing for that leg only — typically a climatology, which PISM
-    # cycles. Without the campaign fields the main leg bootstraps as before.
-    init_start = cfg.campaign.init_start
-    init_end = cfg.campaign.init_end
+    # Optional init leg: when the campaign config carries init_start/init_end
+    # (or --init-start/--init-end give them), render a short bootstrap run
+    # first and start the main leg from its state instead of from the boot
+    # file. The legs run on different calendars, so the main leg bootstraps
+    # from that state and regrids the rest of it (_bootstrap_from_init_state). ``campaign.init_climate`` swaps the forcing for that leg only
+    # — typically a climatology, which PISM cycles. Without the bounds the
+    # main leg bootstraps as before.
+    init_start, init_end = _init_span(cfg, config_cli)
     run_init_str = ""
     if init_start and init_end:
         run_init_str, state_init, _ = _build_init_leg(
@@ -1119,15 +1384,13 @@ def _render_forward_run(
             name_options=name_options,
             init_climate_file=init_climate_file,
             init_surface_model=cfg.campaign.init_surface_model,
+            overrides=all_overrides,
             state_path=state_path,
             scalar_path=scalar_path,
             spatial_path=spatial_path,
             pism_config_cdl=pism_config_cdl,
         )
-        run["input.file"] = state_init.resolve()
-        run.pop("input.bootstrap", None)
-        run.pop("input.regrid.file", None)
-        run.pop("input.regrid.vars", None)
+        _bootstrap_from_init_state(cfg, run, state_init)
 
     if pism_config_cdl is not None:
         validate_pism_options(run, pism_config_cdl)
@@ -1160,11 +1423,12 @@ def _render_forward_run(
     params.update(
         {
             "post_process_str": _postprocess_commands(
-                spatial_file, output_path, outline_c_file, outline_g_file, config_cli
+                spatial_file, output_path, outline_c_file, outline_g_file, config_cli, rgi_id
             )
         }
     )
     params.update({"dh_str": _dh_command(spatial_file, output_path, rgi_id, name_options)})
+    params.update({"stakes_str": _stakes_command(spatial_file)})
     # Jinja drops a variable the template never mentions, so a template
     # written for the other runner yields a script missing its main leg.
     check_template_legs(template_file, params)
@@ -1185,7 +1449,7 @@ def _nullable_string(argument_string: str) -> str | None:
     """
     Handle null/None CLI parameters from HyP3.
 
-    There's no way in AWS batch to selectively include parameters, so HyP3 needs
+    There's no way in AWS Batch to selectively include parameters, so HyP3 needs
     special handling for optional (nullable) API parameters. In the docker run command,
     null arguments will appear as the string `None`. This argparse type ensures all `None`
     strings are accurately represented as `None` objects in Python.
@@ -1237,7 +1501,7 @@ def _build_cli_parser(description: str, *, supports_execute: bool) -> ArgumentPa
     )
     parser.add_argument(
         "--output-path",
-        help="Base path to save all files to. Files will be saved in `f'{out_path}/{RGI_ID}/output/'`.",
+        help="Base path to save all files to. Files will be saved in `f'{output_path}/{RGI_ID}/output/'`.",
         type=str,
         default=".",
     )
@@ -1270,6 +1534,18 @@ def _build_cli_parser(description: str, *, supports_execute: bool) -> ArgumentPa
     )
     parser.add_argument("--start", type=_nullable_string, default=None, help="Override the time.start selection.")
     parser.add_argument("--end", type=_nullable_string, default=None, help="Override the time.end selection.")
+    parser.add_argument(
+        "--init-start",
+        type=_nullable_string,
+        default=None,
+        help="Override campaign.init_start, the start of the init leg.",
+    )
+    parser.add_argument(
+        "--init-end",
+        type=_nullable_string,
+        default=None,
+        help="Override campaign.init_end, the end of the init leg.",
+    )
     parser.add_argument(
         "--posterior-file",
         type=_nullable_string,
@@ -1474,6 +1750,7 @@ def _run(*, kind: str) -> None:
         # under this data path, not one per glacier.
         rgi_cache_path=in_base,
     )
+    place_observations(campaign_config, rgi_id, input_path, staging_path, glacier_path)
 
     if uq_file is not None:
         rows_df = _build_ensemble_df(df, uq_file, output_path, options.posterior_file, samples=options.samples)
@@ -1501,6 +1778,8 @@ def _run(*, kind: str) -> None:
         "stress_balance": options.stress_balance,
         "start": start_cli,
         "end": end_cli,
+        "init_start": options.init_start,
+        "init_end": options.init_end,
         # Bypasses the uq-override filter on purpose: ``input.regrid.*`` need
         # not be declared in the config's ['input'] table.
         "regrid_file": regrid_file,
@@ -1518,13 +1797,11 @@ def _run(*, kind: str) -> None:
             {
                 "input.file": row["boot_file"],
                 "grid.file": row["grid_file"],
-                "atmosphere.elevation_change.file": row["boot_file"],
+                "atmosphere.elevation_change.file": row["climate_file"],
                 "atmosphere.given.file": row["climate_file"],
                 "energy.bedrock_thermal.file": row["heatflux_file"],
                 "surface.debm_simple.albedo_input.file": row["climate_file"],
-                "surface.debm_simple.std_dev.file": row["climate_file"],
                 "surface.force_to_thickness.file": row["boot_file"],
-                "surface.pdd.std_dev.file": row["climate_file"],
             }
         )
         if kind == "inverse":
@@ -1532,8 +1809,13 @@ def _run(*, kind: str) -> None:
         # The staged debris file carries the debris input rate; configs
         # without a [debris] section skip the override.
         debris_file = row["debris_file"] if "debris_file" in row else None
+        # It also holds ``debris_thickness`` and ``ice_melt_scaling_factor``,
+        # either of which the PDD and debm_simple models read to scale ice
+        # melt under debris; each config's "none" placeholder picks one.
         if isinstance(debris_file, (str, Path)) and str(debris_file).strip():
             uq_overrides["debris.transport.input.file"] = debris_file
+            for option in DEBRIS_SURFACE_FILE_OPTIONS:
+                uq_overrides[option] = debris_file
 
         outline_file = row["outline_file"] if "outline_file" in row else None
         # Keep numeric sample ids as ints (``id_0``) but preserve string period

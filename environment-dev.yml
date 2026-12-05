@@ -2,7 +2,7 @@ name: pism-terra
 channels:
   - conda-forge
 dependencies:
-  - python>=3.12
+  - python=3.12
   - pip
   # runtime requirements
   - awscli
@@ -35,6 +35,7 @@ dependencies:
   - hdf5
   - netCDF4
   - numpy
+  - openpyxl
   - pandas
   - pint-xarray
   - pyamg
@@ -70,6 +71,7 @@ dependencies:
   # for docs
   - furo
   - ipykernel
+  - jupytext  # runs the case-study pages of the paper (paper/Makefile: make figures)
   - myst-nb
   - numpydoc
   - pydata-sphinx-theme
@@ -84,11 +86,13 @@ dependencies:
   - myst-parser
   # for notebooks and convenience
   - cdo
+  - gh
   - ncview
   - cmcrameri
   - bokeh
   - cartopy
   - ffmpeg
+  - holoviews
   - hyp3_sdk
   - jupyter
   - jupyter-server-proxy
@@ -103,5 +107,5 @@ dependencies:
   - isschecker
   - pip:
       - pytest-codeblocks>=0.18
-      # project colormaps ("cmg.speed", "cmg.akbathtopo", ...); not on PyPI or conda-forge
-      - git+https://github.com/pism/cmglaciology.git
+      # project colormaps ("cmg.speed", "cmg.akbathtopo", ...); on PyPI, not on conda-forge
+      - cmglaciology

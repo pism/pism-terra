@@ -56,6 +56,37 @@ Y_TRUE = mod.GRID_ORIGIN + mod.GRID_SPACING * np.arange(J0, J0 + NY)
 OUTLINE_X = (X_TRUE[NX // 2] - 5_000, X_TRUE[NX // 2] + 5_000)
 OUTLINE_Y = (Y_TRUE[NY // 2] - 5_000, Y_TRUE[NY // 2] + 5_000)
 
+#: Height of each pressure level over the fixture block, metres, as a
+#: ``(level, y, x)`` plane per level in the GRIB file's (unordered) level
+#: order, so a clipped, re-sorted block can be checked cell by cell.
+#: The levels of each request in the (unordered) order a GRIB file has them.
+GRIB_LEVELS = {"": [500.0, 1000.0, 750.0, 900.0, 800.0], "_extra": [600.0, 950.0, 700.0, 825.0, 925.0, 875.0, 850.0]}
+
+
+def level_height(level: float) -> np.ndarray:
+    """
+    Height of one pressure level over the fixture block.
+
+    A standard-atmosphere height plus a plane, so every level differs and a
+    clipped, re-sorted block can be checked cell by cell.
+
+    Parameters
+    ----------
+    level : float
+        Pressure, hPa.
+
+    Returns
+    -------
+    numpy.ndarray
+        ``(NY, NX)`` heights, metres.
+    """
+    base = 44330.8 * (1.0 - (level / 1013.25) ** 0.190263)
+    return base + 10.0 * np.arange(NY)[:, None] + 1.0 * np.arange(NX)[None, :]
+
+
+#: Orography of the fixture block, metres: a plane, checked cell by cell.
+OROGRAPHY = 800.0 + 10.0 * np.arange(NY)[:, None] + 1.0 * np.arange(NX)[None, :]
+
 
 def lattice_latlon() -> tuple[np.ndarray, np.ndarray]:
     """
@@ -83,7 +114,10 @@ def write_cds_file(path: Path, year: int, kind: str) -> Path:
     year : int
         Year of the stamps.
     kind : str
-        ``"temperature"``, ``"snow"`` or ``"forecast"``.
+        ``"temperature"``, ``"surface_temperature"``, ``"snow"``,
+        ``"snow_water_equivalent"``, ``"snow_on_ice"``, ``"forecast"``, ``"geopotential"``
+        or ``"orography"``; a
+        ``"_extra"`` suffix on a profile gives the second level group.
 
     Returns
     -------
@@ -91,7 +125,7 @@ def write_cds_file(path: Path, year: int, kind: str) -> Path:
         The file.
     """
     lat, lon = lattice_latlon()
-    days = [2, 1, 3, 3, 4]  # out of order, with a duplicate: what has to be cleaned up
+    days = [1] if kind == "orography" else [2, 1, 3, 3, 4]  # out of order, with a duplicate, to be cleaned up
     valid = pd.to_datetime([f"{year}-01-{d:02d} 12:00" for d in days])
     if kind == "forecast":
         # Forecast-based: the reference time is the day before the day the
@@ -106,17 +140,70 @@ def write_cds_file(path: Path, year: int, kind: str) -> Path:
         "longitude": (("y", "x"), lon),
     }
     rng = np.random.default_rng(int(year))
+    suffix = "_extra" if kind.endswith("_extra") else ""
+    kind = kind.removesuffix("_extra")
+    levels = np.array(GRIB_LEVELS[suffix])  # unordered, under the GRIB name
     if kind == "temperature":
-        levels = np.array([500.0, 1000.0, 750.0, 900.0, 800.0])  # unordered, GRIB name
         ds = xr.Dataset(
             {
                 "t": (
                     ("time", "isobaricInhPa", "y", "x"),
-                    (250.0 + rng.random((len(time), 5, NY, NX))).astype("float32"),
+                    (250.0 + rng.random((len(time), levels.size, NY, NX))).astype("float32"),
                     {"standard_name": "air_temperature", "units": "K", "GRIB_shortName": "t"},
                 )
             },
             coords={**coords, "isobaricInhPa": ("isobaricInhPa", levels)},
+        )
+    elif kind == "geopotential":
+        heights = np.stack([level_height(p) for p in levels])
+        geopotential = np.broadcast_to(heights * mod.STANDARD_GRAVITY, (len(time), levels.size, NY, NX))
+        ds = xr.Dataset(
+            {
+                "z": (
+                    ("time", "isobaricInhPa", "y", "x"),
+                    geopotential.astype("float32"),
+                    {"standard_name": "geopotential", "units": "m**2 s**-2", "GRIB_shortName": "z"},
+                )
+            },
+            coords={**coords, "isobaricInhPa": ("isobaricInhPa", levels)},
+        )
+    elif kind == "orography":
+        # One analysis time from reanalysis-pan-carra, as CDS really delivers
+        # it: ``time``/``valid_time`` are scalars, so the field is purely
+        # (y, x), and it is labelled geopotential_height, not surface_altitude.
+        ds = xr.Dataset(
+            {
+                "orog": (
+                    ("y", "x"),
+                    OROGRAPHY.astype("float32"),
+                    {
+                        "long_name": "Orography",
+                        "units": "m",
+                        "standard_name": "geopotential_height",
+                        "GRIB_shortName": "orog",
+                    },
+                )
+            },
+            coords={
+                "time": time.values[0],
+                "valid_time": valid.values[0],
+                "step": np.timedelta64(0, "ns"),
+                "surface": 0.0,
+                "latitude": (("y", "x"), lat),
+                "longitude": (("y", "x"), lon),
+            },
+        )
+    elif kind == "surface_temperature":
+        # 2 m temperature in the GRIB naming: variable t2m, short name 2t.
+        ds = xr.Dataset(
+            {
+                "t2m": (
+                    ("time", "y", "x"),
+                    (260.0 + rng.random((len(time), NY, NX))).astype("float32"),
+                    {"long_name": "2 metre temperature", "units": "K", "GRIB_shortName": "2t"},
+                )
+            },
+            coords={**coords, "heightAboveGround": 2.0},
         )
     elif kind == "snow":
         ds = xr.Dataset(
@@ -125,6 +212,30 @@ def write_cds_file(path: Path, year: int, kind: str) -> Path:
                     ("time", "y", "x"),
                     rng.random((len(time), NY, NX)).astype("float32"),
                     {"long_name": "Snow depth", "units": "m", "GRIB_shortName": "sde"},
+                )
+            },
+            coords=coords,
+        )
+    elif kind == "snow_water_equivalent":
+        # Short name sd, which the snow depth also answers to; apart by request.
+        ds = xr.Dataset(
+            {
+                "sd": (
+                    ("time", "y", "x"),
+                    (100.0 * rng.random((len(time), NY, NX))).astype("float32"),
+                    {"long_name": "Snow depth water equivalent", "units": "kg m**-2", "GRIB_shortName": "sd"},
+                )
+            },
+            coords=coords,
+        )
+    elif kind == "snow_on_ice":
+        # No CF standard name: found by the UERRA short name alone.
+        ds = xr.Dataset(
+            {
+                "sitd": (
+                    ("time", "y", "x"),
+                    rng.random((len(time), NY, NX)).astype("float32"),
+                    {"long_name": "Snow on ice total depth", "units": "m", "GRIB_shortName": "sitd"},
                 )
             },
             coords=coords,
@@ -190,7 +301,7 @@ def fixture_fake_download(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> di
         file_path : Path or str, optional
             Cache file name; its stem names the request and its parent is the cache.
         force_overwrite : bool, optional
-            Ignored.
+            Recorded.
         max_workers : int, optional
             Ignored.
 
@@ -200,8 +311,15 @@ def fixture_fake_download(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> di
             One file per requested year.
         """
         name = Path(file_path).stem
-        seen[name] = {"dataset": dataset, "request": dict(request), "cache": Path(file_path).parent}
-        return [write_cds_file(tmp_path / "cds" / f"{name}_{y}.nc", int(y), name) for y in request["year"]]
+        seen[name] = {
+            "dataset": dataset,
+            "request": dict(request),
+            "cache": Path(file_path).parent,
+            "force_overwrite": force_overwrite,
+        }
+        # Like the real cache, a file already there is reused, not rewritten.
+        paths = [tmp_path / "cds" / f"{name}_{y}.nc" for y in request["year"]]
+        return [p if p.exists() else write_cds_file(p, int(y), name) for p, y in zip(paths, request["year"])]
 
     monkeypatch.setattr(mod, "carra_download_request", fake)
     return seen
@@ -298,13 +416,48 @@ def test_requests_use_the_pan_carra_keys_and_no_area():
     is the same request for every glacier.
     """
     reqs = mod.build_requests([1990, 1991])
-    assert set(reqs) == {"temperature", "snow", "forecast"}
+    assert set(reqs) == {
+        "temperature",
+        "temperature_extra",
+        "surface_temperature",
+        "snow",
+        "snow_water_equivalent",
+        "snow_on_ice",
+        "forecast",
+        "geopotential",
+        "geopotential_extra",
+        "orography",
+    }
+    # The first five levels keep their original request, so an existing cache
+    # still matches; the rest come separately, and together they are the profile.
+    for variable in ("temperature", "geopotential"):
+        assert reqs[f"{variable}_extra"]["level_location"] == ["950", "925", "875", "850", "825", "700", "600"]
+        assert reqs[f"{variable}_extra"]["variable"] == [variable]
+        levels = reqs[variable]["level_location"] + reqs[f"{variable}_extra"]["level_location"]
+        assert sorted(map(int, levels), reverse=True) == list(mod.PRESSURE_LEVELS)
+    oro = reqs.pop("orography")
+    assert oro["product_type"] == "analysis" and oro["variable"] == ["orography"]
+    assert oro["level_type"] == "single_levels" and "time_aggregation" not in oro
+    assert oro["year"] == ["1990"] and oro["month"] == ["01"] and oro["day"] == ["01"] and oro["time"] == ["00:00"]
+    assert mod.REQUEST_DATASETS["orography"] == "reanalysis-pan-carra"
+    geo = reqs["geopotential"]
+    assert geo["product_type"] == "analysis_based" and geo["variable"] == ["geopotential"]
+    assert geo["level_type"] == "pressure_levels" and geo["level_location"] == ["1000", "900", "800", "750", "500"]
     t = reqs["temperature"]
     assert t["level_type"] == "pressure_levels" and t["product_type"] == "analysis_based"
     assert t["level_location"] == ["1000", "900", "800", "750", "500"]
     assert "pressure_level" not in t
     assert reqs["snow"]["product_type"] == "analysis_based" and reqs["snow"]["variable"] == ["snow_depth"]
+    t2m = reqs["surface_temperature"]
+    assert t2m["level_type"] == "single_levels" and t2m["product_type"] == "analysis_based"
+    assert t2m["variable"] == ["2m_temperature"] and "level_location" not in t2m
     assert reqs["forecast"]["product_type"] == "forecast_based"
+    swe = reqs["snow_water_equivalent"]
+    assert swe["level_type"] == "single_levels" and swe["product_type"] == "analysis_based"
+    assert swe["variable"] == ["snow_depth_water_equivalent"]
+    sitd = reqs["snow_on_ice"]
+    assert sitd["level_type"] == "single_levels" and sitd["product_type"] == "analysis_based"
+    assert sitd["variable"] == ["snow_on_ice_total_depth"]
     for r in reqs.values():
         assert r["time_aggregation"] == "daily" and r["year"] == ["1990", "1991"]
         assert r["data_format"] == "netcdf" and len(r["day"]) == 31
@@ -357,13 +510,18 @@ def test_run_writes_a_clipped_store_on_the_carra2_grid(tmp_path: Path, fake_down
     assert fake_download["temperature"]["request"]["year"] == ["1990", "1991"]
     # The cache is shared, not per glacier: the files are the whole domain.
     assert fake_download["temperature"]["cache"] == tmp_path / "out" / "cds"
+    assert fake_download["temperature"]["dataset"] == "reanalysis-pan-carra-means"
+    assert fake_download["orography"]["dataset"] == "reanalysis-pan-carra"
 
     # As a consumer must open it: decode_coords="all" is what lets rioxarray
     # follow the grid_mapping pointer to the stored spatial_ref.
     ds = xr.open_zarr(store, consolidated=True, decode_coords="all")
     assert set(ds.data_vars) >= {
         "air_temp",
+        "air_temp_2m",
         "snow_depth",
+        "snow_depth_water_equivalent",
+        "snow_on_ice_total_depth",
         "precipitation",
         "surface_net_solar_radiation",
         "surface_solar_radiation_downwards",
@@ -379,11 +537,37 @@ def test_run_writes_a_clipped_store_on_the_carra2_grid(tmp_path: Path, fake_down
     assert ds["x"].attrs["standard_name"] == "projection_x_coordinate"
     assert ds["latitude"].dims == ("y", "x") and ds["latitude"].shape == (ds.sizes["y"], ds.sizes["x"])
 
-    # Vertical axis: bottom up, CF direction stated.
-    np.testing.assert_array_equal(ds["pressure_level"].values, [1000, 900, 800, 750, 500])
+    # Vertical axis: both level requests stacked, bottom up, CF direction stated.
+    np.testing.assert_array_equal(ds["pressure_level"].values, mod.PRESSURE_LEVELS)
+    assert not ds["air_temp"].isnull().any()
     assert ds["pressure_level"].attrs["positive"] == "down" and ds["pressure_level"].attrs["units"] == "hPa"
     assert ds["air_temp"].dims == ("time", "pressure_level", "y", "x")
     assert ds["snow_depth"].dims == ("time", "y", "x")
+    for name in ("snow_depth_water_equivalent", "snow_on_ice_total_depth"):
+        assert ds[name].dims == ("time", "y", "x") and not ds[name].isnull().all(("y", "x")).any()
+    # The 2 m temperature is single level, apart from the profile's air_temp.
+    assert ds["air_temp_2m"].dims == ("time", "y", "x") and ds["air_temp_2m"].attrs["units"] == "K"
+    assert not ds["air_temp_2m"].isnull().all(("y", "x")).any()
+
+    # Geopotential becomes the height of each level, divided by g as the ERA5
+    # path does, on the same axes as the temperature; the raw field is not kept.
+    assert "geopotential" not in ds
+    height = ds["geopotential_height"]
+    assert height.dims == ("time", "pressure_level", "y", "x")
+    assert height.attrs["standard_name"] == "geopotential_height" and height.attrs["units"] == "m"
+    # The fixture's two unordered level groups come out as one profile, bottom up.
+    expected = np.stack([level_height(p) for p in mod.PRESSURE_LEVELS])
+    expected = expected[:, np.isin(Y_TRUE, ds["y"].values)][:, :, np.isin(X_TRUE, ds["x"].values)]
+    np.testing.assert_allclose(height.isel(time=0).values, expected, rtol=1e-6)
+    np.testing.assert_allclose(height.isel(time=-1).values, expected, rtol=1e-6)
+    assert height.encoding.get("grid_mapping") == "spatial_ref" or height.attrs.get("grid_mapping")
+
+    # The orography comes from the other dataset at one analysis time and is
+    # stored static, with the attributes prepare_carra2 gives it.
+    assert ds["orography"].dims == ("y", "x")
+    assert ds["orography"].attrs["standard_name"] == "surface_altitude" and ds["orography"].attrs["units"] == "m"
+    expected = OROGRAPHY[np.isin(Y_TRUE, ds["y"].values)][:, np.isin(X_TRUE, ds["x"].values)]
+    np.testing.assert_allclose(ds["orography"].values, expected, rtol=1e-6)
 
     # Time: daily at 00:00, duplicates dropped, sorted, two years concatenated.
     times = pd.DatetimeIndex(ds["time"].values)
@@ -396,6 +580,80 @@ def test_run_writes_a_clipped_store_on_the_carra2_grid(tmp_path: Path, fake_down
 
     # CRS: CARRA2's, no reprojection.
     assert ds.rio.crs is not None and CRS(ds.rio.crs) == CARRA2_CRS
+
+
+def test_skip_existing_rebuilds_the_store_from_the_cache(
+    tmp_path: Path, fake_download, outline
+):  # pylint: disable=unused-argument
+    """
+    Rebuild an existing store with ``skip_existing``, without forcing a download.
+
+    A plain rerun returns the store untouched; ``skip_existing`` writes it
+    again from the cache, so a field added since lands in it, and it never
+    asks the download to overwrite what is cached.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Pytest temporary directory.
+    fake_download : dict
+        Recorded requests.
+    outline : geopandas.GeoDataFrame
+        The outline.
+    """
+    rgi_file = tmp_path / "outline.gpkg"
+    outline.to_file(rgi_file)
+    rgi_id, out = "RGI2000-v7.0-C-01-12784", tmp_path / "out"
+    store = mod.run(rgi_id, out, rgi_file=rgi_file, start=1990, end=1990)
+    # A store written before a field was added.
+    xr.open_zarr(store, consolidated=True).drop_vars("snow_on_ice_total_depth").load().to_zarr(
+        store, mode="w", consolidated=True
+    )
+
+    fake_download.clear()
+    assert mod.run(rgi_id, out, rgi_file=rgi_file, start=1990, end=1990) == store
+    assert not fake_download and "snow_on_ice_total_depth" not in xr.open_zarr(store, consolidated=True)
+
+    assert mod.run(rgi_id, out, rgi_file=rgi_file, start=1990, end=1990, skip_existing=True) == store
+    assert fake_download and not any(call["force_overwrite"] for call in fake_download.values())
+    assert "snow_on_ice_total_depth" in xr.open_zarr(store, consolidated=True)
+    assert not store.with_name(store.name + ".partial").exists()
+
+
+def test_run_with_a_work_path_writes_the_same_store(
+    tmp_path: Path, fake_download, outline, monkeypatch: pytest.MonkeyPatch
+):  # pylint: disable=unused-argument
+    """
+    Clipping to local disk first changes how the store is built, not what is in it.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Pytest temporary directory.
+    fake_download : dict
+        Recorded requests.
+    outline : geopandas.GeoDataFrame
+        The outline.
+    monkeypatch : pytest.MonkeyPatch
+        Patch fixture; small read blocks so that the clipped stores are
+        appended to, not written in one go.
+    """
+    monkeypatch.setattr(mod, "CLIP_TIME_BLOCK", 2)
+    rgi_file = tmp_path / "outline.gpkg"
+    outline.to_file(rgi_file)
+    rgi_id = "RGI2000-v7.0-C-01-12784"
+    # Clipped first: both runs fake their downloads into the same files, and
+    # the direct run keeps its open.
+    work = tmp_path / "work"
+    clipped = mod.run(rgi_id, tmp_path / "clipped", rgi_file=rgi_file, start=1990, end=1991, work_path=work)
+    direct = mod.run(rgi_id, tmp_path / "direct", rgi_file=rgi_file, start=1990, end=1991)
+
+    expected = xr.open_zarr(direct, consolidated=True, decode_coords="all")
+    actual = xr.open_zarr(clipped, consolidated=True, decode_coords="all")
+    xr.testing.assert_identical(actual, expected)
+    # The clipped files are scratch: gone once the store is written.
+    assert not any(work.iterdir())
+    assert not clipped.with_name(clipped.name + ".partial").exists()
 
 
 def test_forecast_fields_are_stamped_by_valid_time(
@@ -456,6 +714,70 @@ def test_time_and_bounds_share_one_encoding(tmp_path: Path, fake_download, outli
     assert raw["time"].values[0] == raw["time_bounds"].values[0, 0]
 
 
+def test_write_store_ignores_the_chunking_coordinates_bring_along(tmp_path: Path):
+    """
+    Rechunk coordinates as well as fields: a clipped part's 2-D latitude keeps zarr's own chunks.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Pytest temporary directory.
+    """
+    ny, nx = 130, 70
+    ds = xr.Dataset(
+        {"air_temp_2m": (("time", "y", "x"), np.zeros((3, ny, nx), "float32"))},
+        coords={
+            "time": ("time", pd.date_range("1990-01-01", periods=3).values),
+            "y": ("y", np.arange(ny) * 2500.0),
+            "x": ("x", np.arange(nx) * 2500.0),
+            "latitude": (("y", "x"), np.zeros((ny, nx))),
+        },
+    )
+    ds = mod.add_time_bounds(ds).chunk({"time": 1, "y": 50, "x": 35})
+    # As xr.open_zarr leaves it on a store written with zarr's default chunks.
+    ds["latitude"].encoding["chunks"] = (50, 35)
+    store = mod.write_store(ds, tmp_path / "store.zarr")
+    out = xr.open_zarr(store, consolidated=True)
+    assert out["latitude"].encoding["chunks"] == (64, 64)
+    assert not (tmp_path / "store.zarr.partial").exists()
+
+
+def test_an_unknown_pressure_level_is_an_error():
+    """
+    Refuse a level outside :data:`PRESSURE_LEVELS` rather than store it unchecked.
+    """
+    lat, lon = lattice_latlon()
+    ds = xr.Dataset(
+        {
+            "t": (
+                ("time", "isobaricInhPa", "y", "x"),
+                np.zeros((1, 2, NY, NX), "float32"),
+                {"standard_name": "air_temperature"},
+            )
+        },
+        coords={
+            "time": ("time", pd.to_datetime(["1990-01-01"]).values),
+            "isobaricInhPa": ("isobaricInhPa", np.array([1000.0, 650.0])),
+            "latitude": (("y", "x"), lat),
+            "longitude": (("y", "x"), lon),
+        },
+    )
+    with pytest.raises(ValueError, match="not distinct levels"):
+        mod.normalize(ds, ["air_temp"])
+
+
+def test_stacking_refuses_a_level_requested_twice():
+    """
+    Two parts that both hold a level would silently duplicate it.
+    """
+    part = xr.Dataset(
+        {"air_temp": (("pressure_level", "y", "x"), np.zeros((2, 1, 1)))},
+        coords={"pressure_level": [1000.0, 900.0], "y": [0.0], "x": [0.0]},
+    )
+    with pytest.raises(ValueError, match="requested twice"):
+        mod._stack_levels([part, part.assign_coords(pressure_level=[900.0, 800.0])])  # pylint: disable=protected-access
+
+
 def test_a_bbox_outside_the_file_is_an_error():
     """
     Refuse to write an empty store when the clip selects nothing.
@@ -478,6 +800,80 @@ def test_a_bbox_outside_the_file_is_an_error():
     )
     with pytest.raises(ValueError, match="selects no cells"):
         mod.normalize(ds, ["air_temp"], bbox=(0.0, 1.0, 0.0, 1.0))
+
+
+def test_parts_are_cut_to_the_grid_they_share(caplog):
+    """
+    A field delivered on a larger grid (CDS's snow depth) is cut to the others' cells.
+
+    Parameters
+    ----------
+    caplog : pytest.LogCaptureFixture
+        Captured log records.
+    """
+    x = mod.GRID_ORIGIN + mod.GRID_SPACING * np.arange(4)
+    y = mod.GRID_ORIGIN + mod.GRID_SPACING * np.arange(7)
+    small = xr.Dataset({"air_temp_2m": (("y", "x"), np.ones((5, 4)))}, coords={"y": y[:5], "x": x})
+    large = xr.Dataset({"snow_depth": (("y", "x"), np.ones((7, 4)))}, coords={"y": y, "x": x})
+    common = mod._on_common_grid({"surface_temperature": small, "snow": large})  # pylint: disable=protected-access
+    np.testing.assert_array_equal(common["snow"]["y"], y[:5])
+    assert xr.merge(list(common.values()), join="exact").sizes == {"y": 5, "x": 4}
+    assert "snow: 7 x 4 cells cut to the 5 x 4" in caplog.text
+    with pytest.raises(ValueError, match="share no grid cell"):
+        mod._on_common_grid(  # pylint: disable=protected-access
+            {"a": small, "b": large.assign_coords(x=x + 100 * mod.GRID_SPACING)}
+        )
+
+
+def test_outline_outside_domain_is_measured():
+    """
+    Report the share of an outline's area beyond the CARRA2 domain's edge.
+    """
+    edge = mod.GRID_ORIGIN + (mod.GRID_SIZE - 1) * mod.GRID_SPACING + mod.GRID_SPACING / 2
+
+    def outline(x0: float, x1: float) -> gpd.GeoDataFrame:
+        """
+        Build a square outline spanning x0 to x1 in CARRA2 metres.
+
+        Parameters
+        ----------
+        x0, x1 : float
+            Its x extent.
+
+        Returns
+        -------
+        geopandas.GeoDataFrame
+            The outline, in geographic coordinates like RGI.
+        """
+        width = x1 - x0
+        return gpd.GeoDataFrame(geometry=[box(x0, 0.0, x1, width)], crs=CARRA2_CRS).to_crs("EPSG:4326")
+
+    assert mod.outline_outside_domain(outline(edge - 30_000, edge - 10_000)) == pytest.approx(0.0, abs=1e-3)
+    assert mod.outline_outside_domain(outline(edge - 10_000, edge + 10_000)) == pytest.approx(0.5, abs=0.01)
+    assert mod.outline_outside_domain(outline(edge + 10_000, edge + 30_000)) == pytest.approx(1.0, abs=1e-3)
+
+
+def test_an_outline_outside_the_domain_stops_before_downloading(tmp_path: Path, fake_download):
+    """
+    A target CARRA2 does not cover is refused before hours in the CDS queue.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Pytest temporary directory.
+    fake_download : dict
+        Recorded requests; must stay empty.
+    """
+    edge = mod.GRID_ORIGIN + (mod.GRID_SIZE - 1) * mod.GRID_SPACING + mod.GRID_SPACING / 2
+    rgi_file = tmp_path / "outside.gpkg"
+    gpd.GeoDataFrame(
+        {"rgi_id": ["RGI2000-v7.0-C-01-99999"]},
+        geometry=[box(edge + 10_000, 0.0, edge + 20_000, 10_000)],
+        crs=CARRA2_CRS,
+    ).to_crs("EPSG:4326").to_file(rgi_file)
+    with pytest.raises(ValueError, match="outside the CARRA2 domain"):
+        mod.run("RGI2000-v7.0-C-01-99999", tmp_path / "out", rgi_file=rgi_file, start=1990, end=1990)
+    assert not fake_download
 
 
 def test_years_are_validated():

@@ -51,13 +51,18 @@ from pism_terra.workflow import pism_config_value
 
 logger = logging.getLogger("pism_terra.glacier.usgs")
 
-DEFAULT_DATA_DIR = "~/base/pism-terra/usgs_benchmark"
+DEFAULT_DATA_DIR = "~/usgs_benchmark"
 
-# The release covers Alaska, Washington and Montana only, so two RGI o1
-# regions are enough to place every glacier in it. The project GeoPackages
-# (``s4f_g.gpkg`` etc.) are study-area subsets and miss most of these
-# glaciers, hence the full regional outlines by default.
-RGI_REGIONS = ("01_alaska", "02_western_canada_usa")
+# Glaciers of the release that are left out of the benchmarks: South Cascade
+# (Washington) and Sperry (Montana) lie in RGI region 2, which Snow4Flow does
+# not model, so there is never a run to compare them with.
+SKIPPED_GLACIERS = ("SouthCascade", "Sperry")
+
+# Every other glacier of the release is in Alaska, so one RGI o1 region is
+# enough to place them. The project GeoPackages (``s4f_g.gpkg`` etc.) are
+# study-area subsets and miss most of these glaciers, hence the full regional
+# outlines by default.
+RGI_REGIONS = ("01_alaska",)
 # NSIDC keeps the complex and glacier products in sibling directories; the
 # template ``prepare_rgi_region`` defaults to only knows the complex one.
 RGI_URL_TEMPLATE = (
@@ -106,7 +111,7 @@ SKILL_COLUMNS = ["variable", "season", "source", "n", "r", "mae", "bias"]
 # --- The release ---------------------------------------------------------------
 
 
-def load_sites(sites_dir: Path | str) -> gpd.GeoDataFrame:
+def load_sites(sites_dir: Path | str, skip: Iterable[str] = ()) -> gpd.GeoDataFrame:
     """
     Read the glaciological measurement sites as points.
 
@@ -117,6 +122,9 @@ def load_sites(sites_dir: Path | str) -> gpd.GeoDataFrame:
     ----------
     sites_dir : Path or str
         Directory holding ``Glacier_Mass_Balance_Data_Sites.csv``.
+    skip : iterable of str, optional
+        Glaciers to leave out, by the release's name for them. The benchmark
+        tools pass :data:`SKIPPED_GLACIERS`; by default every glacier is kept.
 
     Returns
     -------
@@ -131,6 +139,7 @@ def load_sites(sites_dir: Path | str) -> gpd.GeoDataFrame:
     df = pd.read_csv(csv)
     df = df[df["Type"].str.strip().str.lower() == "glaciological"].copy()
     df["Glacier"] = df["Glacier"].str.strip()
+    df = df[~df["Glacier"].isin(list(skip))]
     df["site_name"] = df["site_name"].astype(str).str.strip()
     return gpd.GeoDataFrame(
         df, geometry=gpd.points_from_xy(df["longitude"], df["latitude"]), crs="EPSG:4326"
@@ -659,6 +668,49 @@ def run_label(file: Path, root: Path | str | None) -> str:
     return f"{label} uq_{match.group(2)}" if match.group(2) is not None else label
 
 
+def unique_run_labels(files: Sequence[Path | str], root: Path | str | None) -> dict[Path, str]:
+    """
+    Name every file's run, apart even when two files share one.
+
+    :func:`run_label` leaves out the resolution and the span of a file, so
+    two outputs of one member in one directory (a rerun at another
+    resolution, or for another span) get the same name. Their rows would be
+    taken for one run, and duplicated. Those files are named by their path
+    under ``root`` instead, and a warning names them.
+
+    Parameters
+    ----------
+    files : sequence of Path or str
+        Model output files.
+    root : Path or str or None
+        Search root, as for :func:`run_label`.
+
+    Returns
+    -------
+    dict of Path to str
+        The label of each file, all different.
+    """
+    paths = [Path(file) for file in files]
+    labels = {path: run_label(path, root) for path in paths}
+    shared: dict[str, list[Path]] = {}
+    for path, label in labels.items():
+        shared.setdefault(label, []).append(path)
+    for label, group in shared.items():
+        if len(group) < 2:
+            continue
+        logger.warning(
+            "%d files are run %r; told apart by file name: %s",
+            len(group),
+            label,
+            ", ".join(path.name for path in group),
+        )
+        for path in group:
+            labels[path] = (
+                path.relative_to(root).as_posix() if root is not None and path.is_relative_to(root) else path.name
+            )
+    return labels
+
+
 def to_timestamp(t: Any) -> pd.Timestamp:
     """
     Convert a cftime, numpy or pandas time stamp to a pandas Timestamp.
@@ -817,8 +869,13 @@ def interval_edges(ds: xr.Dataset) -> tuple[np.ndarray, np.ndarray]:
     Reporting interval of each time step.
 
     Taken from the file's ``time_bounds`` when it has decoded bounds, which
-    is exact whatever the reporting frequency; otherwise from the stamps,
-    assuming monthly means stamped mid-month (:func:`month_edges`).
+    is exact whatever the reporting frequency; otherwise from the stamps.
+    Stamps about a month apart are taken for monthly means stamped mid-month
+    (:func:`month_edges`). Closer ones -- the weekly output of the S4F
+    calibrations, whose per-glacier scalar files carry no bounds -- are means
+    stamped mid-interval, so each interval runs from the midpoint with the
+    previous stamp to the midpoint with the next. Counting a weekly mean as a
+    whole calendar month inflated seasonal balances about four-fold.
 
     Parameters
     ----------
@@ -836,7 +893,14 @@ def interval_edges(ds: xr.Dataset) -> tuple[np.ndarray, np.ndarray]:
         starts = np.array([to_timestamp(t) for t in bounds[:, 0]])
         ends = np.array([to_timestamp(t) for t in bounds[:, 1]])
         return starts, ends
-    return month_edges(ds["time"].values)
+    times = ds["time"].values
+    stamps = [to_timestamp(t) for t in times]
+    if len(stamps) < 2 or np.median([(b - a).days for a, b in zip(stamps[:-1], stamps[1:])]) >= 25:
+        return month_edges(times)
+    middles = [a + (b - a) / 2 for a, b in zip(stamps[:-1], stamps[1:])]
+    first = stamps[0] - (middles[0] - stamps[0])
+    last = stamps[-1] + (stamps[-1] - middles[-1])
+    return np.array([first, *middles]), np.array([*middles, last])
 
 
 def is_monthly(times: np.ndarray) -> bool:

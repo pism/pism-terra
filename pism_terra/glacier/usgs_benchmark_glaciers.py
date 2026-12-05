@@ -59,6 +59,7 @@ from pism_terra.glacier.usgs import (
     RHO_WATER,
     SEASON_DATE_COLUMNS,
     SKILL_COLUMNS,
+    SKIPPED_GLACIERS,
     SPECIFIC_LABEL,
     SPECIFIC_UNITS,
     apply_plot_years,
@@ -79,12 +80,14 @@ from pism_terra.glacier.usgs import (
     open_pism,
     plot_year,
     rgi_output_dir,
-    run_label,
     score,
+    to_timestamp,
     uncertainty_var,
+    unique_run_labels,
 )
 from pism_terra.kitp.analyze import REGION_DIM, rc_params, with_region_labels
 from pism_terra.log import setup_logging
+from pism_terra.ntasks_option import add_ntasks_argument
 
 logger = logging.getLogger("pism_terra.glacier.usgs_benchmark_glaciers")
 
@@ -94,6 +97,60 @@ MODEL_VAR = "tendency_of_ice_mass"
 #: discharge move mass around without a stake seeing it, so the surface flux is
 #: the like-for-like variable — not the total ``MODEL_VAR`` tendency.
 MODEL_SEASONAL_VAR = "tendency_of_ice_mass_due_to_surface_mass_flux"
+
+
+def with_derived_tendencies(ds: xr.Dataset, spacing: tuple[float, float] | None) -> xr.Dataset:
+    """
+    Derive the mass tendencies from other fields when a run did not write them.
+
+    Runs whose spatial output leaves out PISM's ``mass_fluxes`` (the S4F PDD
+    calibrations up to November 2026) still have ``ice_mass`` and the PDD
+    fluxes. From them:
+
+    - :data:`MODEL_VAR` is the change in ``ice_mass`` between consecutive
+      reports over the time between them (the first report has none). It
+      includes ice flowing across the outline, as ``tendency_of_ice_mass``
+      does.
+    - :data:`MODEL_SEASONAL_VAR` is ``surface_accumulation_flux -
+      surface_runoff_flux``, which for the PDD model is the surface mass
+      balance, times the cell area: the post-processing sums these per-area
+      fluxes over the outline's cells.
+
+    Variables the dataset already has are left alone.
+
+    Parameters
+    ----------
+    ds : xarray.Dataset
+        Per-glacier scalar dataset with region labels restored.
+    spacing : tuple of float or None
+        ``(dx, dy)`` in metres from :func:`pism_terra.glacier.usgs.grid_spacing`;
+        without it the surface flux cannot be derived.
+
+    Returns
+    -------
+    xarray.Dataset
+        *ds*, with whichever tendencies could be derived added.
+    """
+    if MODEL_VAR not in ds and "ice_mass" in ds and ds.sizes.get("time", 0) > 1:
+        stamps = [to_timestamp(t) for t in ds["time"].values]
+        seconds = np.array([(b - a).total_seconds() for a, b in zip(stamps[:-1], stamps[1:])])
+        mass = ds["ice_mass"]
+        change = mass.diff("time", label="upper") / xr.DataArray(
+            seconds, dims="time", coords={"time": mass["time"][1:]}
+        )
+        rate = change.reindex(time=mass["time"])
+        rate.attrs = {"units": "kg s^-1", "long_name": "rate of change of ice mass, from ice_mass"}
+        ds = ds.assign({MODEL_VAR: rate})
+    fluxes = ("surface_accumulation_flux", "surface_runoff_flux")
+    if MODEL_SEASONAL_VAR not in ds and all(name in ds for name in fluxes) and spacing is not None:
+        dx, dy = spacing
+        smb = (ds[fluxes[0]] - ds[fluxes[1]]) * dx * dy
+        smb.attrs = {
+            "units": "kg year^-1",
+            "long_name": "surface mass balance flux, from surface_accumulation_flux - surface_runoff_flux",
+        }
+        ds = ds.assign({MODEL_SEASONAL_VAR: smb})
+    return ds
 
 
 def to_mass_rate(ds: xr.Dataset) -> xr.Dataset:
@@ -437,6 +494,7 @@ def _extract_one_file(
         names = ds[REGION_DIM].values
         if names.dtype.kind == "S":
             ds = ds.assign_coords({REGION_DIM: names.astype(str)})
+        ds = with_derived_tendencies(ds, spacing)
         present = set(ds[REGION_DIM].values.tolist())
         if MODEL_VAR in ds:
             for rgi_id in rgi_ids:
@@ -504,8 +562,9 @@ def load_model_data(
     annual_labels: dict[str, list[str]] = {}
     seasonal_series: dict[str, list[xr.Dataset]] = {}
     seasonal_labels: dict[str, list[str]] = {}
+    labels = unique_run_labels(files, root)
     for file, (file_annual, file_seasonal) in zip(files, results):
-        label = run_label(Path(file), root)
+        label = labels[Path(file)]
         for rgi_id, da in file_annual.items():
             annual_series.setdefault(rgi_id, []).append(da)
             annual_labels.setdefault(rgi_id, []).append(label)
@@ -884,7 +943,7 @@ def run_pipeline(
     output_dir.mkdir(parents=True, exist_ok=True)
 
     paths = download_usgs_benchmark(data_dir, force_overwrite=force_overwrite)
-    sites = load_sites(paths["sites"])
+    sites = load_sites(paths["sites"], skip=SKIPPED_GLACIERS)
     rgi = load_rgi_glaciers(data_dir, rgi_file=rgi_file, force_overwrite=force_overwrite)
     matches = match_rgi_ids(sites, rgi)
 
@@ -1045,11 +1104,12 @@ def main(argv: Sequence[str] | None = None) -> pd.DataFrame:
         default=None,
         help="Constant one-sigma uncertainty (m w.e.) to draw as error bars when the CSVs carry none.",
     )
-    parser.add_argument(
-        "--n-jobs",
-        type=int,
+    add_ntasks_argument(
+        parser,
         default=4,
-        help="Worker processes for reading the model files; 1 runs serially.",
+        help_text="Worker processes for reading the model files; 1 runs serially.",
+        dest="n_jobs",
+        deprecated=("--n-jobs",),
     )
     parser.add_argument(
         "--plot-start",

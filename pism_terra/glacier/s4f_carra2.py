@@ -20,9 +20,16 @@ Daily CARRA2 forcing for one RGI7 glacier complex, on CARRA2's own grid.
 
 ``pism-s4f-carra2`` takes an RGI7 id, finds the outline, and downloads the
 daily CARRA2 means (CDS dataset ``reanalysis-pan-carra-means``) over the
-outline's bounding box: air temperature on five pressure levels, snow depth,
-total precipitation, and the net and downward surface shortwave radiation.
-The result is one Zarr store per glacier.
+outline's bounding box: air temperature and geopotential on the twelve
+pressure levels from 1000 to 500 hPa, the 2 m air temperature, snow depth, snow depth water
+equivalent, snow-on-ice total depth, total precipitation, and the net and downward
+surface shortwave radiation. The geopotential is converted to the geometric height
+of each pressure level the way :mod:`pism_terra.glacier.climate` converts
+ERA5's geopotential, so a temperature profile can be read at a site's
+elevation. The daily means carry no surface geopotential, so the static
+orography is fetched from ``reanalysis-pan-carra`` for one analysis time
+and stored as a 2-D surface elevation. The result is one Zarr store per
+glacier.
 
 Two things set this apart from the monthly, whole-domain store that
 :func:`pism_terra.glacier.climate.prepare_carra2` builds.
@@ -54,10 +61,16 @@ encoding -- xarray otherwise picks their units independently.
 
 from __future__ import annotations
 
+import functools
+import hashlib
 import logging
+import multiprocessing
 import re
+import shutil
+import warnings
 from argparse import ArgumentDefaultsHelpFormatter, ArgumentParser
 from collections.abc import Iterable, Sequence
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
@@ -66,36 +79,68 @@ import numpy as np
 import pandas as pd
 import pyogrio
 import rioxarray  # noqa: F401  pylint: disable=unused-import
+import shapely
 import xarray as xr
 from pyproj import CRS, Transformer
+from tqdm.auto import tqdm
 
 from pism_terra.download import carra_download_request
-from pism_terra.glacier.climate import CARRA2_PROJ
+from pism_terra.glacier.climate import CARRA2_PROJ, write_zarr_in_bands
 from pism_terra.glacier.rgi import prepare_rgi_region
 from pism_terra.log import setup_logging
+from pism_terra.ntasks_option import add_ntasks_argument
 from pism_terra.vector import get_glacier_from_rgi_id
+
+# The store is consolidated on purpose (consumers open it with
+# consolidated=True); zarr warns about that on every write. Set at import so
+# the spawned clip_files workers inherit it too.
+warnings.filterwarnings("ignore", message="Consolidated metadata is currently not part", category=UserWarning)
 
 logger = logging.getLogger(__name__)
 
 #: CDS dataset holding the daily and monthly CARRA2 means.
 DATASET = "reanalysis-pan-carra-means"
 
+#: CDS dataset holding the 3-hourly analyses, and with them the static
+#: orography the means dataset lacks.
+OROGRAPHY_DATASET = "reanalysis-pan-carra"
+
+#: Which request goes to which dataset; the daily means unless listed.
+REQUEST_DATASETS = {"orography": OROGRAPHY_DATASET}
+
 #: Years the dataset spans, per its CDS form.
 FIRST_YEAR = 1985
 LAST_YEAR = 2025
 
-#: Pressure levels of the temperature profile, hPa, bottom up.
-PRESSURE_LEVELS = (1000, 900, 800, 750, 500)
+#: Pressure levels of the temperature and geopotential profiles, hPa, bottom
+#: up: every level CDS offers for the daily means from 1000 to 500 hPa. Five
+#: alone leave a site high on a glacier with a single level above CARRA2's
+#: terrain, too few to fit a lapse rate through real air.
+PRESSURE_LEVELS = (1000, 950, 925, 900, 875, 850, 825, 800, 750, 700, 600, 500)
+
+#: How the levels are split into requests, by request-name suffix. The CDS
+#: cache is keyed on the request, so the five levels first downloaded keep
+#: their own unchanged request and are reused; the rest come in a second one.
+LEVEL_REQUESTS = {"": (1000, 900, 800, 750, 500), "_extra": (950, 925, 875, 850, 825, 700, 600)}
+
+#: Names CDS has used for the pressure axis.
+VERTICAL_NAMES = ("isobaricInhPa", "pressure_level", "level", "plev")
 
 #: Grid spacing and origin of the CARRA2 lattice, metres, from
 #: ``pism_terra/grids/carra2.txt``.
 GRID_SPACING = 2500.0
 GRID_ORIGIN = -3585000.0
+#: Cells along each axis of the CARRA2 domain, from the same file.
+GRID_SIZE = 2869
 
 #: How far a reprojected cell centre may sit from the lattice before the
 #: grid is declared not to be CARRA2's. A few metres of float noise is
 #: normal; hundreds means the wrong projection.
 SNAP_TOLERANCE = 25.0
+
+#: Standard gravity, m s^-2, turning geopotential into geometric height; the
+#: same constant :mod:`pism_terra.glacier.climate` uses for ERA5.
+STANDARD_GRAVITY = 9.80665
 
 #: Margin added around the outline's bounding box, kilometres. CARRA2 cells
 #: are 2.5 km; a glacier's forcing needs the cells around it, not just the
@@ -135,7 +180,17 @@ DAYS = [f"{d:02d}" for d in range(1, 32)]
 #: on its CF metadata first and its short name last.
 FIELDS: dict[str, dict[str, Any]] = {
     "air_temp": {"standard_name": "air_temperature", "short": ("t", "temperature")},
+    # Same standard name as the profile; the two never share a file, so the
+    # match is unambiguous within the request that fetches it.
+    "air_temp_2m": {"standard_name": "air_temperature", "short": ("t2m", "2t", "2m_temperature")},
     "snow_depth": {"standard_name": "lwe_thickness_of_surface_snow_amount", "short": ("sde", "sd", "snow_depth")},
+    # Its own request, so ``sd`` here cannot be confused with the snow depth.
+    "snow_depth_water_equivalent": {
+        "standard_name": "surface_snow_amount",
+        "short": ("sd", "swe", "snow_depth_water_equivalent"),
+    },
+    # No CF standard name; ecCodes calls it ``sitd`` (UERRA/CARRA local table).
+    "snow_on_ice_total_depth": {"standard_name": None, "short": ("sitd", "snow_on_ice_total_depth")},
     "precipitation": {"standard_name": "precipitation_amount", "short": ("tp", "total_precipitation")},
     "surface_net_solar_radiation": {
         "standard_name": "surface_net_downward_shortwave_flux",
@@ -145,10 +200,22 @@ FIELDS: dict[str, dict[str, Any]] = {
         "standard_name": "surface_downwelling_shortwave_flux_in_air",
         "short": ("ssrd", "surface_solar_radiation_downwards"),
     },
+    "geopotential": {"standard_name": "geopotential", "short": ("z", "geopotential")},
+    "orography": {"standard_name": "surface_altitude", "short": ("orog", "orography")},
 }
 
 TIME_ENCODING = {"dtype": "int64", "units": "hours since 1850-01-01 00:00:00", "calendar": "standard"}
-ZARR_CHUNKS = {"time": -1, "pressure_level": -1, "y": 256, "x": 256}
+# Every chunk holds a cell's whole record, while the downloads hold one year of
+# the whole domain each, so writing the store is a rechunk of the entire
+# record. It is written one row of chunks at a time to bound memory: a
+# ten-year band of 64 rows is about 8 GB per pressure-level field, where
+# writing the whole store at once ran a 123 GB machine out of memory.
+ZARR_CHUNKS = {"time": -1, "pressure_level": -1, "y": 64, "x": 64}
+# Concurrent processes for clip_files. Each holds one block of one file, a
+# couple of GB for the pressure-level fields of an S4F-sized outline.
+DEFAULT_CLIP_WORKERS = 8
+# Days per read in clip_file when a file is not chunked along time.
+CLIP_TIME_BLOCK = 32
 
 
 def parse_rgi_id(rgi_id: str) -> tuple[str, str]:
@@ -276,10 +343,19 @@ def build_requests(years: Iterable[int]) -> dict[str, dict[str, Any]]:
 
     Analysis-based and forecast-based fields cannot share a request, and
     pressure-level fields cannot share one with single-level fields, so
-    three requests it is. The pressure levels go under ``level_location``:
-    that is the key the pan-CARRA form uses, not ``pressure_level``. No
-    ``area``: CDS ignores it for this dataset (the full grid comes back
-    either way) and leaving it out lets every glacier share the same files.
+    three requests it is. Fields added later -- the geopotential on the same
+    pressure levels, the 2 m temperature, the snow depth water equivalent,
+    the snow-on-ice total depth -- each get a request of their own rather than join
+    the one they could share, so that a cache downloaded before they were
+    added stays valid. One more goes to :data:`OROGRAPHY_DATASET` for the
+    static orography at a single analysis time (the first day of the first
+    year at 00:00; the field does not change). Temperature and geopotential
+    are each split over two requests by :data:`LEVEL_REQUESTS`, ``<name>``
+    and ``<name>_extra``, for the same
+    reason. The pressure levels go under ``level_location``: that is the
+    key the pan-CARRA form uses, not ``pressure_level``. No ``area``: CDS
+    ignores it for this dataset (the full grid comes back either way) and
+    leaving it out lets every glacier share the same files.
 
     Parameters
     ----------
@@ -291,6 +367,7 @@ def build_requests(years: Iterable[int]) -> dict[str, dict[str, Any]]:
     dict
         Request name to CDS request dict.
     """
+    years = list(years)
     base = {
         "time_aggregation": "daily",
         "year": [str(y) for y in years],
@@ -298,25 +375,57 @@ def build_requests(years: Iterable[int]) -> dict[str, dict[str, Any]]:
         "day": DAYS,
         "data_format": "netcdf",
     }
+    profiles = {}
+    for variable in ("temperature", "geopotential"):
+        for suffix, levels in LEVEL_REQUESTS.items():
+            profiles[f"{variable}{suffix}"] = {
+                **base,
+                "level_type": "pressure_levels",
+                "product_type": "analysis_based",
+                "variable": [variable],
+                "level_location": [str(p) for p in levels],
+            }
     return {
-        "temperature": {
-            **base,
-            "level_type": "pressure_levels",
-            "product_type": "analysis_based",
-            "variable": ["temperature"],
-            "level_location": [str(p) for p in PRESSURE_LEVELS],
-        },
+        **profiles,
         "snow": {
             **base,
             "level_type": "single_levels",
             "product_type": "analysis_based",
             "variable": ["snow_depth"],
         },
+        "surface_temperature": {
+            **base,
+            "level_type": "single_levels",
+            "product_type": "analysis_based",
+            "variable": ["2m_temperature"],
+        },
+        "snow_water_equivalent": {
+            **base,
+            "level_type": "single_levels",
+            "product_type": "analysis_based",
+            "variable": ["snow_depth_water_equivalent"],
+        },
+        "snow_on_ice": {
+            **base,
+            "level_type": "single_levels",
+            "product_type": "analysis_based",
+            "variable": ["snow_on_ice_total_depth"],
+        },
         "forecast": {
             **base,
             "level_type": "single_levels",
             "product_type": "forecast_based",
             "variable": ["total_precipitation", "surface_net_solar_radiation", "surface_solar_radiation_downwards"],
+        },
+        "orography": {
+            "level_type": "single_levels",
+            "product_type": "analysis",
+            "variable": ["orography"],
+            "year": [str(years[0])],
+            "month": [MONTHS[0]],
+            "day": [DAYS[0]],
+            "time": ["00:00"],
+            "data_format": "netcdf",
         },
     }
 
@@ -345,7 +454,7 @@ def _find(ds: xr.Dataset, name: str) -> str:
     spec = FIELDS[name]
     for var in ds.data_vars:
         attrs = ds[var].attrs
-        if attrs.get("standard_name") == spec["standard_name"]:
+        if spec["standard_name"] is not None and attrs.get("standard_name") == spec["standard_name"]:
             return str(var)
     for var in ds.data_vars:
         attrs = ds[var].attrs
@@ -435,9 +544,13 @@ def _spatial_dims(ds: xr.Dataset) -> tuple[str, str, str, str]:
     return lat, lon, y_dim, x_dim
 
 
-def _time_dim(ds: xr.Dataset, spatial: set[str], vertical: str | None = None) -> str:
+def _time_dim(ds: xr.Dataset, spatial: set[str], vertical: str | None = None) -> str | None:
     """
     Find the time dimension of a CDS file, whatever it is called this year.
+
+    A static field requested for a single analysis time (the orography)
+    comes back with ``time`` and ``valid_time`` as scalars, so it has no
+    time dimension at all; that is reported as None rather than an error.
 
     Parameters
     ----------
@@ -450,21 +563,57 @@ def _time_dim(ds: xr.Dataset, spatial: set[str], vertical: str | None = None) ->
 
     Returns
     -------
-    str
-        Its name.
+    str or None
+        Its name, or None when the file has only the spatial (and vertical)
+        dimensions.
 
     Raises
     ------
     ValueError
-        If no single remaining dimension is left to be time.
+        If more than one remaining dimension could be time.
     """
     for candidate in ("time", "valid_time"):
         if candidate in ds.dims:
             return candidate
     rest = [str(d) for d in ds.dims if str(d) not in spatial and str(d) != vertical]
+    if not rest:
+        return None
     if len(rest) != 1:
         raise ValueError(f"cannot tell which of {rest} is time")
     return rest[0]
+
+
+def _vertical_dim(ds: xr.Dataset) -> str | None:
+    """
+    Find the pressure axis of a CDS file, if it has one.
+
+    A request may carry any subset of :data:`PRESSURE_LEVELS`, so the axis is
+    recognised by its name or by its values being pressure levels, not by
+    its length.
+
+    Parameters
+    ----------
+    ds : xarray.Dataset
+        A CDS file.
+
+    Returns
+    -------
+    str or None
+        The dimension's name, or None for a single-level file.
+    """
+    for dim in map(str, ds.dims):
+        if dim in ("x", "y", "time", "valid_time"):
+            continue
+        if dim in VERTICAL_NAMES:
+            return dim
+        if dim in ds.coords:
+            try:
+                values = np.asarray(ds[dim].values, dtype="float64")
+            except (TypeError, ValueError):
+                continue
+            if values.size and np.isin(values, PRESSURE_LEVELS).all():
+                return dim
+    return None
 
 
 def normalize(ds: xr.Dataset, fields: Sequence[str], bbox: Sequence[float] | None = None) -> xr.Dataset:
@@ -538,22 +687,16 @@ def normalize(ds: xr.Dataset, fields: Sequence[str], bbox: Sequence[float] | Non
         if out.sizes["x"] == 0 or out.sizes["y"] == 0:
             raise ValueError(f"bbox {bbox} selects no cells of the CARRA2 domain")
 
-    vertical = next(
-        (
-            str(d)
-            for d in out.dims
-            if str(d) not in ("x", "y", "time", "valid_time") and out.sizes[d] == len(PRESSURE_LEVELS)
-        ),
-        None,
-    )
+    vertical = _vertical_dim(out)
     time_dim = _time_dim(out, {"x", "y"}, vertical)
-    if time_dim != "time":
+    if time_dim is not None and time_dim != "time":
         out = out.rename({time_dim: "time"})
     if vertical is not None:
         out = out.rename({vertical: "pressure_level"})
         levels = np.asarray(out["pressure_level"].values, dtype="float64")
-        if not np.allclose(np.sort(levels), np.sort(PRESSURE_LEVELS)):
-            raise ValueError(f"pressure levels {levels} are not {PRESSURE_LEVELS}")
+        unknown = levels[~np.isin(levels, PRESSURE_LEVELS)]
+        if unknown.size or np.unique(levels).size != levels.size:
+            raise ValueError(f"pressure levels {levels} are not distinct levels of {PRESSURE_LEVELS}")
         out = out.assign_coords(pressure_level=("pressure_level", levels)).sortby("pressure_level", ascending=False)
         out["pressure_level"].attrs.update(
             {
@@ -565,22 +708,191 @@ def normalize(ds: xr.Dataset, fields: Sequence[str], bbox: Sequence[float] | Non
             }
         )
 
-    # Daily means are stamped by day; stamp them at 00:00 and drop anything
-    # else. CDS files carry the forecast reference time as ``time`` and the
-    # valid time beside it; the valid time is the day the mean describes,
-    # which for a forecast-based field is not the reference time.
-    source = ds["valid_time"] if "valid_time" in ds.coords and ds["valid_time"].dims == (time_dim,) else out["time"]
-    stamps = np.asarray(source.values).astype("datetime64[D]").astype("datetime64[ns]")
-    out = out.assign_coords(time=("time", stamps)).sortby("time")
-    out = out.isel(time=~out.get_index("time").duplicated())
+    if time_dim is not None:
+        # Daily means are stamped by day; stamp them at 00:00 and drop
+        # anything else. CDS files carry the forecast reference time as
+        # ``time`` and the valid time beside it; the valid time is the day
+        # the mean describes, which for a forecast-based field is not the
+        # reference time.
+        valid = ds["valid_time"] if "valid_time" in ds.coords else None
+        source = valid if valid is not None and valid.dims == (time_dim,) else out["time"]
+        stamps = np.asarray(source.values).astype("datetime64[D]").astype("datetime64[ns]")
+        out = out.assign_coords(time=("time", stamps)).sortby("time")
+        out = out.isel(time=~out.get_index("time").duplicated())
+    # A static field keeps no time at all: its scalar ``time``/``valid_time``
+    # go with the other leftovers, so it merges as a plain (y, x) field.
     out = out.drop_vars(
         [v for v in out.coords if v not in ("time", "pressure_level", "y", "x", "latitude", "longitude")]
     )
     for name in fields:
-        out[name] = out[name].transpose(
-            "time", *(["pressure_level"] if "pressure_level" in out[name].dims else []), "y", "x"
-        )
+        leading = ["time"] if "time" in out[name].dims else []
+        vertical_dims = ["pressure_level"] if "pressure_level" in out[name].dims else []
+        out[name] = out[name].transpose(*leading, *vertical_dims, "y", "x")
     return out
+
+
+def _bbox_slices(ds: xr.Dataset, bbox: Sequence[float]) -> dict[str, slice]:
+    """
+    Index ranges of a CDS file's own spatial dims that fall inside ``bbox``.
+
+    Parameters
+    ----------
+    ds : xarray.Dataset
+        A CDS file.
+    bbox : sequence of float
+        ``(x_min, x_max, y_min, y_max)`` in CARRA2 metres.
+
+    Returns
+    -------
+    dict
+        Spatial dim name to slice, inclusive of cells on the box's edges as
+        the ``sel`` in :func:`normalize` is.
+
+    Raises
+    ------
+    ValueError
+        If the box selects no cell.
+    """
+    lat, lon, y_dim, x_dim = _spatial_dims(ds)
+    x, y = projected_axes(ds[lat].values, ds[lon].values)
+    x_min, x_max, y_min, y_max = bbox
+    ix = slice(int(np.searchsorted(x, x_min, "left")), int(np.searchsorted(x, x_max, "right")))
+    iy = slice(int(np.searchsorted(y, y_min, "left")), int(np.searchsorted(y, y_max, "right")))
+    if ix.start >= ix.stop or iy.start >= iy.stop:
+        raise ValueError(f"bbox {bbox} selects no cells of the CARRA2 domain")
+    return {y_dim: iy, x_dim: ix}
+
+
+def clip_file(path: Path | str, fields: Sequence[str], bbox: Sequence[float], dest: Path | str) -> Path:
+    """
+    Cut ``bbox`` out of one CDS file into a normalized Zarr store on local disk.
+
+    The CDS files are deflated in chunks of a few dozen days by a few hundred
+    cells, and decompression is serialized behind the HDF5 library's lock. Read
+    lazily one 64-row band at a time, as :func:`write_store` would, every chunk
+    is inflated once per band it overlaps -- on a network share that ran at
+    40 MB/s. Here the file is read one block of its own time chunking at a
+    time, so every chunk the box touches is inflated once, and
+    :func:`clip_files` runs one process per file to get around the lock.
+
+    Parameters
+    ----------
+    path : Path or str
+        A CDS file.
+    fields : sequence of str
+        Keys of :data:`FIELDS` expected in it.
+    bbox : sequence of float
+        ``(x_min, x_max, y_min, y_max)`` in CARRA2 metres.
+    dest : Path or str
+        Store to create. It is written under a temporary name and renamed
+        when complete, so an existing ``dest`` is always whole.
+
+    Returns
+    -------
+    pathlib.Path
+        ``dest``.
+    """
+    dest = Path(dest)
+    if dest.exists():
+        return dest
+    partial = dest.with_name(dest.name + ".partial")
+    shutil.rmtree(partial, ignore_errors=True)
+    with xr.open_dataset(path, decode_timedelta=False) as ds:
+        window = _bbox_slices(ds, bbox)
+        vertical = _vertical_dim(ds)
+        time_dim = _time_dim(ds, set(window), vertical)
+        blocks: list[slice | None] = [None]
+        if time_dim is not None:
+            source = ds[_find(ds, fields[0])]
+            chunksizes = source.encoding.get("chunksizes")
+            step = int(chunksizes[source.dims.index(time_dim)]) if chunksizes else CLIP_TIME_BLOCK
+            blocks = [slice(t, t + step) for t in range(0, ds.sizes[time_dim], step)]
+        for block in blocks:
+            selection = dict(window)
+            if block is not None and time_dim is not None:
+                selection[time_dim] = block
+            part = normalize(ds.isel(selection).load(), fields)
+            for var in part.variables.values():
+                var.encoding = {}
+            if block is not None and block.start > 0:
+                part.to_zarr(partial, mode="a", append_dim="time", consolidated=False)
+                continue
+            encoding: dict[str, dict[str, Any]] = {}
+            for name in fields:
+                sizes = {**part[name].sizes, "y": 64}
+                encoding[name] = {
+                    "dtype": "float32",
+                    "chunks": tuple(min(sizes[d], part.sizes[d]) for d in part[name].dims),
+                }
+            if "time" in part.dims:
+                encoding["time"] = dict(TIME_ENCODING)
+            part.to_zarr(partial, mode="w", consolidated=False, encoding=encoding)
+    partial.rename(dest)
+    return dest
+
+
+def clip_files(
+    files: dict[str, list[Path]],
+    bbox: Sequence[float],
+    work_path: Path | str,
+    workers: int = DEFAULT_CLIP_WORKERS,
+) -> dict[str, list[Path]]:
+    """
+    Clip every downloaded file to ``bbox`` on local disk, several at a time.
+
+    Parameters
+    ----------
+    files : dict
+        Request name to per-year files, as :func:`download` returns.
+    bbox : sequence of float
+        ``(x_min, x_max, y_min, y_max)`` in CARRA2 metres.
+    work_path : Path or str
+        Directory for the clipped stores; one already there from an earlier
+        run with the same box is reused.
+    workers : int, optional
+        Concurrent processes.
+
+    Returns
+    -------
+    dict
+        Request name to the clipped stores, in the order of ``files``.
+    """
+    work_path = Path(work_path)
+    work_path.mkdir(parents=True, exist_ok=True)
+    jobs = {(name, path): work_path / f"{Path(path).stem}.zarr" for name, paths in files.items() for path in paths}
+    # Spawned, not forked: the parent already runs zarr's and dask's threads,
+    # and a fork of a threaded process can deadlock in the child.
+    with ProcessPoolExecutor(max_workers=workers, mp_context=multiprocessing.get_context("spawn")) as pool:
+        futures = [
+            pool.submit(clip_file, path, REQUEST_FIELDS[name], bbox, dest)
+            for (name, path), dest in jobs.items()
+            if not dest.exists()  # clipped by an earlier run
+        ]
+        for future in tqdm(as_completed(futures), total=len(futures), desc="Clipping", unit="file"):
+            future.result()
+    return {name: [jobs[(name, path)] for path in paths] for name, paths in files.items()}
+
+
+def _clip_path(work_path: Path | str, rgi_id: str, bbox: Sequence[float]) -> Path:
+    """
+    Name the directory of one outline's clipped files.
+
+    Parameters
+    ----------
+    work_path : Path or str
+        Local scratch directory.
+    rgi_id : str
+        RGI7 id.
+    bbox : sequence of float
+        The box the files are clipped to; a changed margin gets new files.
+
+    Returns
+    -------
+    pathlib.Path
+        ``<work_path>/clipped_<rgi_id>_<digest>``.
+    """
+    digest = hashlib.sha1(",".join(f"{v:.0f}" for v in bbox).encode()).hexdigest()[:8]
+    return Path(work_path) / f"clipped_{rgi_id}_{digest}"
 
 
 def add_time_bounds(ds: xr.Dataset) -> xr.Dataset:
@@ -611,7 +923,7 @@ def download(
     force_overwrite: bool = False,
 ) -> dict[str, list[Path]]:
     """
-    Fetch the three CDS requests.
+    Fetch the CDS requests :func:`build_requests` makes.
 
     Parameters
     ----------
@@ -634,11 +946,12 @@ def download(
     cache_path.mkdir(parents=True, exist_ok=True)
     files: dict[str, list[Path]] = {}
     for name, request in build_requests(years).items():
-        logger.info("CDS %s: %s %s", name, request["product_type"], request["variable"])
+        dataset = REQUEST_DATASETS.get(name, DATASET)
+        logger.info("CDS %s %s: %s %s", dataset, name, request["product_type"], request["variable"])
         files[name] = [
             Path(f)
             for f in carra_download_request(
-                DATASET,
+                dataset,
                 dict(request),
                 file_path=cache_path / f"{name}.nc",
                 max_workers=max_workers,
@@ -650,9 +963,180 @@ def download(
 
 REQUEST_FIELDS = {
     "temperature": ["air_temp"],
+    "temperature_extra": ["air_temp"],
+    "geopotential_extra": ["geopotential"],
     "snow": ["snow_depth"],
+    "surface_temperature": ["air_temp_2m"],
+    "snow_water_equivalent": ["snow_depth_water_equivalent"],
+    "snow_on_ice": ["snow_on_ice_total_depth"],
     "forecast": ["precipitation", "surface_net_solar_radiation", "surface_solar_radiation_downwards"],
+    "geopotential": ["geopotential"],
+    "orography": ["orography"],
 }
+
+
+def orography_to_static(ds: xr.Dataset) -> xr.Dataset:
+    """
+    Make ``orography`` a static 2-D field.
+
+    The orography is requested for a single analysis time, so it arrives
+    with a one-step time axis that the daily fields do not share; the step
+    is dropped and the field given CF surface-altitude attributes, as
+    :func:`pism_terra.glacier.climate.prepare_carra2` does.
+
+    Parameters
+    ----------
+    ds : xarray.Dataset
+        With ``orography`` on ``(time, y, x)`` in metres.
+
+    Returns
+    -------
+    xarray.Dataset
+        With ``orography`` on ``(y, x)`` and no time axis. Unchanged when
+        there is no ``orography``.
+    """
+    if "orography" not in ds:
+        return ds
+    orography = ds["orography"]
+    if "time" in orography.dims:
+        orography = orography.isel(time=0, drop=True)
+    orography.attrs = {"standard_name": "surface_altitude", "long_name": "surface altitude", "units": "m"}
+    ds = ds.drop_vars("orography")
+    if "time" in ds.coords and not any("time" in ds[v].dims for v in ds.data_vars):
+        ds = ds.drop_vars("time")
+    return ds.assign(orography=orography.transpose("y", "x"))
+
+
+def geopotential_to_elevation(ds: xr.Dataset) -> xr.Dataset:
+    """
+    Replace ``geopotential`` by the geometric height of each pressure level.
+
+    Divides by standard gravity, as :mod:`pism_terra.glacier.climate` does
+    with ERA5's ``z``; the dimensions are kept, so the height varies by day
+    and level.
+
+    Parameters
+    ----------
+    ds : xarray.Dataset
+        With ``geopotential`` in m^2 s^-2.
+
+    Returns
+    -------
+    xarray.Dataset
+        With ``geopotential_height`` in metres on the same dimensions and
+        ``geopotential`` gone. Unchanged when there is no ``geopotential``.
+    """
+    if "geopotential" not in ds:
+        return ds
+    height = ds["geopotential"] / STANDARD_GRAVITY
+    height.attrs = {
+        "standard_name": "geopotential_height",
+        "long_name": "height of the pressure level above sea level",
+        "units": "m",
+    }
+    return ds.drop_vars("geopotential").assign(geopotential_height=height)
+
+
+def _stack_levels(parts: list[xr.Dataset]) -> xr.Dataset:
+    """
+    Join parts of one profile that hold different pressure levels.
+
+    Parameters
+    ----------
+    parts : list of xarray.Dataset
+        Normalized parts with the same fields; a single part is returned as is.
+
+    Returns
+    -------
+    xarray.Dataset
+        One dataset on every level of the parts, bottom up.
+
+    Raises
+    ------
+    ValueError
+        If the parts have no pressure axis or share a level.
+    """
+    if len(parts) == 1:
+        return parts[0]
+    if any("pressure_level" not in part.dims for part in parts):
+        raise ValueError("only pressure-level parts of one field can be stacked")
+    stacked = xr.concat(
+        parts, dim="pressure_level", data_vars="minimal", coords="minimal", compat="override", join="exact"
+    )
+    if stacked.get_index("pressure_level").has_duplicates:
+        raise ValueError(f"pressure levels requested twice: {stacked['pressure_level'].values}")
+    stacked = stacked.sortby("pressure_level", ascending=False)
+    stacked["pressure_level"].attrs = dict(parts[0]["pressure_level"].attrs)
+    return stacked
+
+
+def outline_outside_domain(outline: gpd.GeoDataFrame) -> float:
+    """
+    Measure how much of an outline lies outside the CARRA2 domain.
+
+    Parameters
+    ----------
+    outline : geopandas.GeoDataFrame
+        Outline in any CRS.
+
+    Returns
+    -------
+    float
+        Fraction of the outline's area, 0 to 1, outside the domain's edge
+        (the outer edge of its outermost cells).
+    """
+    half = GRID_SPACING / 2
+    edge = GRID_ORIGIN + (GRID_SIZE - 1) * GRID_SPACING + half
+    domain = shapely.box(GRID_ORIGIN - half, GRID_ORIGIN - half, edge, edge)
+    shapes = outline.to_crs(CRS.from_proj4(CARRA2_PROJ)).geometry.make_valid()
+    area = float(shapes.area.sum())
+    if area == 0:
+        return 0.0
+    return float(1.0 - shapes.intersection(domain).area.sum() / area)
+
+
+def _on_common_grid(parts: dict[str, xr.Dataset]) -> dict[str, xr.Dataset]:
+    """
+    Cut every part to the grid cells all of them share.
+
+    CDS does not deliver every field on the same grid: the daily snow depth
+    has come on 2880 x 2880 cells, eleven rows and columns past the 2869 x
+    2869 of the others. Inside the domain they coincide, so where a clip
+    reaches the edge the extra cells are dropped rather than left to break
+    the merge.
+
+    Parameters
+    ----------
+    parts : dict of str to xarray.Dataset
+        Normalized parts on ``(…, y, x)``, by name.
+
+    Returns
+    -------
+    dict of str to xarray.Dataset
+        The parts on the shared ``y`` and ``x``.
+
+    Raises
+    ------
+    ValueError
+        If the parts share no cell.
+    """
+    x = functools.reduce(np.intersect1d, [part["x"].values for part in parts.values()])
+    y = functools.reduce(np.intersect1d, [part["y"].values for part in parts.values()])
+    if x.size == 0 or y.size == 0:
+        raise ValueError("the downloaded files share no grid cell")
+    common = {}
+    for name, part in parts.items():
+        if part.sizes["x"] != x.size or part.sizes["y"] != y.size:
+            logger.warning(
+                "%s: %d x %d cells cut to the %d x %d the other files share",
+                name,
+                part.sizes["y"],
+                part.sizes["x"],
+                y.size,
+                x.size,
+            )
+        common[name] = part.sel(x=x, y=y)
+    return common
 
 
 def assemble(files: dict[str, list[Path]], bbox: Sequence[float] | None = None) -> xr.Dataset:
@@ -662,22 +1146,51 @@ def assemble(files: dict[str, list[Path]], bbox: Sequence[float] | None = None) 
     Parameters
     ----------
     files : dict
-        Request name to per-year files, as :func:`download` returns.
+        Request name to per-year files, as :func:`download` returns, or the
+        clipped stores :func:`clip_files` made of them.
     bbox : sequence of float or None, optional
-        ``(x_min, x_max, y_min, y_max)`` in CARRA2 metres to keep.
+        ``(x_min, x_max, y_min, y_max)`` in CARRA2 metres to keep. Clipped
+        stores are already cut to it.
 
     Returns
     -------
     xarray.Dataset
         Every field, with time bounds and the CARRA2 CRS attached.
     """
-    parts = []
+
+    def open_part(path: Path, fields: Sequence[str]) -> xr.Dataset:
+        """
+        Open one part in the store's layout.
+
+        Parameters
+        ----------
+        path : Path
+            A CDS file, or a store :func:`clip_file` made of one.
+        fields : sequence of str
+            Keys of :data:`FIELDS` in it.
+
+        Returns
+        -------
+        xarray.Dataset
+            The part, normalized and cut to ``bbox``.
+        """
+        if Path(path).suffix == ".zarr":
+            return xr.open_zarr(path, consolidated=False)
+        return normalize(xr.open_dataset(path, chunks={}), fields, bbox)
+
+    parts = {}
     for name, paths in files.items():
-        yearly = [normalize(xr.open_dataset(p, chunks={}), REQUEST_FIELDS[name], bbox) for p in sorted(paths)]
-        parts.append(
-            xr.concat(yearly, dim="time", data_vars="minimal", coords="minimal", compat="override", join="exact")
-        )
-    ds = xr.merge(parts, join="exact", compat="override")
+        yearly = [open_part(p, REQUEST_FIELDS[name]) for p in sorted(paths)]
+        part = xr.concat(yearly, dim="time", data_vars="minimal", coords="minimal", compat="override", join="exact")
+        # The orography has one time step of its own; make it static before
+        # the merge insists every part share the daily axis.
+        parts[name] = orography_to_static(geopotential_to_elevation(part))
+    # Requests that deliver the same fields on different pressure levels (see
+    # LEVEL_REQUESTS) are stacked into one profile before the merge.
+    groups: dict[tuple[str, ...], list[xr.Dataset]] = {}
+    for name, part in _on_common_grid(parts).items():
+        groups.setdefault(tuple(REQUEST_FIELDS[name]), []).append(part)
+    ds = xr.merge([_stack_levels(group) for group in groups.values()], join="exact", compat="override")
     ds = add_time_bounds(ds)
     # rioxarray records the grid mapping in each variable's *encoding*, and
     # xarray writes that out as the CF ``grid_mapping`` attribute; setting the
@@ -691,14 +1204,16 @@ def assemble(files: dict[str, list[Path]], bbox: Sequence[float] | None = None) 
 
 def write_store(ds: xr.Dataset, store: Path | str) -> Path:
     """
-    Write the dataset as a consolidated Zarr store.
+    Write the dataset as a consolidated Zarr store, one band of rows at a time.
 
     Parameters
     ----------
     ds : xarray.Dataset
         Assembled dataset.
     store : Path or str
-        Store path; replaced if present.
+        Store path; replaced if present. The store is written under a
+        temporary name and renamed when complete: :func:`run` takes an
+        existing store as done, and a run killed half way left one behind.
 
     Returns
     -------
@@ -706,13 +1221,18 @@ def write_store(ds: xr.Dataset, store: Path | str) -> Path:
         The store.
     """
     store = Path(store)
+    partial = store.with_name(store.name + ".partial")
     chunks = {k: v for k, v in ZARR_CHUNKS.items() if k in ds.dims}
     ds = ds.chunk(chunks)
     encoding: dict[str, dict[str, Any]] = {"time": dict(TIME_ENCODING), "time_bounds": dict(TIME_ENCODING)}
-    for name in ds.data_vars:
-        ds[name].encoding.pop("chunks", None)
-        ds[name].encoding.pop("preferred_chunks", None)
-    ds.to_zarr(store, mode="w", consolidated=True, encoding=encoding)
+    # Coordinates too: the 2-D latitude/longitude of a clipped part come with
+    # the chunking zarr picked for them, which the store's does not match.
+    for var in ds.variables.values():
+        var.encoding.pop("chunks", None)
+        var.encoding.pop("preferred_chunks", None)
+    write_zarr_in_bands(ds, partial, encoding=encoding, dim="y", band_size=ds.chunksizes["y"][0])
+    shutil.rmtree(store, ignore_errors=True)
+    partial.rename(store)
     logger.info("Wrote %s", store)
     return store
 
@@ -727,6 +1247,9 @@ def run(
     margin_km: float = DEFAULT_MARGIN_KM,
     max_workers: int = 4,
     force_overwrite: bool = False,
+    skip_existing: bool = False,
+    work_path: Path | str | None = None,
+    clip_workers: int = DEFAULT_CLIP_WORKERS,
 ) -> Path:
     """
     Download and write the daily CARRA2 store for one glacier.
@@ -747,6 +1270,20 @@ def run(
         Concurrent CDS requests.
     force_overwrite : bool, optional
         Re-download and rewrite.
+    skip_existing : bool, optional
+        Rewrite an existing store, but skip the downloads already in the
+        cache: only requests and years missing from it go to CDS. This is how
+        a store picks up fields added to :data:`FIELDS` after it was written.
+        Without it (and without ``force_overwrite``) an existing store is
+        returned as is.
+    work_path : Path or str or None, optional
+        Scratch directory on a fast local disk. When given, every file is
+        first clipped to the outline's box there (see :func:`clip_files`) and
+        the store is built from the clipped files, which are removed once it
+        is written. When None, the store is built from the downloads
+        directly, which is much slower when they sit on a network share.
+    clip_workers : int, optional
+        Concurrent processes for the clipping.
 
     Returns
     -------
@@ -756,15 +1293,17 @@ def run(
     Raises
     ------
     ValueError
-        If the years are out of range or reversed.
+        If the years are out of range or reversed, or the outline lies
+        entirely outside the CARRA2 domain.
     """
     if not FIRST_YEAR <= start <= end <= LAST_YEAR:
         raise ValueError(f"years must satisfy {FIRST_YEAR} <= start <= end <= {LAST_YEAR}, got {start}..{end}")
     output_path = Path(output_path)
     output_path.mkdir(parents=True, exist_ok=True)
     store = output_path / f"carra2_daily_{rgi_id}.zarr"
-    if store.exists() and not force_overwrite:
+    if store.exists() and not (force_overwrite or skip_existing):
         logger.info("Using existing %s", store)
+        print(f"{store} exists; pass --skip-existing to rebuild it from the cached downloads.", flush=True)
         return store
 
     # INFO goes to the log file only (see setup_logging), and nothing else is
@@ -777,22 +1316,42 @@ def run(
     else:
         print(f"Fetching the RGI7 region archive for {rgi_id} from NSIDC...", flush=True)
     outline = load_outline(rgi_id, rgi_file, cache_path=output_path)
+    outside = outline_outside_domain(outline)
+    if outside > 0.999:
+        raise ValueError(f"{rgi_id} lies outside the CARRA2 domain")
+    if outside > 0:
+        message = (
+            f"WARNING: {100 * outside:.1f}% of the {rgi_id} outline's area lies outside the CARRA2 domain; "
+            "the store covers only the part inside."
+        )
+        logger.warning(message)
+        print(message, flush=True)
     area = area_from_outline(outline, margin_km)
     bbox = bbox_from_outline(outline, margin_km)
     logger.info("%s: area N %.2f W %.2f S %.2f E %.2f, years %d-%d", rgi_id, *area, start, end)
     print(f"Area N {area[0]} W {area[1]} S {area[2]} E {area[3]}, years {start}-{end}", flush=True)
     print(
-        "Submitting 3 CDS requests (temperature on pressure levels, snow depth, precipitation + radiation).", flush=True
+        f"Submitting {len(build_requests([start]))} CDS requests (temperature and geopotential on "
+        f"{len(PRESSURE_LEVELS)} pressure levels, two requests each; 2 m temperature; snow depth; "
+        "snow depth water equivalent; snow-on-ice total depth; precipitation + radiation; and one analysis of the orography).",
+        flush=True,
     )
     print(
-        "CDS returns the whole pan-Arctic domain (~0.8 GB per year across the three); the files are cached", flush=True
+        "CDS returns the whole pan-Arctic domain (about 100 GB per year across the daily requests); the files are "
+        "cached",
+        flush=True,
     )
     print(
         f"under {output_path / 'cds'} and shared by every glacier. The queue can take hours -- the bars track it.",
         flush=True,
     )
     files = download(range(start, end + 1), output_path / "cds", max_workers, force_overwrite)
-    print("Clipping to the outline and assembling the store...", flush=True)
+    clip_path = None
+    if work_path is not None:
+        clip_path = _clip_path(work_path, rgi_id, bbox)
+        print(f"Clipping the downloads to the outline under {clip_path}...", flush=True)
+        files = clip_files(files, bbox, clip_path, clip_workers)
+    print("Assembling the store...", flush=True)
     ds = assemble(files, bbox)
     ds.attrs.update(
         {
@@ -804,7 +1363,10 @@ def run(
             "Conventions": "CF-1.8",
         }
     )
-    return write_store(ds, store)
+    write_store(ds, store)
+    if clip_path is not None:
+        shutil.rmtree(clip_path)
+    return store
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -832,8 +1394,26 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--start", type=int, default=FIRST_YEAR, help="First year.")
     parser.add_argument("--end", type=int, default=LAST_YEAR, help="Last year (inclusive).")
     parser.add_argument("--margin-km", type=float, default=DEFAULT_MARGIN_KM, help="Margin around the outline.")
-    parser.add_argument("--max-workers", type=int, default=4, help="Concurrent CDS requests.")
-    parser.add_argument("--force-overwrite", action="store_true", help="Re-download and rewrite.")
+    add_ntasks_argument(
+        parser, default=4, help_text="Concurrent CDS requests.", dest="max_workers", deprecated=("--max-workers",)
+    )
+    parser.add_argument("--force-overwrite", action="store_true", help="Re-download everything and rewrite the store.")
+    parser.add_argument(
+        "--skip-existing",
+        action="store_true",
+        help="Rewrite an existing store, but skip the downloads already cached; only missing requests (e.g. newly "
+        "added fields) go to CDS. Without this or --force-overwrite an existing store is left as is.",
+    )
+    parser.add_argument(
+        "--work-path",
+        type=Path,
+        default=None,
+        help="Scratch directory on a fast local disk to clip the downloads into before building the store; "
+        "much faster when --output-path is a network share. Needs roughly 10 GB per year for an S4F-sized outline.",
+    )
+    parser.add_argument(
+        "--clip-workers", type=int, default=DEFAULT_CLIP_WORKERS, help="Concurrent processes for the clipping."
+    )
     parser.add_argument("RGI_ID", help="RGI7 id, e.g. RGI2000-v7.0-C-01-12784.")
     args = parser.parse_args(list(argv) if argv is not None else None)
 
@@ -848,6 +1428,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         margin_km=args.margin_km,
         max_workers=args.max_workers,
         force_overwrite=args.force_overwrite,
+        skip_existing=args.skip_existing,
+        work_path=args.work_path,
+        clip_workers=args.clip_workers,
     )
     print(store)
     return 0

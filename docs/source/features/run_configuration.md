@@ -2,7 +2,7 @@
 
 Runs are described entirely by two artefacts:
 
-1. A **TOML config** (e.g. `pism_terra/config/rgi_init_maffezzoli.toml`),
+1. A **TOML config** (e.g. `pism_terra/config/docs_rgi_init_maffezzoli.toml`),
    validated by the Pydantic models in {py:mod}`pism_terra.config`.
 2. A **Jinja2 template** (e.g. `pism_terra/templates/debug.j2`) that the run
    generator renders into a shell script.
@@ -32,20 +32,27 @@ its `[campaign]` section:
 climate = "carra2"
 init_climate = "carra2-monthly-mean"
 init_surface_model = "debm_enhanced_forcing"
+init_spatial_times = 10
 init_start = "0001-01-01"
 init_end = "0051-01-01"
 ```
 
-The generated script then holds two PISM calls. The first bootstraps and runs
-over `init_start`..`init_end`; the second restarts from its state file — it no
-longer sets `input.bootstrap` — and runs the `[time]` span. Init products are
+The generated script then holds two PISM calls. The first bootstraps from the
+boot file and runs over `init_start`..`init_end` on a 365-day calendar counted
+from year 1. The second runs the `[time]` span on the config's calendar. A
+restart would take the time axis of the file it reads, so instead it bootstraps
+from the init leg's state file, which carries over the spun-up geometry, and
+regrids the rest of the spun-up state from the same file: `input.regrid.vars`
+from `['input']` if the config sets it, otherwise
+`litho_temp,enthalpy,age,tillwat`, plus the debris state when the debris model
+is on. Init products are
 named for the init span (`state_g500m_<rgi_id>_id_0_0001-01-01_0051-01-01.nc`),
 so they never collide with the main leg's.
 
 `init_climate` is optional and applies to the init leg alone: it names a second
 {data}`pism_terra.glacier.stage.CLIMATE` key, staged alongside the main forcing
-and substituted into `atmosphere.given.file`, `surface.debm_simple.std_dev.file`,
-`surface.debm_simple.albedo_input.file` and `surface.pdd.std_dev.file`. A
+and substituted into `atmosphere.given.file`, `atmosphere.elevation_change.file`
+and `surface.debm_simple.albedo_input.file`. A
 monthly climatology is the usual choice: PISM cycles it, so the spin-up is not
 pinned to a particular stretch of the historical record and its length is free.
 Omit `init_climate` to spin up on the same forcing as the main leg.
@@ -59,9 +66,20 @@ already resolved is carried over rather than reset; everything else comes from
 the named table. An unknown name fails at render time, listing what the config
 offers.
 
+`init_spatial_times` sets `output.spatial.times` of the init leg alone, so a
+spin-up need not write the monthly fields the run of interest does. It takes
+what PISM takes: a number is an interval in model years (`10` is every ten
+years), or a keyword such as `"yearly"`. Omit it and the init leg writes as
+often as the main leg.
+
 Without `init_start`/`init_end` the run bootstraps directly, exactly as before.
 The mechanism mirrors the ISMIP7 Greenland runner, which uses the same two
 campaign keys.
+
+`--init-start` and `--init-end` override the two keys from the command line, in
+the glacier and the ISMIP7 run generators alike, the way `--start` and `--end`
+override `[time]`. Either may be given alone, the other then coming from the
+config; given both, they add an init leg to a config that has none.
 
 ## Regridding from a spin-up state
 
