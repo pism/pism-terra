@@ -26,6 +26,8 @@ products, and covers:
   protocol's parameter table, and falling back to a UQ draw.
 - leaving a member on the submission grid alone while regridding a 900 m one
   conservatively, and that the conservative step preserves the integral.
+- regridding a full-size, dask-backed 1 km field onto the 5 km Smith grid
+  without the corruption concurrent BLAS calls once put into it.
 - error statistics over the cells both sides cover, holes excluded.
 - an end-to-end run that rejects the biased member and joins the two
   products into one posterior.
@@ -36,6 +38,8 @@ from __future__ import annotations
 from pathlib import Path
 
 import cftime
+import dask
+import dask.array
 import numpy as np
 import pandas as pd
 import pytest
@@ -305,6 +309,44 @@ def test_to_observed_grid_conserves_the_integral(case):
     # 400 m short of the 1 km extent, and those edge cells come back empty.
     covered = coarse["dh"].notnull()
     assert float(coarse["dh"].where(covered).mean()) == pytest.approx(float(fine["dh"].mean()), rel=0.02)
+
+
+def test_to_observed_grid_is_exact_for_a_dask_backed_field():
+    """
+    Regrid a constant, dask-backed 1 km field onto the 5 km Smith grid exactly.
+
+    A conservative regrid is a weighted mean, so a field of ones must come
+    back as ones wherever the target lies inside the source -- here,
+    everywhere. Left to dask's threaded scheduler it did not: the regridder's
+    two ``numpy.einsum`` tasks ran side by side, their BLAS products
+    corrupted one another under OpenBLAS 0.3.33 (OpenMP), and the result held
+    values from 0 into the thousands and NaN, differently on every run. That
+    only shows on grids large enough for BLAS to go multithreaded, hence the
+    real sizes.
+    """
+    x = np.arange(-720000.0, 960000.0 + 1.0, 1000.0)
+    y = np.arange(-3450000.0, -570000.0 + 1.0, 1000.0)
+    members = ["C011", "C012"]
+    ones = dask.array.ones((len(members), 1, y.size, x.size), dtype="float32", chunks=(1, 1, -1, -1))
+    sim = xr.Dataset(
+        {"dh": ((MEMBER_DIM, "time", "y", "x"), ones)},
+        coords={MEMBER_DIM: members, "time": [cftime.DatetimeGregorian(2019, 1, 1)], "y": y, "x": x},
+    )
+    # The 5 km Smith grid: ``y`` descending, all of it inside the model domain.
+    obs = xr.Dataset(coords={"y": -678940.112 - 5000.0 * np.arange(513), "x": -623802.877 + 5000.0 * np.arange(289)})
+
+    result = to_observed_grid(sim, obs)
+
+    assert dict(result.sizes) == {MEMBER_DIM: 2, "time": 1, "y": 513, "x": 289}
+    assert result["dh"].dims == sim["dh"].dims
+    assert list(result[MEMBER_DIM].values) == members
+    np.testing.assert_array_equal(result["y"].values, obs["y"].values)
+    np.testing.assert_array_equal(result["x"].values, obs["x"].values)
+    # Nothing is left for a scheduler to run concurrently later.
+    assert not dask.is_dask_collection(result)
+    values = result["dh"].values
+    assert not np.isnan(values).any()
+    np.testing.assert_array_equal(values, 1.0)
 
 
 def test_error_stats_excludes_the_observation_holes(case):

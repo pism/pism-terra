@@ -269,6 +269,10 @@ def to_observed_grid(ds: xr.Dataset, obs: xr.Dataset) -> xr.Dataset:
     Otherwise the field is regridded conservatively, so its integral survives
     the change of support.
 
+    The regridding is eager: every member and step is loaded and regridded
+    in turn, so what comes back is in memory, on the observed grid. Hand it
+    only the steps that are needed.
+
     Parameters
     ----------
     ds : xarray.Dataset
@@ -279,7 +283,7 @@ def to_observed_grid(ds: xr.Dataset, obs: xr.Dataset) -> xr.Dataset:
     Returns
     -------
     xarray.Dataset
-        ``ds`` on the observed grid.
+        ``ds`` on the observed grid; in memory when it was regridded.
     """
     if same_grid(ds, obs):
         logger.info("Ensemble is already on the observed grid; not regridding")
@@ -294,20 +298,45 @@ def to_observed_grid(ds: xr.Dataset, obs: xr.Dataset) -> xr.Dataset:
     # Only the target's grid matters, so hand the regridder bare coordinates
     # rather than the observations and their data.
     target = xr.Dataset(coords={"y": obs["y"], "x": obs["x"]}).reset_coords(drop=True)
-    # One chunk per member and step: the regridder applies its weights with
-    # an einsum, and the many small on-disk chunks a member file opens with
-    # make it fan every chunk out further (dask's "increasing number of
-    # chunks" warning) and run tens of times slower. A 900 m Greenland
-    # field is 25 MB per step, so whole steps are cheap.
-    ds = ds.chunk({dim: -1 for dim in ("y", "x") if dim in ds.dims})
-    # Where the observed grid reaches beyond the model domain the regridder
-    # divides by a total weight of zero, and those cells come out NaN, which
-    # is right: nothing is compared there. numpy reports the division every
-    # time the lazy result is evaluated, so the report is switched off for
-    # that message; the graph runs later, hence a lasting filter rather
-    # than a scoped one.
-    warnings.filterwarnings("ignore", message=".*encountered in divide", category=RuntimeWarning)
-    return ds.regrid.conservative(target)
+    # One field at a time, in memory, and never as a dask graph. The
+    # regridder applies its weights with ``numpy.einsum``, which ends in BLAS
+    # matrix products, and on a dask-backed field it does so twice over --
+    # once for the data, once for the fraction of valid cells -- as two tasks
+    # the threaded scheduler runs side by side. The OpenMP build of OpenBLAS
+    # 0.3.33, as conda-forge shipped it for macOS, does not survive that
+    # (0.3.34 does): products running concurrently in different threads
+    # corrupt one another, and a field of ones comes back holding anything
+    # from 0 to 1e5 and beyond, differently on every run, with nothing
+    # raised. Loaded fields are regridded in the calling thread, one after
+    # the other, which is exact whatever the BLAS. A 1 km Greenland field is
+    # 19 MB, so that is also cheap.
+    outer = [str(dim) for dim in ds.dims if dim not in ("y", "x")]
+    shape = tuple(ds.sizes[dim] for dim in outer)
+    fields: list = []
+    for index in progress_bar(list(np.ndindex(*shape)), desc="Regridding", unit="field"):
+        field = ds.isel({dim: [i] for dim, i in zip(outer, index)}).compute()
+        # Where the observed grid reaches beyond the model domain the
+        # regridder divides zero by a total weight of zero, and those cells
+        # come out NaN, which is right: nothing is compared there. Only that
+        # 0/0 is silenced; a non-zero sum over a zero weight ("divide by
+        # zero") cannot happen in a sound regrid and is left to be reported.
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message="invalid value encountered in divide", category=RuntimeWarning)
+            fields.append(field.regrid.conservative(target))
+    if not outer:
+        return fields[0]
+    # The fields are in C order over the outer dimensions; nest them to match.
+    for size in reversed(shape[1:]):
+        fields = [fields[i : i + size] for i in range(0, len(fields), size)]
+    return xr.combine_nested(
+        fields,
+        concat_dim=outer,
+        data_vars="minimal",
+        coords="minimal",
+        compat="override",
+        join="override",
+        combine_attrs="override",
+    )
 
 
 def load_observations(
@@ -547,8 +576,9 @@ def align_to_observations(
         If no observed record has a model step near it, which would
         otherwise be reported as statistics over nothing.
     """
-    sim = to_observed_grid(sim, obs)
+    # Steps first: regridding is eager, so only the matched ones are read.
     sim = match_records(sim, obs, tolerance_days)
+    sim = to_observed_grid(sim, obs)
     sim, obs = xr.align(sim, obs, join="inner")
     if sim.sizes.get("time", 0) == 0:
         raise ValueError("the ensemble and the observations share no time step")
