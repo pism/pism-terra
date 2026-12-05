@@ -301,7 +301,7 @@ def _open_member(path: str, chunks: dict[str, int] | None, **kwargs: Any) -> xr.
     # Decode to datetime64[s]: nanoseconds end in 2262, and a run past that
     # would come back as cftime while the rest of the ensemble stays
     # datetime64, which leaves one time axis of two incomparable types.
-    kwargs.setdefault("decode_times", xr.coders.CFDatetimeCoder(time_unit="s"))
+    kwargs.setdefault("decode_times", xr.coders.CFDatetimeCoder(time_unit="s"))  # pylint: disable=no-member
     ds = xr.open_dataset(
         path,
         chunks=DEFAULT_CHUNKS if chunks is None else chunks,
@@ -623,7 +623,7 @@ def basin_block(block: np.ndarray, cells: np.ndarray, bounds: np.ndarray, cell_a
     for i, (start, stop) in enumerate(zip(bounds[:-1], bounds[1:])):
         values = flat[..., cells[start:stop]]
         valid = ~np.isnan(values)
-        total = np.sum(values, axis=-1, dtype=np.float64, where=valid) * cell_area
+        total = np.nansum(values, axis=-1, dtype=np.float64) * cell_area
         out[..., i] = np.where(valid.any(axis=-1), total, np.nan)
     return out
 
