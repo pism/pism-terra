@@ -61,3 +61,20 @@ Method notes:
 - **shards** — serial time-slab writes per basin, then concat + streamed
   final write. Slowest, but memory and file handles are strictly bounded;
   the fallback if the distributed netcdf write misbehaves on a cluster.
+
+## `icechunk/`
+
+A test of [Icechunk](https://icechunk.io/) as a store for the CARRA2 forcing,
+written up in `docs/source/developer/icechunk.md`.
+
+- `build_carra2_monthly.py` builds a repository of monthly CARRA2 fields from
+  the yearly CDS NetCDF files.
+- `make_zarr_twin.py` writes the same data as a plain Zarr store with identical
+  chunks.
+- `bench_read.py` times the same reads from both on S3.
+
+```bash
+python benchmarks/icechunk/bench_read.py
+```
+
+They need `icechunk` and `obstore`, which are in `environment-dev.yml` only.
