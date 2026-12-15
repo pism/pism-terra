@@ -55,6 +55,7 @@ from tqdm import tqdm
 from pism_terra.aws import s3_to_local
 from pism_terra.domain import create_domain
 from pism_terra.download import carra_download_request, download_hirham, unzip_files
+from pism_terra.glacier.climate import check_carra2_steps
 from pism_terra.grids import load_grid
 from pism_terra.raster import add_time_bounds, create_ds
 from pism_terra.vector import dissolve
@@ -289,6 +290,9 @@ def process_carra2(
     batches_to_run = [b for b in batches if (not check_xr_lazy(b[3])) or force_overwrite]
     if batches_to_run:
         logger.info("CDO: processing %d year batches (setgrid + monmean)...", len(batches_to_run))
+        for yr, pr_f, tas_f, _ in batches_to_run:
+            check_carra2_steps(pr_f, yr, "precipitation")
+            check_carra2_steps(tas_f, yr, "2 m temperature", "daily")
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
             futures = {executor.submit(_process_carra2_batch, b): b for b in batches_to_run}
             for future in tqdm(cf_as_completed(futures), total=len(futures), desc="Processing CARRA2 batches"):

@@ -37,6 +37,7 @@ from pism_terra.glacier.climate import (
     CARRA2_CLIMATOLOGY_YEARS,
     _carra2_fill_years_and_bounds,
     _promote_grid_mapping,
+    check_carra2_steps,
     files_by_year,
     has_variables,
     open_carra2_zarr,
@@ -612,3 +613,42 @@ def test_a_domain_outside_carra2_is_refused(tmp_path):
     with xr.open_dataset(_grid_file(tmp_path, CRS("EPSG:32634").to_wkt())) as grid:
         with pytest.raises(ValueError, match="outside the CARRA2 domain"):
             climate.carra2_cutout(far, grid)
+
+
+@pytest.mark.parametrize(
+    "year, frequency, steps, complete",
+    [
+        (1998, "monthly", 12, True),
+        (1998, "monthly", 11, False),
+        (1992, "daily", 366, True),
+        (1992, "daily", 365, False),
+        (1993, "daily", 365, True),
+    ],
+)
+def test_a_yearly_download_has_to_be_whole(tmp_path, year, frequency, steps, complete):
+    """
+    Refuse a yearly file that is short of a month or a day.
+
+    The files are restamped from January on, so a file without its February
+    would put March under February and so on to the end of the year.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Pytest-provided scratch directory.
+    year : int
+        Year of the file.
+    frequency : str
+        Time step of the product.
+    steps : int
+        Steps in the file.
+    complete : bool
+        Whether that is the whole year.
+    """
+    file = tmp_path / f"pr_{year}.nc"
+    xr.Dataset({"tp": ("time", np.zeros(steps))}, {"time": np.arange(steps)}).to_netcdf(file)
+    if complete:
+        check_carra2_steps(file, year, "precipitation", frequency)
+    else:
+        with pytest.raises(RuntimeError, match=f"has {steps} {frequency} steps for {year}"):
+            check_carra2_steps(file, year, "precipitation", frequency)

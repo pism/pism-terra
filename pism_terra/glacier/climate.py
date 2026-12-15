@@ -25,6 +25,7 @@ Prepare Climate.
 
 from __future__ import annotations
 
+import calendar
 import gc
 import logging
 import os
@@ -441,6 +442,40 @@ def files_by_year(files: Iterable[Path | str], years: Iterable[int], what: str) 
     return {int(year): found[int(year)] for year in years}
 
 
+def check_carra2_steps(file: Path | str, year: int | str, what: str, frequency: str = "monthly") -> None:
+    """
+    Insist that a yearly CARRA2 download holds every month, or day, of its year.
+
+    The time axis of the downloads is replaced by one that counts from the
+    start of the year, so a missing month would silently put every later month
+    under the wrong date.
+
+    Parameters
+    ----------
+    file : pathlib.Path or str
+        Download of one year.
+    year : int or str
+        The year.
+    what : str
+        Name of the product, for the error message.
+    frequency : {"monthly", "daily"}, optional
+        Time step of the product.
+
+    Raises
+    ------
+    RuntimeError
+        If the number of time steps is not that of the whole year.
+    """
+    expected = 12 if frequency == "monthly" else 366 if calendar.isleap(int(year)) else 365
+    with xr.open_dataset(file, decode_times=False) as ds:
+        steps = next((ds.sizes[dim] for dim in ("time", "valid_time") if dim in ds.sizes), 1)
+    if steps != expected:
+        raise RuntimeError(
+            f"CARRA2 {what}: {file} has {steps} {frequency} steps for {year} instead of {expected}. "
+            "Delete it and run this again to download it anew."
+        )
+
+
 def prepare_carra2(
     path: str | Path,
     years: list[int] | Iterable[int] = range(1986, 2026),
@@ -831,6 +866,11 @@ def prepare_carra2(
             "CDO: processing %d year batches (setgrid + monmean)...",
             len(batches_to_run),
         )
+        for yr, pr_f, snow_f, tas_f, rad_f, _ in batches_to_run:
+            check_carra2_steps(pr_f, yr, "precipitation")
+            check_carra2_steps(snow_f, yr, "snowfall")
+            check_carra2_steps(tas_f, yr, "2 m temperature", "daily")
+            check_carra2_steps(rad_f, yr, "radiation")
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
             futures = {executor.submit(_process_carra2_batch, b): b for b in batches_to_run}
             for future in tqdm(
