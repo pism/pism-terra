@@ -33,13 +33,16 @@ experiment directory rather than a single combined file. A run with
 ``output.ISMIP = "no"`` writes one flat spatial file instead, and that is
 accepted directly.
 
-Two modes, and either lines up with the observations. Giving ``--end``
-produces the single 2003-2019 interval the Smith product is: one record.
-Omitting it produces change since ``--start`` at every model step; the
-comparison aligns on time, so it takes the 2019 record out of that series
-and the rest is there for diagnostics. Both need the run to have a step at
-the observed date -- a historical run stopping in 2014 overlaps Smith
-nowhere, and the comparison says so rather than inventing an interval.
+Two modes, and either lines up with the observations. The default is the
+single interval the Smith product is, ``--start`` to ``--end`` (2003-2019):
+one record, as ``pism-glacier-postprocess-dh`` writes one for Hugonnet's
+2000-2020. That is all the comparison uses, and it is a file of one step
+rather than one of every step of the run. ``--cumulative`` writes the change
+since ``--start`` at every model step instead; the comparison aligns on
+time, so it takes the 2019 record out of that series and the rest is there
+for diagnostics. Both need the run to have a step at the observed date -- a
+historical run stopping in 2014 overlaps Smith nowhere, and the tool says so
+rather than inventing an interval.
 """
 
 from __future__ import annotations
@@ -75,6 +78,11 @@ DEFAULT_VARIABLES = ("lithk",)
 #: deliberately not imported -- that module pulls in cdo, s3fs and geopandas,
 #: which is a lot to load for one string.
 DEFAULT_START = "2003-01-01"
+
+#: End of the observed record, kept in step with ``DH_SMITH_END`` the same
+#: way. With the start it makes the default output the one interval the
+#: observations cover.
+DEFAULT_END = "2019-01-01"
 
 
 def compute_cumulative_dh(ds: xr.Dataset, start: str, variables: Sequence[str] | None = None) -> xr.Dataset:
@@ -300,11 +308,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="ISO date the interval starts at; the nearest model step is used.",
         default=DEFAULT_START,
     )
-    parser.add_argument(
+    # Exclusive: a series has no end to give, and saying both is a mistake
+    # worth reporting rather than resolving silently.
+    span = parser.add_mutually_exclusive_group()
+    span.add_argument(
         "--end",
-        help="ISO date the interval ends at, for a single record. Omit for the cumulative series from "
-        "--start at every model step; the observed record aligns with either.",
-        default=None,
+        help="ISO date the interval ends at; the nearest model step is used. The output is the one record "
+        "end minus start, which is what the observed dH/dt is compared with.",
+        default=DEFAULT_END,
+    )
+    span.add_argument(
+        "--cumulative",
+        help="Write the change since --start at every model step instead of the single interval, for "
+        "diagnostics; the comparison picks the observed date out of the series.",
+        action="store_true",
+        default=False,
     )
     parser.add_argument(
         "--variables",
@@ -324,7 +342,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.SOURCE[0],
         output_dir,
         args.start,
-        end=args.end,
+        end=None if args.cumulative else args.end,
         variables=[v.strip() for v in args.variables.split(",") if v.strip()],
         crs=args.crs,
     )

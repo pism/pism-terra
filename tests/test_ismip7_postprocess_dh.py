@@ -34,6 +34,7 @@ import pytest
 import xarray as xr
 
 from pism_terra.ismip7.greenland.postprocess_dh import (
+    DEFAULT_END,
     DEFAULT_START,
     DEFAULT_VARIABLES,
     compute_cumulative_dh,
@@ -225,6 +226,42 @@ def test_start_defaults_to_the_observed_record(tmp_path: Path):
     with xr.open_dataset(written[0]) as ds:
         lower = ds["time_bnds"].values[0][0].astype("datetime64[ns]")
         assert lower == np.datetime64(DEFAULT_START), "the default start must reach the output"
+
+
+def test_default_is_the_one_interval_the_observations_cover(tmp_path: Path):
+    """
+    Write a single record, start to end of the observed product, unless told otherwise.
+
+    The comparison needs the 2003-2019 difference and nothing else, as the
+    glacier tool writes the one 2000-2020 difference for Hugonnet. A monthly
+    run would otherwise produce a file of every step since 2003.
+    ``--cumulative`` asks for that series, and cannot be combined with an end.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Pytest temporary directory.
+    """
+    assert DEFAULT_END == "2019-01-01"
+
+    experiment = tmp_path / "C011"
+    experiment.mkdir()
+    # Yearly steps 2000..2024, thinning two metres a year.
+    _spatial(n_time=25, thinning=-2.0).to_netcdf(experiment / f"lithk_{STEM}.nc")
+
+    assert main([str(experiment), str(tmp_path / "one")]) == 0
+    with xr.open_dataset(sorted((tmp_path / "one").glob("*.nc"))[0]) as ds:
+        assert ds.sizes["time"] == 1
+        bounds = ds["time_bnds"].values[0].astype("datetime64[ns]")
+        np.testing.assert_array_equal(bounds, np.array([DEFAULT_START, DEFAULT_END], dtype="datetime64[ns]"))
+        np.testing.assert_allclose(ds["lithk"].values.ravel(), -32.0)  # 16 years at -2 m/yr
+
+    assert main(["--cumulative", str(experiment), str(tmp_path / "many")]) == 0
+    with xr.open_dataset(sorted((tmp_path / "many").glob("*.nc"))[0]) as ds:
+        assert ds.sizes["time"] == 22  # every step from 2003 on
+
+    with pytest.raises(SystemExit):
+        main(["--cumulative", "--end", "2019-01-01", str(experiment), str(tmp_path / "both")])
 
 
 def test_cumulative_keeps_the_time_units_for_the_bounds(tmp_path: Path):
