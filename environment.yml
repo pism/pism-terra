@@ -23,6 +23,7 @@ dependencies:
   - ecmwf-datastores-client
   - geocube
   - geopandas
+  - icechunk
   - h5netcdf
   - jinja2
   - joblib
