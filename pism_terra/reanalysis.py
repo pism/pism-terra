@@ -56,6 +56,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 import xarray as xr
+from tqdm.auto import tqdm
 
 from pism_terra.download import _cds_year_cache_path
 
@@ -944,7 +945,7 @@ class Store:
             attributes=attrs,
         )
 
-    def write(self, name: str, da: xr.DataArray, dates: pd.DatetimeIndex) -> None:
+    def write(self, name: str, da: xr.DataArray, dates: pd.DatetimeIndex, progress: Any = None) -> None:
         """
         Write consecutive steps of a field into their slots.
 
@@ -960,6 +961,8 @@ class Store:
             The steps, along its first dimension.
         dates : pandas.DatetimeIndex
             The day or month of each step.
+        progress : tqdm.tqdm, optional
+            Bar advanced by one per block written; its total is set here.
         """
         index = self.axis.get_indexer(dates)
         if (index < 0).any():
@@ -972,11 +975,17 @@ class Store:
         rows, columns = array.shape[1], array.shape[2]
         row_chunk = array.chunks[1]
         band = max(row_chunk, WRITE_BYTES // (4 * self.time_chunk * columns) // row_chunk * row_chunk)
-        for a, b in chunk_blocks(start, start + len(index), self.time_chunk):
+        blocks = list(chunk_blocks(start, start + len(index), self.time_chunk))
+        if progress is not None:
+            progress.reset(total=len(blocks) * -(-rows // band))
+            progress.set_description(name)
+        for a, b in blocks:
             for r0 in range(0, rows, band):
                 r1 = min(rows, r0 + band)
                 values = da.isel({da.dims[0]: slice(a - start, b - start), self.dims[0]: slice(r0, r1)}).values
                 array[a:b, r0:r1] = values.astype("float32")
+                if progress is not None:
+                    progress.update()
 
 
 def _fields(ds: xr.Dataset, request: Request, dims: Sequence[str]) -> list[str]:
@@ -1094,6 +1103,7 @@ def ingest(
     space_chunk: int = SPACE_CHUNK,
     overwrite: bool = False,
     allow_partial: bool = False,
+    progress: bool = False,
 ) -> dict[str, list[str]]:
     """
     Copy years of downloaded files into an Icechunk repository.
@@ -1122,6 +1132,9 @@ def ingest(
         Copy years a field already holds again.
     allow_partial : bool, default False
         Accept a year that is not whole (CARRA2 begins in autumn 1985).
+    progress : bool, default False
+        Show a bar over (request, year) pairs and one over the blocks of the
+        field being written.
 
     Returns
     -------
@@ -1132,16 +1145,21 @@ def ingest(
     repo = open_repository(repository)
     chunk = time_chunk or TIME_CHUNKS[frequency]
     result: dict[str, list[str]] = {"written": [], "skipped": []}
-    for request in requests(data_set, frequency, levels):
-        for year in years:
+    todo = [(request, year) for request in requests(data_set, frequency, levels) for year in years]
+    outer = tqdm(total=len(todo), desc=f"{data_set} {frequency}", unit="yr", disable=not progress)
+    inner = tqdm(desc="blocks", unit="block", leave=False, disable=not progress)
+    with outer, inner:
+        for request, year in todo:
             session = repo.writable_session("main")
             store = Store(session, data_set, frequency, first_year, chunk, space_chunk)
             label = f"{request.name} {year}"
+            outer.set_postfix_str(label)
             done = [
                 n for n in (request.keep or []) if n in store.group and year in store.group[n].attrs.get("years", [])
             ]
             if request.keep is not None and len(done) == len(request.keep) and not overwrite:
                 result["skipped"].append(label)
+                outer.update()
                 continue
             parts = []
             # Opened with dask: concatenating, selecting the year and reading
@@ -1159,6 +1177,7 @@ def ingest(
             if request.keep is None and not overwrite:
                 if names and all(n in store.group and year in store.group[n].attrs.get("years", []) for n in names):
                     result["skipped"].append(label)
+                    outer.update()
                     continue
             year_ds = xr.concat([p[names] for p in parts], dim="time", data_vars="all", join="exact")
             year_ds = year_ds.sel(time=year_ds["time"].dt.year == year)
@@ -1174,14 +1193,15 @@ def ingest(
             store.cover(dates)
             for name in names:
                 array = store.field(name, parts[0][name], request)
-                store.write(name, year_ds[name], dates)
+                store.write(name, year_ds[name], dates, inner)
                 covered = sorted(set(array.attrs.get("years", [])) | {year})
                 array.attrs["years"] = covered
             for part in parts:
                 part.close()
             session.commit(f"{data_set} {frequency}: {request.name} {year} ({', '.join(names)})")
             result["written"].append(label)
-            logger.info("%s %s: %s written", data_set, frequency, label)
+            logger.debug("%s %s: %s written", data_set, frequency, label)
+            outer.update()
     return result
 
 
@@ -1294,5 +1314,6 @@ def ingest_cli(argv: Sequence[str] | None = None) -> None:
         space_chunk=args.space_chunk,
         overwrite=args.overwrite,
         allow_partial=args.allow_partial,
+        progress=True,
     )
     print(f"{len(result['written'])} written, {len(result['skipped'])} already there")
