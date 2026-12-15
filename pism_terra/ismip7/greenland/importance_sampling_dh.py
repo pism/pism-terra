@@ -129,6 +129,10 @@ SET_COUNTER_PATTERN = re.compile(r"_([CEP]\d{3})_")
 #: A UQ draw, for ensembles named the way the glacier runs are.
 UQ_PATTERN = re.compile(r"_uq_(\d+)")
 
+#: Directory of a run the generators copy the observed products into
+#: (``<run>/output/observations``); nothing in it is an ensemble member.
+OBSERVATIONS_DIR = "observations"
+
 #: Observed product in a staged ``dh_<product>_g1000m_*.nc`` file name.
 PRODUCT_PATTERN = re.compile(r"^dh_([a-z0-9]+)_")
 
@@ -208,9 +212,17 @@ def product_name(path: Path) -> str:
     return match.group(1) if match else path.stem
 
 
-def find_member_files(run_dir: Path | str, pattern: str = "dh_*.nc") -> list[Path]:
+def find_member_files(
+    run_dir: Path | str, pattern: str = "dh_*.nc", observations: Sequence[Path | str] = ()
+) -> list[Path]:
     """
     Collect the per-member ``dh`` files of an ensemble.
+
+    The observed products are named ``dh_<product>_*.nc`` too, and the run
+    generators copy them into ``<run>/output/observations``, so a recursive
+    search of a run directory finds them beside the members. They are left
+    out: a file that is one of ``observations``, carries the name of one, or
+    sits in a directory called :data:`OBSERVATIONS_DIR` is not a member.
 
     Parameters
     ----------
@@ -218,20 +230,60 @@ def find_member_files(run_dir: Path | str, pattern: str = "dh_*.nc") -> list[Pat
         Directory searched recursively.
     pattern : str, optional
         Glob the member files match.
+    observations : sequence of Path or str, optional
+        Observed products the ensemble is scored against.
 
     Returns
     -------
     list of pathlib.Path
-        Sorted matches.
+        Sorted matches that are not observations.
 
     Raises
     ------
     FileNotFoundError
-        If nothing matches, rather than reporting statistics over no members.
+        If no member file is found, rather than reporting statistics over no
+        members; the message says so when only observations matched.
     """
-    files = sorted(Path(run_dir).rglob(pattern))
+    run_dir = Path(run_dir)
+    observed_paths = {Path(o).resolve() for o in observations}
+    observed_names = {Path(o).name for o in observations}
+
+    def is_observation(path: Path) -> bool:
+        """
+        Whether a match is an observed product rather than a member.
+
+        Parameters
+        ----------
+        path : pathlib.Path
+            File the pattern matched.
+
+        Returns
+        -------
+        bool
+            True for the observations themselves and their staged copies.
+        """
+        return (
+            path.resolve() in observed_paths
+            or path.name in observed_names
+            or OBSERVATIONS_DIR in path.relative_to(run_dir).parts[:-1]
+        )
+
+    matches = sorted(run_dir.rglob(pattern))
+    files = [path for path in matches if not is_observation(path)]
+    skipped = len(matches) - len(files)
     if not files:
-        raise FileNotFoundError(f"no files matching {pattern!r} under {run_dir}")
+        hint = (
+            "Write the per-member files with pism-ismip7-greenland-postprocess-dh "
+            "(one call per member's spatial output) and point RUN_DIR at them."
+        )
+        if skipped:
+            raise FileNotFoundError(
+                f"no member files matching {pattern!r} under {run_dir}: the {skipped} match(es) are observed "
+                f"products, not members. {hint}"
+            )
+        raise FileNotFoundError(f"no files matching {pattern!r} under {run_dir}. {hint}")
+    if skipped:
+        logger.info("Left out %d observed product file(s) that match %r", skipped, pattern)
     logger.info("Found %d member file(s) under %s", len(files), run_dir)
     return files
 
@@ -784,7 +836,7 @@ def run_pipeline(
     """
     output_path = Path(output_path)
     output_path.mkdir(parents=True, exist_ok=True)
-    files = find_member_files(run_dir, pattern)
+    files = find_member_files(run_dir, pattern, observations)
 
     tables = []
     log_likes: dict[str, xr.DataArray] = {}
@@ -841,7 +893,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         metavar="FILE",
         help="Observed dh product, e.g. the staged dh_smith_* file. Repeat for more than one.",
     )
-    parser.add_argument("--pattern", default="dh_*.nc", help="Glob the per-member dh files match.")
+    parser.add_argument(
+        "--pattern",
+        default="dh_*.nc",
+        help="Glob the per-member dh files match. The observed products and anything in an 'observations' "
+        "directory are never taken as members.",
+    )
     parser.add_argument(
         "--variable",
         default=None,
@@ -891,7 +948,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="How far an observed record may sit from the nearest model step (PISM stamps spatial output "
         "mid-interval) and still be compared with it.",
     )
-    parser.add_argument("RUN_DIR", nargs=1, help="Directory searched recursively for the member dh files.")
+    parser.add_argument(
+        "RUN_DIR",
+        nargs=1,
+        help="Directory searched recursively for the member dh files, as written by "
+        "pism-ismip7-greenland-postprocess-dh.",
+    )
     parser.add_argument("OUTPUT_PATH", nargs=1, help="Directory to write the results into.")
     args = parser.parse_args(list(argv) if argv is not None else None)
 

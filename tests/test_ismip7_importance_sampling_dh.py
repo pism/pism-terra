@@ -33,6 +33,7 @@ products, and covers:
 
 from __future__ import annotations
 
+import shutil
 from pathlib import Path
 
 import cftime
@@ -237,6 +238,60 @@ def test_find_member_files_needs_members(tmp_path: Path):
     """
     with pytest.raises(FileNotFoundError, match="no files matching"):
         find_member_files(tmp_path)
+
+
+def test_find_member_files_leaves_out_the_observations(case):
+    """
+    Observed products inside the run directory are not ensemble members.
+
+    The run generators copy them into ``output/observations`` and they match
+    ``dh_*.nc`` like the members do. The file passed as an observation, a copy
+    carrying its name and anything else in an ``observations`` directory are
+    all left out.
+
+    Parameters
+    ----------
+    case : tuple
+        Run directory, observation directory and observed files.
+    """
+    run_dir, _, observed = case
+    members = find_member_files(run_dir)
+    staged = run_dir / "output" / "observations"
+    staged.mkdir(parents=True)
+    in_run = staged / observed[1].name  # the product the run is scored against, staged in the run
+    shutil.copy(observed[1], in_run)
+    shutil.copy(observed[0], staged / observed[0].name)  # another product, not passed below
+    copy = run_dir / "elsewhere" / observed[1].name  # a copy outside the observations directory
+    copy.parent.mkdir()
+    shutil.copy(observed[1], copy)
+
+    assert find_member_files(run_dir, observations=[in_run]) == members
+    # the original lives outside the run; its copies are recognised by name
+    assert find_member_files(run_dir, observations=[observed[1]]) == members
+
+
+def test_find_member_files_says_when_only_observations_match(tmp_path: Path, case):
+    """
+    A run with no dh files yet is reported as such, not scored against its own observations.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Pytest temporary directory.
+    case : tuple
+        Run directory, observation directory and observed files.
+    """
+    _, _, observed = case
+    run_dir = tmp_path / "fresh_run"
+    staged = run_dir / "output" / "observations"
+    staged.mkdir(parents=True)
+    in_run = staged / observed[1].name
+    shutil.copy(observed[1], in_run)
+
+    with pytest.raises(FileNotFoundError, match="observed products, not members.*postprocess-dh"):
+        find_member_files(run_dir, observations=[in_run])
+    with pytest.raises(FileNotFoundError, match="observed products, not members"):
+        run_pipeline(run_dir, [in_run], tmp_path / "out")
 
 
 def test_same_grid_ignores_the_axis_direction():
