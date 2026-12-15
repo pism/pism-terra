@@ -8,7 +8,7 @@
 'run_info.institution' = "University of Alaska Fairbanks"
 'run_info.ism' = "PISM"
 'run_info.model' = "PISM"
-'run_info.title' = "PISM-TERRA ISMIP7 Greenland OCX Run"
+'run_info.title' = "PISM-TERRA ISMIP7 Greenland OCX Run with 2007 state"
 
 [campaign]
 
