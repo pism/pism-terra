@@ -318,6 +318,166 @@ def test_compute_regions_builds_the_mass_balance(tree: Path):
     assert as_run["acabf"].sel(gcm_id="CESM2-WACCM", ssp_id="ssp585", time="2013").isnull().all()
 
 
+def test_compute_regions_integrates_the_requested_fluxes_only(tree: Path):
+    """
+    A gridded field that was not asked for is neither integrated nor returned.
+
+    A PISM spatial file holds dozens of fields next to the three fluxes; each
+    one integrated is another pass over the data.
+
+    Parameters
+    ----------
+    tree : pathlib.Path
+        The run's ``output`` directory.
+    """
+    ds = mb.open_submission(mb.find_files(str(tree), ["acabf", "ligroundf"]))
+    ds["bmelt"] = ds["acabf"].assign_attrs(units="m year-1")
+    asked = mb.compute_regions(ds, outline(), variables=["acabf", "ligroundf"], reference_year="2013")
+    assert "bmelt" not in asked
+    plain = mb.compute_regions(
+        ds.drop_vars("bmelt"), outline(), variables=["acabf", "ligroundf"], reference_year="2013"
+    )
+    xr.testing.assert_identical(asked, plain)
+    with pytest.raises(ValueError, match="none of .*libmassbfgr.* among the gridded fields"):
+        mb.compute_regions(ds, outline(), variables=["libmassbfgr"], reference_year="2013")
+
+
+def test_cell_weight_follows_the_units():
+    """
+    A flux per unit area is weighted by the cell area, a per-cell total is not.
+    """
+    assert mb.cell_weight("kg m-2 s-1", 4.0) == (4.0, "kg / s")
+    assert mb.cell_weight("Gt year^-1", 4.0) == (1.0, "Gt year^-1")
+    assert mb.cell_weight("kg s-1", 4.0) == (1.0, "kg s-1")
+    # Neither: integrated over the area, as a thickness is to a volume.
+    assert mb.cell_weight("m", 4.0) == (4.0, "m ** 3")
+    assert mb.cell_weight(None, 4.0) == (4.0, None)
+    # Without a target every field is taken per unit area.
+    assert mb.cell_weight("Gt year^-1", 4.0, target=None)[0] == 4.0
+
+
+@pytest.mark.parametrize("chunks", [{"time": 1, "y": -1, "x": -1}, {"time": 1, "y": 2, "x": -1}, None])
+def test_the_input_units_do_not_matter(tree: Path, chunks: dict[str, int] | None):
+    """
+    The same flux gives the same series per unit area and as PISM writes it, per cell.
+
+    PISM's ``tendency_of_ice_mass_due_to_*`` fields hold each cell's total in
+    ``Gt year^-1``. Weighted by the cell area like a flux per unit area they
+    came out 3 million times too large at 1800 m, in units nothing converts.
+
+    Parameters
+    ----------
+    tree : pathlib.Path
+        The run's ``output`` directory.
+    chunks : dict or None
+        How the grid is chunked: whole, split, or in memory.
+    """
+    ds = mb.open_submission(mb.find_files(str(tree), ["acabf", "ligroundf"]), chunks=chunks)
+    if chunks is None:
+        ds = ds.compute()
+    per_area = mb.compute_regions(ds, outline(), variables=["acabf", "ligroundf"], reference_year="2013")
+    # kg m-2 s-1 x cell area = kg s-1 per cell, written in PISM's units.
+    gt_per_year = DX * DX * 3.15576e7 / 1e12
+    per_cell = ds.copy()
+    for var in ("acabf", "ligroundf"):
+        per_cell[var] = (ds[var] * gt_per_year).assign_attrs(ds[var].attrs, units="Gt year^-1")
+    regions = mb.compute_regions(per_cell, outline(), variables=["acabf", "ligroundf"], reference_year="2013")
+    assert regions["acabf"].attrs["units"] == mb.FLUX_UNITS
+    for var in ("acabf", "ligroundf", "mass_balance", "cumulative_mass_balance"):
+        np.testing.assert_allclose(regions[var], per_area[var], rtol=1e-5)
+
+
+def test_a_term_that_is_no_mass_flux_is_refused(tree: Path):
+    """
+    A melt rate in m/yr cannot be added to the mass balance, and is not added silently.
+
+    Parameters
+    ----------
+    tree : pathlib.Path
+        The run's ``output`` directory.
+    """
+    ds = mb.open_submission(mb.find_files(str(tree), ["acabf", "ligroundf"]))
+    ds["bmelt"] = ds["ligroundf"].assign_attrs(units="m year^-1")
+    with pytest.raises(ValueError, match=r"cannot bring \{'bmelt': 'm \*\* 3 / .*'\} to Gt year-1"):
+        mb.compute_regions(ds, outline(), variables=["acabf", "bmelt"], reference_year="2013")
+    ds["bmelt"].attrs.pop("units")
+    with pytest.raises(ValueError, match=r"cannot bring \{'bmelt': None\}"):
+        mb.compute_regions(ds, outline(), variables=["acabf", "bmelt"], reference_year="2013")
+
+
+def staged_mankoff(path: Path) -> Path:
+    """
+    Write a Mankoff product like the staged one: yearly to 1986, daily after.
+
+    The mass balance is the day of the month in Gt/yr, so a monthly mean is
+    (days + 1) / 2, and the cumulative series counts the records.
+
+    Parameters
+    ----------
+    path : pathlib.Path
+        File to write.
+
+    Returns
+    -------
+    pathlib.Path
+        ``path``.
+    """
+    time = pd.date_range("1980", "1985", freq="YS").append(pd.date_range("1986-01-01", "1988-12-31", freq="D"))
+    regions = ["NE", "GIS"]
+    stamps = time.values
+    days = (stamps.astype("datetime64[D]") - stamps.astype("datetime64[M]")).astype("float32") + 1
+    rate = np.repeat(days[:, None], len(regions), axis=1)
+    total = np.repeat(np.arange(len(time), dtype="float64")[:, None], len(regions), axis=1)
+    xr.Dataset(
+        {
+            "mass_balance": (("time", "region"), rate, {"units": "gigametric_ton / year"}),
+            "cumulative_mass_balance": (("time", "region"), total, {"units": "gigametric_ton"}),
+            "cumulative_mass_balance_uncertainty": (("time", "region"), total / 10, {"units": "gigametric_ton"}),
+        },
+        coords={"time": time, "region": regions},
+    ).to_netcdf(path, engine="h5netcdf")
+    return path
+
+
+def test_load_mankoff_on_yearly_and_monthly_bins(tmp_path: Path):
+    """
+    The record comes on yearly bins by default and on monthly ones on request, between the years asked for.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Pytest temporary directory.
+    """
+    url = str(staged_mankoff(tmp_path / "mankoff.nc"))
+    variables = mb.MANKOFF_CUMULATIVE + mb.MANKOFF_FLUXES
+    yearly = mb.load_mankoff(url, reference_year="1987", start_year="1984", end_year="1987", variables=variables)
+    assert list(yearly["region"].values) == ["GIS_NE", "GIS_GIS"]
+    assert list(yearly["time"].dt.year.values) == [1984, 1985, 1986, 1987]
+    assert yearly["mass_balance"].attrs["units"] == mb.FLUX_UNITS
+    assert yearly["cumulative_mass_balance"].attrs["units"] == "Gt"
+    np.testing.assert_allclose(yearly["cumulative_mass_balance"].sel(time="1987"), 0.0, atol=1e-9)
+    # 365 records a year: the yearly means of the running count are a year apart.
+    np.testing.assert_allclose(yearly["cumulative_mass_balance"].sel(time="1986"), -365.0)
+
+    monthly = mb.load_mankoff(
+        url, reference_year="1987", start_year="1984", end_year="1987", variables=variables, frequency="monthly"
+    )
+    # One record a year until 1986, twelve after: empty months are left out.
+    stamps = monthly["time"].to_index()
+    assert list(stamps[:3]) == [pd.Timestamp("1984-01-01"), pd.Timestamp("1985-01-01"), pd.Timestamp("1986-01-01")]
+    assert len(stamps) == 2 + 24 and stamps[-1] == pd.Timestamp("1987-12-01")
+    np.testing.assert_allclose(
+        monthly["mass_balance"].sel(time=slice("1987-01", "1987-03"), region="GIS_GIS"), [16.0, 14.5, 16.0]
+    )
+    # Zero at the first bin of the reference year, here January 1987.
+    np.testing.assert_allclose(monthly["cumulative_mass_balance"].sel(time="1987-01"), 0.0, atol=1e-9)
+    np.testing.assert_allclose(monthly["cumulative_mass_balance"].sel(time="1987-02", region="GIS_NE"), 29.5)
+    assert monthly["cumulative_mass_balance_uncertainty"].notnull().all()
+
+    with pytest.raises(ValueError, match="frequency is 'daily'; it has to be one of"):
+        mb.load_mankoff(url, frequency="daily")
+
+
 def test_run_writes_the_series_and_the_figure(tree: Path, tmp_path: Path):
     """
     The driver works on a local tree without observations and can plot again from its own output.

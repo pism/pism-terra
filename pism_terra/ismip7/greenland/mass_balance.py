@@ -26,6 +26,13 @@ over the data, adds them up into a mass balance, accumulates it from a
 reference year, and plots the result per basin next to the Mankoff et al.
 (2021) input-output estimate.
 
+The units of the fields decide how they are handled, not their names. A
+flux per unit area (``acabf`` in ``kg m-2 s-1``) is multiplied by the cell
+area before it is summed over a basin; a field that already holds each
+cell's total (PISM's ``tendency_of_ice_mass_due_to_surface_mass_flux`` in
+``Gt year-1``) is summed as it is. Either way the basin series come out in
+:data:`FLUX_UNITS`, and a flux that cannot be brought there is an error.
+
 The tree can sit in a bucket (``s3://pism-cloud-data/<name>/<project>/output``,
 read anonymously) or on disk; everything goes through :mod:`fsspec`, so the
 same code serves the cloud runs and a run on chinook. A cloud project keeps
@@ -597,6 +604,37 @@ def resolve_outline(root: str, outline: str | None) -> str:
     return str(packaged)
 
 
+def cell_weight(units: str | None, cell_area: float, target: str | None = FLUX_UNITS) -> tuple[float, str | None]:
+    """
+    Tell what a cell of a field contributes to a basin total, from its units.
+
+    A field in units of the total (``Gt year-1``, ``kg s-1``) holds each
+    cell's share already and is summed as it is. Any other field is taken
+    per unit area (``kg m-2 s-1``) and weighted by the cell area.
+
+    Parameters
+    ----------
+    units : str or None
+        Units of the gridded field; None when the file gives none.
+    cell_area : float
+        Area of a grid cell, m^2.
+    target : str or None, optional
+        Units of a basin total. None takes every field per unit area.
+
+    Returns
+    -------
+    tuple of (float, str or None)
+        What to multiply a cell's value by, and the units of the sum (None
+        without input units).
+    """
+    if not units:
+        return cell_area, None
+    quantity = pint.application_registry(units)
+    if target is not None and quantity.is_compatible_with(target):
+        return 1.0, units
+    return cell_area, f"{(quantity * pint.application_registry('m^2')).units:~}"
+
+
 def basin_block(block: np.ndarray, cells: np.ndarray, bounds: np.ndarray, cell_area: float) -> np.ndarray:
     """
     Integrate one block of a gridded field over every basin.
@@ -610,7 +648,9 @@ def basin_block(block: np.ndarray, cells: np.ndarray, bounds: np.ndarray, cell_a
     bounds : numpy.ndarray
         Where each basin starts in ``cells``, with the total length appended.
     cell_area : float
-        Area of a grid cell, m^2.
+        What a cell's value is multiplied by: the area of a grid cell in m^2
+        for a field per unit area, 1 for one that holds each cell's total
+        (:func:`cell_weight`).
 
     Returns
     -------
@@ -637,6 +677,7 @@ def regional_sums(
     crs: str | None = None,
     all_touched: bool = False,
     total: str | None = TOTAL_REGION,
+    target: str | None = FLUX_UNITS,
     client=None,
 ) -> xr.Dataset:
     """
@@ -651,10 +692,14 @@ def regional_sums(
     masks in an ``xr.dot`` instead. Missing values count as zero, which is
     right for a flux over cells without ice.
 
+    The units of a field say whether its cells are weighted by their area
+    (:func:`cell_weight`): a flux per unit area is, a field already in units
+    of ``target`` holds each cell's total and is not.
+
     Parameters
     ----------
     ds : xarray.Dataset
-        Ensemble with ``(y, x)`` fields in per-area units.
+        Ensemble with ``(y, x)`` fields, per unit area or per cell.
     outline : geopandas.GeoDataFrame or str
         Basin outlines, or where to read them from (:func:`read_outline`).
     column : str or None, optional
@@ -668,14 +713,17 @@ def regional_sums(
         is inside.
     total : str or None, optional
         Name of the whole-domain sum appended to the basins; None adds none.
+    target : str or None, optional
+        Units of a basin total. A field in units compatible with it is summed
+        without the cell area; None weights every field by the cell area.
     client : dask.distributed.Client or None, optional
         Client to scatter the masks to; the active one when None.
 
     Returns
     -------
     xarray.Dataset
-        Lazy per-basin integrals (per-area units times m^2), the outline
-        ``area`` in m^2, and no grid mapping.
+        Lazy per-basin integrals (per-area units times m^2, per-cell units
+        unchanged), the outline ``area`` in m^2, and no grid mapping.
     """
     dst_crs = submission_crs(ds, crs)
     if not isinstance(outline, gpd.GeoDataFrame):
@@ -685,6 +733,10 @@ def regional_sums(
     spatial_vars = [v for v in ds.data_vars if {"x", "y"} <= set(ds[v].dims)]
     grid = ds[spatial_vars].rio.write_crs(dst_crs).rio.set_spatial_dims(x_dim="x", y_dim="y")
     cell_area = abs(float(ds["x"][1] - ds["x"][0]) * float(ds["y"][1] - ds["y"][0]))
+    # kg m-2 s-1 summed over cells x m^2 = kg s-1, while Gt year-1 per cell
+    # is summed as it is; pint does the bookkeeping, because the files spell
+    # the units several ways ("kg m^-2 s^-1", "kg m^-2 second^-1").
+    weight = {v: cell_weight(ds[v].attrs.get("units"), cell_area, target) for v in spatial_vars}
 
     client = client or distributed_client()
     whole_grid = [v for v in spatial_vars if all(len(grid[v].chunksizes.get(d, (1,))) == 1 for d in ("y", "x"))]
@@ -706,14 +758,14 @@ def regional_sums(
         if var in whole_grid:
             dims = field.dims[:-2] + (dim_name,)
             if field.chunks is None:
-                data = basin_block(field.values, cells, bounds, cell_area)
+                data = basin_block(field.values, cells, bounds, weight[var][0])
             else:
                 data = dask_array.map_blocks(
                     basin_block,
                     field.data,
                     cells=shared,
                     bounds=bounds,
-                    cell_area=cell_area,
+                    cell_area=weight[var][0],
                     drop_axis=[field.ndim - 2, field.ndim - 1],
                     new_axis=field.ndim - 2,
                     chunks=field.data.chunks[:-2] + ((len(names),),),
@@ -729,14 +781,10 @@ def regional_sums(
         # span -- must stay missing rather than sum to zero, so the valid
         # cells are counted in the same pass.
         valid = xr.dot(field.notnull().astype(field.dtype), w, dim=("y", "x"))
-        out[var] = (xr.dot(field.fillna(0.0), w, dim=("y", "x")) * cell_area).where(valid > 0)
-    # kg m-2 s-1 summed over cells x m^2 = kg s-1; pint does the bookkeeping,
-    # because the files spell the units several ways ("kg m^-2 s^-1",
-    # "kg m^-2 second^-1").
-    ureg = pint.application_registry
+        out[var] = (xr.dot(field.fillna(0.0), w, dim=("y", "x")) * weight[var][0]).where(valid > 0)
     for var in spatial_vars:
-        if units := ds[var].attrs.get("units"):
-            out[var].attrs = dict(ds[var].attrs, units=f"{(ureg(units) * ureg('m^2')).units:~}")
+        if units := weight[var][1]:
+            out[var].attrs = dict(ds[var].attrs, units=units)
     out["area"] = xr.DataArray(
         [geom.area for geom in outline.geometry],
         dims=(dim_name,),
@@ -803,7 +851,10 @@ def compute_regions(
     outline : geopandas.GeoDataFrame or str
         Basin outlines.
     variables : sequence of str, optional
-        The fluxes summed into ``mass_balance``, when all are present.
+        The fluxes integrated over the basins and summed into
+        ``mass_balance``, when all are present. Every other gridded field of
+        ``ds`` is left unread: a PISM spatial file holds dozens of them, and
+        integrating them all costs as many passes over the data.
     reference_year : str, optional
         Year the cumulative mass balance is zeroed at.
     splice : bool, optional
@@ -817,7 +868,21 @@ def compute_regions(
     xarray.Dataset
         In memory: the fluxes in Gt/yr per basin, ``mass_balance`` and
         ``cumulative_mass_balance`` (Gt, zero at ``reference_year``).
+
+    Raises
+    ------
+    ValueError
+        If ``ds`` holds none of ``variables`` as a gridded field, or one of
+        them is no mass flux (:func:`mass_balance_series`).
     """
+    gridded = [v for v in ds.data_vars if {"x", "y"} <= set(ds[v].dims)]
+    wanted = [v for v in gridded if v in set(variables)]
+    if not wanted:
+        raise ValueError(f"none of {list(variables)} among the gridded fields {gridded}")
+    unasked = [v for v in gridded if v not in wanted]
+    if unasked:
+        logger.info("Integrating %s only; leaving %d other gridded field(s) unread", ", ".join(wanted), len(unasked))
+        ds = ds.drop_vars(unasked)
     sums = regional_sums(ds, outline, **kwargs)
     # One compute per flux. In a single graph Dask reads far ahead on some
     # fluxes before finishing others: on the 2026-10 plume ensemble (three
@@ -867,6 +932,11 @@ def mass_balance_series(
     xarray.Dataset
         The fluxes in Gt/yr, ``mass_balance`` and ``cumulative_mass_balance``
         (Gt, zero at ``reference_year``).
+
+    Raises
+    ------
+    ValueError
+        If one of ``variables`` has no units or units that are no mass flux.
     """
     states = [v for v in STATE_VARIABLES if v in sums]
     if states:
@@ -881,6 +951,15 @@ def mass_balance_series(
     present = [v for v in fluxes if v in regions]
     if len(present) < len(fluxes):
         logger.warning("mass_balance is the sum of %s only; %s missing", present, sorted(set(fluxes) - set(present)))
+    # ``to_units`` leaves alone what it cannot convert, which is right for a
+    # by-product but not for a term of the sum: adding m^3/yr to Gt/yr gives
+    # a number with no meaning.
+    stray = {v: regions[v].attrs.get("units") for v in present if regions[v].attrs.get("units") != FLUX_UNITS}
+    if stray:
+        raise ValueError(
+            f"cannot bring {stray} to {FLUX_UNITS}: the mass balance needs mass fluxes, "
+            "per unit area (kg m-2 s-1) or per cell (Gt year-1)"
+        )
     regions["mass_balance"] = sum(regions[v] for v in present)
     regions["mass_balance"].attrs = {
         "units": FLUX_UNITS,
@@ -918,15 +997,21 @@ MANKOFF_FLUXES = (
 )
 
 
+#: The bins :func:`load_mankoff` averages the record on, as pandas offsets.
+MANKOFF_FREQUENCIES = {"yearly": "YS", "monthly": "MS"}
+
+
 def load_mankoff(
     url: str,
     reference_year: str = DEFAULT_REFERENCE_YEAR,
-    start: str = "1985",
-    end: str = "2025",
+    start_year: str = "1985",
+    end_year: str = "2025",
     variables: Sequence[str] = MANKOFF_CUMULATIVE,
+    *,
+    frequency: str = "yearly",
 ) -> xr.Dataset:
     """
-    Load the staged Mankoff mass balance on annual bins, zeroed at the reference year.
+    Load the staged Mankoff mass balance on yearly or monthly bins, zeroed at the reference year.
 
     Parameters
     ----------
@@ -934,18 +1019,30 @@ def load_mankoff(
         ``mankoff_greenland_mass_balance.nc`` from ``pism-ismip7-greenland-observations``.
     reference_year : str, optional
         Year the cumulative series are zeroed at.
-    start, end : str, optional
-        Years kept.
+    start_year, end_year : str, optional
+        First and last year kept.
     variables : sequence of str, optional
         Series to keep: :data:`MANKOFF_CUMULATIVE` by default, plus
         :data:`MANKOFF_FLUXES` for the flux panels. Cumulative ones come
         out in Gt and are zeroed at ``reference_year``; fluxes in Gt/yr.
+    frequency : {"yearly", "monthly"}, optional
+        Bins the record is averaged on, each stamped at its start. The
+        record is daily from 1986 on and holds one value a year before, so
+        a monthly series is yearly until 1986: months without a record are
+        left out rather than filled.
 
     Returns
     -------
     xarray.Dataset
         The series, regions named like the model's (``GIS_NW``).
+
+    Raises
+    ------
+    ValueError
+        If ``frequency`` is neither ``"yearly"`` nor ``"monthly"``.
     """
+    if frequency not in MANKOFF_FREQUENCIES:
+        raise ValueError(f"frequency is {frequency!r}; it has to be one of {sorted(MANKOFF_FREQUENCIES)}")
     obs = xr.open_dataset(url, decode_timedelta=True, chunks={"time": -1}, **OPEN_KWARGS, **storage_options(url))
     keep = [v for v in variables if v in obs]
     cumulative = [v for v in keep if v.startswith("cumulative")]
@@ -954,7 +1051,9 @@ def load_mankoff(
     for v, units in targets.items():
         obs[v].attrs["units"] = units
     obs = obs.assign_coords(region=np.char.add("GIS_", obs["region"].values.astype(str)))
-    obs = obs.sel(time=slice(start, end)).resample(time="YS").mean("time")
+    obs = obs.sel(time=slice(start_year, end_year)).resample(time=MANKOFF_FREQUENCIES[frequency]).mean("time")
+    # Bins finer than the record leave empty ones behind (the years to 1986).
+    obs = obs.dropna("time", how="all")
     if cumulative:
         obs = cast(xr.Dataset, normalize_timeseries(obs, variables=cumulative, reference_date=reference_year))
     return obs
