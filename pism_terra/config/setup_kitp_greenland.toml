@@ -23,7 +23,7 @@ y_bounds = [-3412550.0, -604550.0]
 [forcing]
 
 bucket = "pism-cloud-data"
-prefix = "kitp/kitp_forcing_v4"
+prefix = "kitp/kitp_forcing_raw"
 
 [gcms]
 

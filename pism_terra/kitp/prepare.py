@@ -277,6 +277,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 prefix=prefix,
                 gcms=gcms,
                 version=version,
+                data_path=data_path,
                 n_workers=ntasks,
                 force_overwrite=force_overwrite,
             )

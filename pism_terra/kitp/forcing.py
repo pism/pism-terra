@@ -624,36 +624,93 @@ def prepare_hirham5_climatology(
     print(f"Total processing time: {elapsed:.2f} seconds")
 
 
+def _raw_forcing_files(forcing_path: Path, gcm: str, pd_forcing: str, ff: str) -> dict[str, Path]:
+    """
+    Return the raw KITP forcing files one anomaly needs.
+
+    Parameters
+    ----------
+    forcing_path : Path
+        Local root of the raw forcing tree (``<gcm>/<experiment>/<var>_<freq>_<gcm>_<experiment>.nc``).
+    gcm : str
+        GCM name.
+    pd_forcing : str
+        Present-day (reference) experiment.
+    ff : str
+        Future experiment.
+
+    Returns
+    -------
+    dict[str, Path]
+        Paths keyed ``ff_tas``, ``ff_pr``, ``pd_tas``, ``pd_pr``.
+    """
+
+    def _file(var: str, experiment: str) -> Path:
+        """
+        Return the raw file of one variable and experiment.
+
+        Parameters
+        ----------
+        var : str
+            Variable name (``tas`` or ``pr``).
+        experiment : str
+            Experiment name.
+
+        Returns
+        -------
+        Path
+            Path to the raw NetCDF file.
+        """
+        freq = "day" if (var == "pr" and experiment in ("pa-futArcSIC-ext", "pa-pdSIC-ext")) else "Amon"
+        return forcing_path / gcm / experiment / f"{var}_{freq}_{gcm}_{experiment}.nc"
+
+    return {
+        "ff_tas": _file("tas", ff),
+        "ff_pr": _file("pr", ff),
+        "pd_tas": _file("tas", pd_forcing),
+        "pd_pr": _file("pr", pd_forcing),
+    }
+
+
 def prepare_anomalies(
     output_path: Path | str,
     bucket: str,
     prefix: str,
     gcms: dict,
     version: str,
+    data_path: Path | str | None = None,
     n_workers: int = 4,
     force_overwrite: bool = False,
 ) -> list[Path]:
     """
     Process forcing data for all GCMs and forcings.
 
+    The raw GCM forcing is read from ``data_path / prefix``. It is synced from
+    ``s3://bucket/prefix`` only when a file the requested anomalies need is
+    missing there (or ``force_overwrite`` is set), so a populated data directory
+    needs no AWS access.
+
     Parameters
     ----------
     output_path : Path or str
-        Output directory.
+        Output directory for the processed anomaly files.
     bucket : str
-        AWS S3 bucket name containing the forcing data.
+        AWS S3 bucket name containing the raw forcing data.
     prefix : str
-        S3 key prefix for the forcing data.
+        S3 key prefix for the raw forcing data; also its sub-directory under ``data_path``.
     gcms : dict[str, list[list[str]]]
         Mapping of GCM names to their forcing pairs ``[[future, present], ...]``
         (e.g. ``{"CESM2": [["futSST-pdSIC", "pdSST-pdSIC"]]}``).
     version : str
         Version string appended to the output filename.
+    data_path : Path or str or None, optional
+        Local directory the raw forcing is downloaded to (under ``prefix``).
+        Defaults to ``output_path``.
     n_workers : int, optional
         Number of dask workers, by default 4.
     force_overwrite : bool, default ``False``
-        If ``True``, downstream helpers may regenerate intermediate/final artifacts
-        even if cache files exist.
+        If ``True``, re-sync the raw forcing from S3 and regenerate the anomaly
+        files even if they exist.
 
     Returns
     -------
@@ -663,17 +720,39 @@ def prepare_anomalies(
 
     _ = n_workers
 
-    forcing_path = output_path / Path(prefix)
-    s3_to_local(bucket, prefix=prefix, dest=forcing_path)
+    output_path = Path(output_path)
+    output_path.mkdir(parents=True, exist_ok=True)
+    forcing_path = Path(data_path if data_path is not None else output_path) / Path(prefix)
+
+    height_file = forcing_path / Path("height.nc")
+
+    # Build list of (gcm, pd_forcing, ff_forcing) tasks from per-GCM forcing pairs [[future, present], ...]
+    tasks = [(gcm, pair[1], pair[0]) for gcm, pairs in gcms.items() for pair in pairs]
+
+    required = {height_file} | {
+        f for gcm, pd_forcing, ff in tasks for f in _raw_forcing_files(forcing_path, gcm, pd_forcing, ff).values()
+    }
+    missing = sorted(f for f in required if not f.exists())
+    if missing or force_overwrite:
+        logger.info(
+            "Syncing raw KITP forcing s3://%s/%s -> %s (%d of %d files missing)",
+            bucket,
+            prefix,
+            forcing_path,
+            len(missing),
+            len(required),
+        )
+        s3_to_local(bucket, prefix=prefix, dest=forcing_path)
+        still_missing = sorted(str(f) for f in required if not f.exists())
+        if still_missing:
+            raise FileNotFoundError(f"Raw forcing not found under s3://{bucket}/{prefix}: " + ", ".join(still_missing))
+    else:
+        logger.info("Using raw KITP forcing in %s", forcing_path)
 
     target_grid_path = output_path / Path("ismip6_grid.txt")
     target_grid_path.write_text(ismip6_grid)
 
-    height_file = forcing_path / Path("height.nc")
     start = time.perf_counter()
-
-    # Build list of (gcm, pd_forcing, ff_forcing) tasks from per-GCM forcing pairs [[future, present], ...]
-    tasks = [(gcm, pair[1], pair[0]) for gcm, pairs in gcms.items() for pair in pairs]
 
     def _process_anomaly(args):
         """
@@ -690,18 +769,10 @@ def prepare_anomalies(
             Path to the output file.
         """
         gcm, pd_forcing, ff = args
-        ff_tas_file = forcing_path / Path(gcm) / Path(ff) / Path(f"tas_Amon_{gcm}_{ff}.nc")
-        if ff == "pa-futArcSIC-ext":
-            ff_pr_file = forcing_path / Path(gcm) / Path(ff) / Path(f"pr_day_{gcm}_{ff}.nc")
-        else:
-            ff_pr_file = forcing_path / Path(gcm) / Path(ff) / Path(f"pr_Amon_{gcm}_{ff}.nc")
-        if pd_forcing == "pa-pdSIC-ext":
-            pd_pr_file = forcing_path / Path(gcm) / Path(pd_forcing) / Path(f"pr_day_{gcm}_{pd_forcing}.nc")
-        else:
-            pd_pr_file = forcing_path / Path(gcm) / Path(pd_forcing) / Path(f"pr_Amon_{gcm}_{pd_forcing}.nc")
-
-        pd_tas_file = forcing_path / Path(gcm) / Path(pd_forcing) / Path(f"tas_Amon_{gcm}_{pd_forcing}.nc")
-        output_file = forcing_path / Path(f"{gcm}_anomalies_{ff}_{pd_forcing}_{version}.nc")
+        raw = _raw_forcing_files(forcing_path, gcm, pd_forcing, ff)
+        ff_tas_file, ff_pr_file = raw["ff_tas"], raw["ff_pr"]
+        pd_tas_file, pd_pr_file = raw["pd_tas"], raw["pd_pr"]
+        output_file = output_path / Path(f"{gcm}_anomalies_{ff}_{pd_forcing}_{version}.nc")
 
         if (not check_xr_lazy(output_file, verbose=False)) or force_overwrite:
             with tempfile.TemporaryDirectory() as tmpdir:
