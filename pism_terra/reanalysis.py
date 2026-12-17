@@ -34,6 +34,10 @@ Three data sets, each daily or monthly:
 
 :func:`download` puts one file per request and year where pism-terra's CDS
 cache puts it, ``<dest>/<variables>/_cds_<dataset>_<variables>_<digest>_<year>.nc``.
+The orography (CARRA2's from ``reanalysis-pan-carra``, ERA5's and ERA5-Land's
+surface geopotential) does not change, so it is one file in ``static`` beside
+``<dest>``, shared by the daily and monthly data, and goes into each group as
+``orog`` in metres without a time dimension.
 :func:`ingest` copies years of those files into an Icechunk repository, one
 group per frequency. The repository's time axis starts on 1 January of
 ``first_year`` and is a plain calendar, every day or month, whether or not it
@@ -78,11 +82,20 @@ DAYS = [f"{d:02d}" for d in range(1, 32)]
 
 CARRA2_DATASET = "reanalysis-pan-carra-means"
 CARRA2_SNOWFALL = "time_integral_of_total_solid_precipitation_flux"
+CARRA2_ANALYSES = "reanalysis-pan-carra"
 ERA5_DAILY = "derived-era5-single-levels-daily-statistics"
+ERA5_HOURLY = "reanalysis-era5-single-levels"
 ERA5_MONTHLY = "reanalysis-era5-single-levels-monthly-means"
 ERA5_LAND_DAILY = "derived-era5-land-daily-statistics"
 ERA5_LAND_HOURLY = "reanalysis-era5-land"
 ERA5_LAND_MONTHLY = "reanalysis-era5-land-monthly-means"
+
+#: Year in the name of a static field's file. The field does not change, and
+#: CARRA2's orography was first downloaded for this year.
+STATIC_YEAR = 2000
+
+#: Standard gravity, m s^-2: ERA5's surface geopotential over it is the orography.
+GRAVITY = 9.80665
 
 #: CARRA2's grid (``pism_terra/grids/carra2.txt``): both axes start at the
 #: same coordinate and increase with the index.
@@ -106,8 +119,10 @@ WRITE_BYTES = 1 << 30
 #: before (ERA5-Land accumulations at 00 UTC). ``month``: the month of the
 #: stamp. ``month_after_shift``: the month of the stamp plus one day (CARRA2
 #: monthly forecast fields are stamped at 12:00 on the last day of the month
-#: before; see snow4flow's ``carra2.month_starts``).
-DATINGS = ("day", "previous_day", "month", "month_after_shift")
+#: before; see snow4flow's ``carra2.month_starts``). ``static``: no time; the
+#: field (the orography) is one file in ``<dest>/../static``, shared by both
+#: frequencies.
+DATINGS = ("day", "previous_day", "month", "month_after_shift", "static")
 
 
 @dataclass(frozen=True)
@@ -136,6 +151,18 @@ class Request:
     keep: tuple[str, ...] | None = None
 
     @property
+    def static(self) -> bool:
+        """
+        Return whether the request is for a field without time.
+
+        Returns
+        -------
+        bool
+            True if dated ``static``.
+        """
+        return self.dating == "static"
+
+    @property
     def variables(self) -> list[str]:
         """
         Return the requested CDS variables.
@@ -160,9 +187,10 @@ class Request:
         -------
         pathlib.Path
             ``dest`` and the variables joined in request order, as
-            :func:`pism_terra.download.carra_download_request` names it.
+            :func:`pism_terra.download.carra_download_request` names it; for
+            a static field ``static`` beside ``dest`` instead of ``dest``.
         """
-        return dest / "_".join(self.variables)
+        return (dest.parent / "static" if self.static else dest) / "_".join(self.variables)
 
     def path(self, dest: Path, year: int) -> Path:
         """
@@ -173,13 +201,14 @@ class Request:
         dest : pathlib.Path
             The data set's directory for one frequency.
         year : int
-            The year.
+            The year; :data:`STATIC_YEAR` whatever is given for a static field.
 
         Returns
         -------
         pathlib.Path
             The cache path pism-terra's CDS download gives it.
         """
+        year = STATIC_YEAR if self.static else year
         return _cds_year_cache_path(self.dataset, self.body, str(year), self.folder(dest))
 
     @property
@@ -213,8 +242,8 @@ def _carra2_requests(frequency: str) -> list[Request]:
     Returns
     -------
     list of Request
-        2 m temperature, precipitation (with the solar radiation it was
-        always requested with) and snowfall.
+        Orography, 2 m temperature, precipitation (with the solar radiation
+        it was always requested with) and snowfall.
     """
     if frequency == "daily":
         # Unchanged from s4f_carra2, so the files pism-s4f-carra2 downloaded are reused.
@@ -244,7 +273,12 @@ def _carra2_requests(frequency: str) -> list[Request]:
         }
         dating = "month_after_shift"
     snowfall = {**forecast, "variable": [CARRA2_SNOWFALL]}
+    from pism_terra.glacier.s4f_carra2 import build_requests as s4f_requests  # pylint: disable=import-outside-toplevel
+
+    # The request pism-s4f-carra2 makes, so its file is reused.
+    orography = s4f_requests([STATIC_YEAR])["orography"]
     return [
+        Request("orography", CARRA2_ANALYSES, orography, "static", ("orog",)),
         Request("surface_temperature", CARRA2_DATASET, temperature, dating, ("t2m",)),
         Request("precipitation", CARRA2_DATASET, forecast, dating, ("tp",)),
         Request("snowfall", CARRA2_DATASET, snowfall, dating),
@@ -310,6 +344,39 @@ def _monthly_means(dataset: str) -> Request:
     return Request("monthly_means", dataset, body, "month")
 
 
+def _geopotential(dataset: str) -> Request:
+    """
+    Return a request for the surface geopotential of ERA5 or ERA5-Land.
+
+    Parameters
+    ----------
+    dataset : str
+        :data:`ERA5_HOURLY` or :data:`ERA5_LAND_HOURLY`.
+
+    Returns
+    -------
+    Request
+        Over :data:`ARCTIC_AREA`. ERA5's is one analysis time;
+        ERA5-Land's is time-invariant and takes no date at all.
+    """
+    body: dict[str, Any] = {
+        "variable": ["geopotential"],
+        "data_format": "netcdf",
+        "download_format": "unarchived",
+        "area": list(ARCTIC_AREA),
+    }
+    if dataset == ERA5_HOURLY:
+        body = {
+            "product_type": ["reanalysis"],
+            **body,
+            "year": [str(STATIC_YEAR)],
+            "month": ["01"],
+            "day": ["01"],
+            "time": ["00:00"],
+        }
+    return Request("orography", dataset, body, "static", ("z",))
+
+
 def requests(data_set: str, frequency: str, levels: str = "single") -> list[Request]:
     """
     Return the requests of a data set.
@@ -326,7 +393,8 @@ def requests(data_set: str, frequency: str, levels: str = "single") -> list[Requ
     Returns
     -------
     list of Request
-        2 m temperature, precipitation and snowfall, in as many requests as the CDS needs.
+        The orography first, then 2 m temperature, precipitation and
+        snowfall, in as many requests as the CDS needs.
     """
     if levels not in LEVELS:
         raise ValueError(f"levels {levels!r} is not supported; choose from {LEVELS}")
@@ -336,14 +404,15 @@ def requests(data_set: str, frequency: str, levels: str = "single") -> list[Requ
         return _carra2_requests(frequency)
     if data_set == "era5":
         if frequency == "monthly":
-            return [_monthly_means(ERA5_MONTHLY)]
+            return [_geopotential(ERA5_HOURLY), _monthly_means(ERA5_MONTHLY)]
         return [
+            _geopotential(ERA5_HOURLY),
             _daily_statistics(ERA5_DAILY, ["2m_temperature"], "daily_mean"),
             _daily_statistics(ERA5_DAILY, ["total_precipitation", "snowfall"], "daily_sum"),
         ]
     if data_set == "era5-land":
         if frequency == "monthly":
-            return [_monthly_means(ERA5_LAND_MONTHLY)]
+            return [_geopotential(ERA5_LAND_HOURLY), _monthly_means(ERA5_LAND_MONTHLY)]
         accumulated = {
             "variable": ["total_precipitation", "snowfall"],
             "month": list(MONTHS),
@@ -354,6 +423,7 @@ def requests(data_set: str, frequency: str, levels: str = "single") -> list[Requ
             "area": list(ARCTIC_AREA),
         }
         return [
+            _geopotential(ERA5_LAND_HOURLY),
             _daily_statistics(ERA5_LAND_DAILY, ["2m_temperature"], "daily_mean"),
             Request("precipitation", ERA5_LAND_HOURLY, accumulated, "previous_day"),
         ]
@@ -401,11 +471,16 @@ def plan(data_set: str, frequency: str, years: Sequence[int], dest: Path | str, 
     -------
     list of Job
         One per request, and for a ``previous_day`` request one more for the
-        first day of the year after the last, unless the file of that year is there.
+        first day of the year after the last, unless the file of that year is
+        there. A static field's job is for :data:`STATIC_YEAR` alone.
     """
     dest = Path(dest).expanduser()
     jobs = []
     for request in requests(data_set, frequency, levels):
+        if request.static:
+            there = request.path(dest, STATIC_YEAR).exists()
+            jobs.append(Job(request, [] if there else [STATIC_YEAR], [STATIC_YEAR] if there else []))
+            continue
         have = [y for y in years if request.path(dest, y).exists()]
         jobs.append(Job(request, [y for y in years if y not in have], have))
         edge = request.edge
@@ -491,6 +566,14 @@ def download(
         """
         folder = job.request.folder(dest)
         folder.mkdir(parents=True, exist_ok=True)
+        if job.request.static:
+            # One retrieve: the shared helper adds a ``year``, which
+            # ERA5-Land's time-invariant geopotential does not take.
+            target = job.request.path(dest, STATIC_YEAR)
+            part = target.with_name(target.name + ".part")
+            _DatastoresClient(progress=False).retrieve(job.request.dataset, dict(job.request.body), str(part))
+            part.rename(target)
+            return [target]
         return _cds_download_years(
             _DatastoresClient(progress=False),
             job.request.dataset,
@@ -945,6 +1028,40 @@ class Store:
             attributes=attrs,
         )
 
+    def write_static(self, name: str, da: xr.DataArray, request: Request) -> None:
+        """
+        Write a field without time, replacing it if it is there.
+
+        Parameters
+        ----------
+        name : str
+            Field name.
+        da : xarray.DataArray
+            The field, on the horizontal grid.
+        request : Request
+            Where it comes from.
+        """
+        if name in self.group:
+            del self.group[name]
+        shape = tuple(self.group[d].shape[0] for d in self.dims)
+        attrs = {
+            **_field_attributes(da),
+            "grid_mapping": GRID_MAPPING,
+            "cds_dataset": request.dataset,
+            "cds_request": json.dumps(request.body, sort_keys=True),
+            "coordinates": f"latitude longitude {GRID_MAPPING}" if self.data_set == "carra2" else GRID_MAPPING,
+        }
+        array = self.group.create_array(
+            name,
+            shape=shape,
+            chunks=tuple(min(self.space_chunk, n) for n in shape),
+            dtype="float32",
+            fill_value=np.nan,
+            dimension_names=list(self.dims),
+            attributes=attrs,
+        )
+        array[:] = da.transpose(*self.dims).values.astype("float32")
+
     def write(self, name: str, da: xr.DataArray, dates: pd.DatetimeIndex, progress: Any = None) -> None:
         """
         Write consecutive steps of a field into their slots.
@@ -1014,6 +1131,46 @@ def _fields(ds: xr.Dataset, request: Request, dims: Sequence[str]) -> list[str]:
             raise ValueError(f"{request.name}: fields {missing} not found; the file has {names}")
         names = list(request.keep)
     return names
+
+
+def _static_field(path: Path, request: Request, data_set: str) -> tuple[xr.Dataset, str, xr.DataArray]:
+    """
+    Read the orography from a static file.
+
+    Parameters
+    ----------
+    path : pathlib.Path
+        The file.
+    request : Request
+        Its request.
+    data_set : str
+        One of :data:`DATA_SETS`.
+
+    Returns
+    -------
+    tuple
+        The file on the repository's grid, without time; the field's name
+        in the repository, ``orog``; and the field in metres. ERA5's
+        geopotential is divided by :data:`GRAVITY`.
+    """
+    ds = _horizontal(xr.open_dataset(path, decode_timedelta=True), data_set)
+    for dim in ("valid_time", "time"):
+        if dim in ds.dims:
+            ds = ds.isel({dim: 0})
+    (source,) = request.keep or ("orog",)
+    if source not in ds:
+        raise ValueError(f"{request.name}: field {source!r} not found in {path}; it has {list(ds.data_vars)}")
+    da = ds[source]
+    if source == "z":
+        attrs = _field_attributes(da)
+        da = da / GRAVITY
+        da.attrs = {
+            **attrs,
+            "units": "m",
+            "standard_name": "surface_altitude",
+            "long_name": f"Surface geopotential divided by {GRAVITY} m s-2",
+        }
+    return ds, "orog", da
 
 
 def _year_sources(request: Request, source: Path, year: int) -> list[Path]:
@@ -1139,19 +1296,41 @@ def ingest(
     Returns
     -------
     dict
-        ``written`` and ``skipped``, as ``"<request> <year>"``.
+        ``written`` and ``skipped``, as ``"<request> <year>"``, or the
+        request's name alone for the orography. The orography is copied
+        once, as ``orog`` in metres without a time dimension, from
+        ``<source>/../static``; it is copied first, so a missing file stops
+        the run before anything is written.
     """
     source = Path(source).expanduser()
     repo = open_repository(repository)
     chunk = time_chunk or TIME_CHUNKS[frequency]
     result: dict[str, list[str]] = {"written": [], "skipped": []}
     todo = [(request, year) for request in requests(data_set, frequency, levels) for year in years]
+    # A static field is copied once, not once per year.
+    todo = [(r, y) for r, y in todo if not r.static or y == years[0]]
     outer = tqdm(total=len(todo), desc=f"{data_set} {frequency}", unit="yr", disable=not progress)
     inner = tqdm(desc="blocks", unit="block", leave=False, disable=not progress)
     with outer, inner:
         for request, year in todo:
             session = repo.writable_session("main")
             store = Store(session, data_set, frequency, first_year, chunk, space_chunk)
+            if request.static:
+                outer.set_postfix_str(request.name)
+                path = request.path(source, STATIC_YEAR)
+                if not path.exists():
+                    raise FileNotFoundError(f"{request.name}: missing {path}; download it with pism-download")
+                if "orog" in store.group and not overwrite:
+                    result["skipped"].append(request.name)
+                else:
+                    ds, name, da = _static_field(path, request, data_set)
+                    store.check_grid(ds)
+                    store.write_static(name, da, request)
+                    ds.close()
+                    session.commit(f"{data_set} {frequency}: {request.name} ({name})")
+                    result["written"].append(request.name)
+                outer.update()
+                continue
             label = f"{request.name} {year}"
             outer.set_postfix_str(label)
             done = [
@@ -1259,7 +1438,8 @@ def download_cli(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
         prog="pism-download",
         description="Download single-level 2 m temperature, precipitation and snowfall from the CDS, one file per "
-        "request and year. Years already on disk are not downloaded again.",
+        "request and year, and the orography, one file in a static folder beside DEST. Files already on disk are "
+        "not downloaded again.",
     )
     _common_arguments(parser)
     parser.add_argument("--max-workers", type=int, default=5, help="Years of one request downloaded at a time.")

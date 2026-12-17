@@ -63,11 +63,27 @@ def test_carra2_requests_are_the_ones_already_downloaded(frequency, digests):
     assert found["snowfall"].variables == [reanalysis.CARRA2_SNOWFALL]
 
 
+def test_orography_is_one_static_file_shared_by_both_frequencies():
+    """
+    Reuse CARRA2's orography file in carra2/static, and request ERA5-Land's without a date.
+    """
+    for frequency in reanalysis.FREQUENCIES:
+        (orography,) = [r for r in reanalysis.requests("carra2", frequency) if r.static]
+        assert _request_key(orography.body) == "bd562f60"
+        assert orography.path(Path("carra2") / frequency, 1990) == Path(
+            "carra2/static/orography/_cds_reanalysis-pan-carra_orography_bd562f60_2000.nc"
+        )
+    land = reanalysis.requests("era5-land", "daily")[0]
+    assert land.static and land.dataset == reanalysis.ERA5_LAND_HOURLY
+    assert not {"year", "month", "day", "time"} & set(land.body)
+    assert reanalysis.requests("era5", "monthly")[0].body["time"] == ["00:00"]
+
+
 def test_era5_land_takes_accumulations_from_the_hourly_data():
     """
     Take ERA5-Land precipitation from the 00 UTC hourly field; its daily statistics have none.
     """
-    temperature, precipitation = reanalysis.requests("era5-land", "daily")
+    _, temperature, precipitation = reanalysis.requests("era5-land", "daily")
     assert temperature.dataset == reanalysis.ERA5_LAND_DAILY
     assert precipitation.dataset == reanalysis.ERA5_LAND_HOURLY
     assert precipitation.body["time"] == ["00:00"]
@@ -86,7 +102,7 @@ def test_plan_skips_years_on_disk_and_asks_for_the_next_first_of_january(tmp_pat
     tmp_path : pathlib.Path
         Pytest's temporary directory.
     """
-    temperature, precipitation = reanalysis.requests("era5-land", "daily")
+    _, temperature, precipitation = reanalysis.requests("era5-land", "daily")
     for request in (temperature, precipitation):
         path = request.path(tmp_path, 2000)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -96,6 +112,7 @@ def test_plan_skips_years_on_disk_and_asks_for_the_next_first_of_january(tmp_pat
     assert jobs["precipitation"].years == [2001]
     assert jobs["precipitation_edge"].years == [2002]
     assert jobs["precipitation_edge"].request.body["day"] == ["01"]
+    assert jobs["orography"].years == [reanalysis.STATIC_YEAR]
 
     precipitation.path(tmp_path, 2002).touch()
     names = [job.request.name for job in reanalysis.plan("era5-land", "daily", [2000, 2001], tmp_path)]
@@ -171,11 +188,17 @@ def write_era5(request: reanalysis.Request, dest: Path, year: int, stamps: pd.Da
     covered : pandas.DatetimeIndex
         The dates the steps cover, which the values encode.
     """
-    short = {"2m_temperature": ("t2m", 0.0), "total_precipitation": ("tp", 0.25), "snowfall": ("sf", 0.5)}
-    data = {
-        short[v][0]: (("valid_time", "latitude", "longitude"), value(covered, short[v][1]), {"units": "K"})
-        for v in request.variables
-    }
+    if request.static:
+        # Geopotential at one time: the latitude times g, so the orography is the latitude.
+        z = np.broadcast_to(LAT[:, None], (LAT.size, LON.size))[None] * reanalysis.GRAVITY
+        data = {"z": (("valid_time", "latitude", "longitude"), z.astype("float32"), {"units": "m**2 s**-2"})}
+        stamps = pd.DatetimeIndex([f"{reanalysis.STATIC_YEAR}-01-01"])
+    else:
+        short = {"2m_temperature": ("t2m", 0.0), "total_precipitation": ("tp", 0.25), "snowfall": ("sf", 0.5)}
+        data = {
+            short[v][0]: (("valid_time", "latitude", "longitude"), value(covered, short[v][1]), {"units": "K"})
+            for v in request.variables
+        }
     ds = xr.Dataset(
         data, coords={"valid_time": stamps, "latitude": LAT, "longitude": LON, "number": 0, "expver": "0001"}
     )
@@ -225,10 +248,10 @@ def test_ingest_era5_daily_in_any_order(tmp_path, monkeypatch):
 
     kwargs: dict[str, Any] = {"time_chunk": 40, "space_chunk": 2}
     first = reanalysis.ingest("era5", "daily", [2001], src, repo, **kwargs)
-    assert first["written"] == ["surface_temperature 2001", "precipitation 2001"]
+    assert first["written"] == ["orography", "surface_temperature 2001", "precipitation 2001"]
     reanalysis.ingest("era5", "daily", [1999], src, repo, **kwargs)
     again = reanalysis.ingest("era5", "daily", [1999, 2001], src, repo, **kwargs)
-    assert len(again["skipped"]) == 4 and not again["written"]
+    assert len(again["skipped"]) == 5 and not again["written"]
 
     ds = open_group(repo, "daily")
     assert ds["time"].values[0] == np.datetime64("1985-01-01")
@@ -243,6 +266,8 @@ def test_ingest_era5_daily_in_any_order(tmp_path, monkeypatch):
         assert ds[name].attrs["years"] == [1999, 2001]
     assert ds["t2m"].attrs["grid_mapping"] == "spatial_ref"
     assert "crs_wkt" in ds["spatial_ref"].attrs and "spatial_ref" in ds.coords
+    assert ds["orog"].dims == ("latitude", "longitude") and ds["orog"].attrs["units"] == "m"
+    np.testing.assert_allclose(ds["orog"].values[:, 0], ds["latitude"].values, rtol=1e-6)
 
 
 def test_ingest_era5_land_dates_accumulations_by_the_day_before(tmp_path):
@@ -256,8 +281,9 @@ def test_ingest_era5_land_dates_accumulations_by_the_day_before(tmp_path):
     """
     pytest.importorskip("icechunk")
     src, repo = tmp_path / "era5-land" / "daily", tmp_path / "era5-land.icechunk"
-    temperature, precipitation = reanalysis.requests("era5-land", "daily")
+    orography, temperature, precipitation = reanalysis.requests("era5-land", "daily")
     days = pd.date_range("2004-01-01", "2004-12-31", freq="D")
+    write_era5(orography, src, 2004, days, days)
     write_era5(temperature, src, 2004, days, days)
     write_era5(precipitation, src, 2004, days, days - pd.Timedelta(days=1))
     with pytest.raises(FileNotFoundError, match="edge|2005"):
@@ -294,6 +320,18 @@ def test_ingest_carra2_monthly_aligns_forecast_and_analysis(tmp_path, monkeypatc
     months = pd.date_range("2003-01-01", "2003-12-01", freq="MS")
     lat = np.linspace(60, 70, size * size).reshape(size, size)
     for request in reanalysis.requests("carra2", "monthly"):
+        big = np.pad(lat, ((0, 1), (0, 1)), mode="edge")
+        coords = {"latitude": (("y", "x"), big), "longitude": (("y", "x"), big + 200)}
+        if request.static:
+            # As the CDS delivers it: time as a scalar, no time dimension.
+            orog = xr.Dataset(
+                {"orog": (("y", "x"), big.astype("float32"), {"units": "m"})},
+                coords={**coords, "time": pd.Timestamp("2000-01-01")},
+            )
+            path = request.path(src, 2003)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            orog.to_netcdf(path)
+            continue
         if request.body["product_type"] == "forecast_based":
             stamps = months - pd.Timedelta(hours=12)
         else:
@@ -304,19 +342,16 @@ def test_ingest_carra2_monthly_aligns_forecast_and_analysis(tmp_path, monkeypatc
             name = short.get(variable, variable[:4])
             field = np.broadcast_to(np.arange(1, 13)[:, None, None], (12, size + 1, size + 1)).astype("float32")
             data[name] = (("time", "y", "x"), field, {"units": "kg m**-2"})
-        big = np.pad(lat, ((0, 1), (0, 1)), mode="edge")
-        ds = xr.Dataset(
-            data,
-            coords={"time": stamps, "latitude": (("y", "x"), big), "longitude": (("y", "x"), big + 200)},
-        )
+        ds = xr.Dataset(data, coords={"time": stamps, **coords})
         path = request.path(src, 2003)
         path.parent.mkdir(parents=True, exist_ok=True)
         ds.to_netcdf(path)
 
     result = reanalysis.ingest("carra2", "monthly", [2003], src, repo, space_chunk=2)
-    assert len(result["written"]) == 3
+    assert len(result["written"]) == 4
     ds = open_group(repo, "monthly")
-    assert set(ds.data_vars) == {"t2m", "tp", "titspf"}
+    assert set(ds.data_vars) == {"orog", "t2m", "tp", "titspf"}
+    np.testing.assert_allclose(ds["orog"].values, lat)
     assert "spatial_ref" in ds.coords and "latitude" in ds.coords
     assert ds.sizes["y"] == size and ds["x"].values[0] == reanalysis.CARRA2_ORIGIN
     year = ds.sel(time="2003")
@@ -336,8 +371,9 @@ def test_ingest_refuses_a_short_year(tmp_path):
     """
     pytest.importorskip("icechunk")
     src, repo = tmp_path / "era5" / "monthly", tmp_path / "era5.icechunk"
-    (request,) = reanalysis.requests("era5", "monthly")
+    orography, request = reanalysis.requests("era5", "monthly")
     months = pd.date_range("2002-02-01", "2002-12-01", freq="MS")
+    write_era5(orography, src, 2002, months, months)
     write_era5(request, src, 2002, months, months)
     with pytest.raises(ValueError, match="11 steps instead of 12"):
         reanalysis.ingest("era5", "monthly", [2002], src, repo)
