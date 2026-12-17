@@ -18,10 +18,28 @@ loc = 50
 scale = 150
 distribution = "uniform"
 
-['basal_yield_stress.mohr_coulomb.till_phi_default']
+['basal_yield_stress.mohr_coulomb.topg_to_phi.phi_max']
 
-loc = 20
-scale = 20
+loc = 30
+scale = 15
+distribution = "uniform"
+
+['basal_yield_stress.mohr_coulomb.topg_to_phi.phi_min']
+
+loc = 15
+scale = 15
+distribution = "uniform"
+
+['basal_yield_stress.mohr_coulomb.topg_to_phi.topg_max']
+
+loc = 1000
+scale = 1000
+distribution = "uniform"
+
+['basal_yield_stress.mohr_coulomb.topg_to_phi.topg_min']
+
+loc = 0
+scale = 1000
 distribution = "uniform"
 
 ['stress_balance.blatter.enhancement_factor']
