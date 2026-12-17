@@ -104,6 +104,13 @@ _YEAR_RE = re.compile(r"_(\d{4})\.nc$")
 # only reach us on a re-publication, and files already downloaded stay wrong.
 UNIT_OVERRIDES = {"so": "g/kg", "tf": "deg_C"}
 
+#: Calendar of the climate, climate-gradient and ocean forcing files. The
+#: ISMIP7 sources come in each GCM's own calendar (365-day for CESM2-WACCM),
+#: but the forcings are monthly and annual means that are put on a fresh
+#: time axis anyway, and the runs, the CalFin retreat masks and the
+#: observations are all on the standard calendar, so the forcings are too.
+FORCING_CALENDAR = "standard"
+
 
 def _split_source_spec(spec: str | None) -> tuple[str | None, str]:
     """
@@ -535,7 +542,7 @@ def _process_single_forcing(
     fields: list[str],
     ismip7_to_pism: dict[str, str],
     freq: str = "1mon",
-    calendar: str = "365_day",
+    calendar: str = FORCING_CALENDAR,
     data_path: Path | None = None,
     staging_path: Path | None = None,
     source: str | None = None,
@@ -582,7 +589,8 @@ def _process_single_forcing(
     freq : str, optional
         Frequency string for CDO time axis. Default is "1mon".
     calendar : str, optional
-        Calendar type for CDO time axis. Default is "365_day".
+        CF calendar the output time axis is written in, whatever the
+        sources use. Default :data:`FORCING_CALENDAR` (``"standard"``).
     data_path : pathlib.Path or None, optional
         If given, read forcing files from this local mirror of the original
         Globus tree instead of downloading. Files are looked up with their
@@ -773,17 +781,18 @@ def _process_single_forcing(
     if forcing == "climate":
         monthly_fields = [f for f in fields if f not in annual_fields_set]
         annual_fields = [f for f in fields if f in annual_fields_set]
-        groups: list[tuple[str, list[str], str, str]] = []
+        # (label, fields, time-axis step, bounds frequency, first timestamp)
+        groups: list[tuple[str, list[str], str, str, str]] = []
         if monthly_fields:
-            groups.append(("climate", monthly_fields, freq, "01-16 12:00"))
+            groups.append(("climate", monthly_fields, freq, freq, "01-16 12:00"))
         if annual_fields:
-            # Mid-year anchor for the annual gradient timestamps. CDO's
-            # ``settbounds`` only accepts hour/day/month frequency tokens,
-            # so use ``12month`` (which both ``settbounds`` and ``settaxis``
-            # parse as one calendar year) instead of ``1yr``.
-            groups.append(("climate_gradient", annual_fields, "12month", "07-02 12:00"))
+            # One record a year, stamped mid-year and bounded by the year.
+            # ``settaxis`` steps by ``12month``, but ``settbounds,12month``
+            # bounds each record by its own month (July 1 to August 1);
+            # ``settbounds,year`` gives January 1 to January 1.
+            groups.append(("climate_gradient", annual_fields, "12month", "year", "07-02 12:00"))
     else:
-        groups = [(forcing, fields, freq, "01-16 12:00")]
+        groups = [(forcing, fields, freq, freq, "01-16 12:00")]
 
     # Intermediates (cdo ``mergetime`` tmps) live under ``staging_path``
     # instead of ``output_path``. The tempdir is removed on ``with`` exit,
@@ -793,7 +802,7 @@ def _process_single_forcing(
     with tempfile.TemporaryDirectory(prefix=f"_ismip7_{gcm}_{pathway}_{forcing}_", dir=str(staging_root)) as _tmp:
         tmp_root = Path(_tmp)
 
-        for label, sub_fields, sub_freq, time_anchor in groups:
+        for label, sub_fields, sub_freq, bounds_freq, time_anchor in groups:
             tmps = [
                 _merge_one_var(tmp_root, f"{pathway}_{label}", pathway, start_year, end_year, m_var)
                 for m_var in sub_fields
@@ -812,7 +821,7 @@ def _process_single_forcing(
             cdo.setmisstoc(
                 0,
                 input=(
-                    f"-setgrid,{str(grid_file)} -settbounds,{sub_freq} "
+                    f"-setgrid,{str(grid_file)} -settbounds,{bounds_freq} "
                     f"-setreftime,1850-01-01 -settunits,hours -setcalendar,{calendar} "
                     f"-settaxis,'{start_year}-{time_anchor},,{sub_freq}' -merge [ "
                     + " ".join(str(p.resolve()) for p in tmps)
@@ -2282,6 +2291,7 @@ def prepare_ismip7_forcing(
                 short_hand,
                 fields,
                 ismip7_to_pism,
+                calendar=FORCING_CALENDAR,
                 data_path=data_path,
                 staging_path=staging_path,
                 source=source,
