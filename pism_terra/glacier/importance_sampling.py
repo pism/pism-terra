@@ -68,6 +68,9 @@ DEFAULT_N_SAMPLES = 10_000
 DEFAULT_N_BOOT = 500
 DEFAULT_REDUCTION = "blocks"
 DEFAULT_ACF_THRESHOLD = 1.0 / np.e
+DEFAULT_PREFIX = "dh"
+#: Observed speed error derived from the component errors when the file has none.
+SPEED_ERROR = "v_err"
 
 rc_params = {
     "axes.linewidth": 0.15,
@@ -109,9 +112,11 @@ def parse_variable(spec: str) -> tuple[str, str, str]:
     return parts[0], parts[1], parts[2]
 
 
-def find_dh_files(run_dir: Path | str, start: str = DH_START, end: str = DH_END) -> dict[str, list[Path]]:
+def find_dh_files(
+    run_dir: Path | str, start: str = DH_START, end: str = DH_END, prefix: str = DEFAULT_PREFIX
+) -> dict[str, list[Path]]:
     """
-    Group the project's ``dh`` files by glacier.
+    Group the project's per-member files by glacier.
 
     Parameters
     ----------
@@ -121,6 +126,10 @@ def find_dh_files(run_dir: Path | str, start: str = DH_START, end: str = DH_END)
         Start date in the file names.
     end : str, optional
         End date in the file names.
+    prefix : str, optional
+        File-name prefix: ``dh`` for the post-processed elevation change,
+        ``state`` for PISM's final states. A run that failed has a suffix
+        after the end date and is left out.
 
     Returns
     -------
@@ -128,7 +137,7 @@ def find_dh_files(run_dir: Path | str, start: str = DH_START, end: str = DH_END)
         ``{rgi_id: [files]}``, sorted by glacier and file name.
     """
     groups: dict[str, list[Path]] = {}
-    for file in find_model_files(run_dir, pattern=f"dh_*_id_*_uq_*_{start}_{end}.nc"):
+    for file in find_model_files(run_dir, pattern=f"{prefix}_*_id_*_uq_*_{start}_{end}.nc"):
         match = RGI_PATTERN.search(file.name)
         if match:
             groups.setdefault(match.group(1), []).append(file)
@@ -191,7 +200,64 @@ def to_units(ds: xr.Dataset, targets: Mapping[str, str]) -> xr.Dataset:
     return quantified.pint.to(conversions).pint.dequantify()
 
 
-def load_observations(path: Path | str, variables: Sequence[tuple[str, str, str]]) -> xr.Dataset:
+def find_obs_file(data_root: Path, rgi_id: str) -> Path | None:
+    """
+    Locate a glacier's observation file.
+
+    Parameters
+    ----------
+    data_root : Path
+        Staging tree or project directory.
+    rgi_id : str
+        Glacier.
+
+    Returns
+    -------
+    Path or None
+        ``<rgi_id>/input/obs_<rgi_id>.nc`` (staging tree) or
+        ``<rgi_id>/output/observations/obs_<rgi_id>.nc`` (run output),
+        whichever exists first; None if neither does.
+    """
+    for sub in (Path("input"), Path("output") / "observations"):
+        path = data_root / rgi_id / sub / f"obs_{rgi_id}.nc"
+        if path.is_file():
+            return path
+    return None
+
+
+def speed_error(ds: xr.Dataset) -> xr.DataArray:
+    """
+    Propagate the velocity component errors to the speed.
+
+    For ``v = sqrt(vx**2 + vy**2)`` with independent component errors,
+    ``sigma_v = sqrt((vx * sigma_vx)**2 + (vy * sigma_vy)**2) / v``; where
+    ``v`` is zero the larger component error is used.
+
+    Parameters
+    ----------
+    ds : xarray.Dataset
+        Holding ``vx``, ``vy``, ``vx_error`` and ``vy_error`` in one unit.
+
+    Returns
+    -------
+    xarray.DataArray
+        :data:`SPEED_ERROR`, in the units of ``vx``.
+    """
+    vx, vy, ex, ey = (ds[k] for k in ("vx", "vy", "vx_error", "vy_error"))
+    speed = np.hypot(vx, vy)
+    err = np.sqrt((vx * ex) ** 2 + (vy * ey) ** 2) / speed.where(speed > 0)
+    err = err.fillna(np.maximum(ex, ey)).astype("float32")
+    err.attrs = {"units": ds["vx"].attrs.get("units", ""), "long_name": "1-sigma error of the ice speed"}
+    return err.rename(SPEED_ERROR)
+
+
+def load_observations(
+    path: Path | str,
+    variables: Sequence[tuple[str, str, str]],
+    error_floor: float = 0.0,
+    relative_error_floor: float = 0.0,
+    ice_only: bool = False,
+) -> xr.Dataset:
     """
     Open a glacier's observation file and express each uncertainty in its variable's units.
 
@@ -202,6 +268,18 @@ def load_observations(path: Path | str, variables: Sequence[tuple[str, str, str]
     variables : sequence of tuple of str
         ``(sim_var, obs_var, obs_std_var)`` triples; only the observed
         variables (plus ``landice``, when present) are kept.
+    error_floor : float, optional
+        Smallest observed error, in the units of the observed variable:
+        each error becomes ``max(error, error_floor, relative_error_floor *
+        |obs|)``. ITS_LIVE stores its errors in whole m/yr, so most slow ice
+        has an error of 0 that is a rounding artefact, not a perfect
+        measurement. 0 (the default) leaves the errors alone.
+    relative_error_floor : float, optional
+        Smallest observed error as a fraction of the observed value.
+    ice_only : bool, optional
+        Keep only cells with ``landice == 1``. ITS_LIVE speeds off the ice
+        are fill zeros, not measurements, and with an error floor they would
+        otherwise count as observed.
 
     Returns
     -------
@@ -209,16 +287,60 @@ def load_observations(path: Path | str, variables: Sequence[tuple[str, str, str]
         Observations with plain arrays and ``units`` attributes.
     """
     ds = xr.open_dataset(path)
+    components = ("vx", "vy", "vx_error", "vy_error")
+    if any(obs_std == SPEED_ERROR for _, _, obs_std in variables) and SPEED_ERROR not in ds:
+        if all(c in ds for c in components):
+            ds[SPEED_ERROR] = speed_error(ds[list(components)].load())
+            logger.info("%s: %s derived from vx_error and vy_error", Path(path).name, SPEED_ERROR)
     keep = {v for _, obs_var, obs_std in variables for v in (obs_var, obs_std)} & set(ds.data_vars)
     if "landice" in ds:
         keep.add("landice")
     ds = ds[sorted(keep)].load()
+    if ice_only:
+        if "landice" not in ds:
+            raise ValueError(f"{Path(path).name}: ice_only needs a landice mask")
+        for _, obs_var, _ in variables:
+            if obs_var in ds:
+                ds[obs_var] = ds[obs_var].where(ds["landice"] == 1)
     targets = {
         obs_std: ds[obs_var].attrs["units"]
         for _, obs_var, obs_std in variables
         if obs_var in ds and obs_std in ds and "units" in ds[obs_var].attrs
     }
-    return to_units(ds, targets)
+    ds = to_units(ds, targets)
+    for _, obs_var, obs_std in variables:
+        if obs_var in ds and obs_std in ds and (error_floor > 0 or relative_error_floor > 0):
+            floor = np.maximum(error_floor, relative_error_floor * abs(ds[obs_var]))
+            raised = int((ds[obs_var].notnull() & (ds[obs_std] < floor)).sum())
+            attrs = ds[obs_std].attrs
+            ds[obs_std] = np.maximum(ds[obs_std].fillna(0), floor).where(ds[obs_var].notnull())
+            ds[obs_std].attrs = {**attrs, "error_floor": error_floor, "relative_error_floor": relative_error_floor}
+            logger.info(
+                "%s: %s raised to max(%g, %g * |%s|) in %d of %d cells",
+                Path(path).name,
+                obs_std,
+                error_floor,
+                relative_error_floor,
+                obs_var,
+                raised,
+                int(ds[obs_var].notnull().sum()),
+            )
+    for _, obs_var, obs_std in variables:
+        if obs_var in ds and obs_std in ds:
+            # A cell without a positive error carries no likelihood (it would
+            # be -inf + inf); say how many there are instead of losing them quietly.
+            bad = ds[obs_var].notnull() & ~(ds[obs_std] > 0)
+            if int(bad.sum()):
+                logger.warning(
+                    "%s: %d of %d cells with %s have no positive %s and are left out",
+                    Path(path).name,
+                    int(bad.sum()),
+                    int(ds[obs_var].notnull().sum()),
+                    obs_var,
+                    obs_std,
+                )
+                ds[obs_var] = ds[obs_var].where(~bad)
+    return ds
 
 
 def load_ensemble(files: Sequence[Path], obs: xr.Dataset, variables: Sequence[tuple[str, str, str]]) -> xr.Dataset:
@@ -659,6 +781,9 @@ def benchmark_one(
     min_members: int,
     reduction: str,
     acf_threshold: float,
+    error_floor: float = 0.0,
+    relative_error_floor: float = 0.0,
+    ice_only: bool = False,
 ) -> tuple[xr.Dataset, pd.DataFrame, pd.DataFrame, pd.DataFrame] | None:
     """
     Load one glacier's observations and ensemble and benchmark them, or explain why not.
@@ -693,6 +818,10 @@ def benchmark_one(
         How the likelihood collapses the cells.
     acf_threshold : float
         Autocorrelation level defining the decorrelation length and block side.
+    error_floor, relative_error_floor : float, optional
+        Smallest observed error; see :func:`load_observations`.
+    ice_only : bool, optional
+        Compare only cells with ``landice == 1``.
 
     Returns
     -------
@@ -701,9 +830,9 @@ def benchmark_one(
         glacier's parameter table, or ``None`` when the glacier was skipped
         (the reason is logged).
     """
-    obs_file = data_root / rgi_id / "input" / f"obs_{rgi_id}.nc"
-    if not obs_file.is_file():
-        logger.warning("%s: no observations at %s, skipped", rgi_id, obs_file)
+    obs_file = find_obs_file(data_root, rgi_id)
+    if obs_file is None:
+        logger.warning("%s: no obs_%s.nc below %s, skipped", rgi_id, rgi_id, data_root / rgi_id)
         return None
     try:
         uq_df = load_uq_parameters(run_dir, rgi_id)
@@ -714,7 +843,9 @@ def benchmark_one(
         logger.warning("%s: only %d member(s) finished, fewer than %d, skipped", rgi_id, len(files), min_members)
         return None
     logger.info("%s: %d members", rgi_id, len(files))
-    obs = load_observations(obs_file, variables)
+    obs = load_observations(
+        obs_file, variables, error_floor=error_floor, relative_error_floor=relative_error_floor, ice_only=ice_only
+    )
     if not any(obs_var in obs and obs_std in obs for _, obs_var, obs_std in variables):
         logger.warning("%s: %s has none of the observed variables, skipped", rgi_id, obs_file.name)
         return None
@@ -754,6 +885,10 @@ def run_pipeline(
     acf_threshold: float = DEFAULT_ACF_THRESHOLD,
     start: str = DH_START,
     end: str = DH_END,
+    prefix: str = DEFAULT_PREFIX,
+    error_floor: float = 0.0,
+    relative_error_floor: float = 0.0,
+    ice_only: bool = False,
 ) -> pd.DataFrame:
     """
     Importance-sample every glacier of a project and combine them.
@@ -793,6 +928,13 @@ def run_pipeline(
         Start date of the ``dh`` files.
     end : str, optional
         End date of the ``dh`` files.
+    prefix : str, optional
+        File-name prefix of the member files, ``dh`` or ``state``.
+    error_floor, relative_error_floor : float, optional
+        Smallest observed error, absolute and as a fraction of the observed
+        value; see :func:`load_observations`.
+    ice_only : bool, optional
+        Compare only cells with ``landice == 1``.
 
     Returns
     -------
@@ -803,10 +945,10 @@ def run_pipeline(
     data_root = Path(data_path).expanduser() if data_path is not None else run_dir
     output_path = Path(output_path).expanduser()
     output_path.mkdir(parents=True, exist_ok=True)
-    groups = find_dh_files(run_dir, start=start, end=end)
+    groups = find_dh_files(run_dir, start=start, end=end, prefix=prefix)
     if not groups:
-        raise FileNotFoundError(f"no dh_*_id_*_uq_*_{start}_{end}.nc below {run_dir}")
-    logger.info("%d glacier(s) with dh files below %s", len(groups), run_dir)
+        raise FileNotFoundError(f"no {prefix}_*_id_*_uq_*_{start}_{end}.nc below {run_dir}")
+    logger.info("%d glacier(s) with %s files below %s", len(groups), prefix, run_dir)
 
     summaries, tables = [], []
     log_likes: dict[str, dict[str, xr.DataArray]] = {}
@@ -830,6 +972,9 @@ def run_pipeline(
                 min_members=min_members,
                 reduction=reduction,
                 acf_threshold=acf_threshold,
+                error_floor=error_floor,
+                relative_error_floor=relative_error_floor,
+                ice_only=ice_only,
             )
             if summary_and_table is None:
                 continue
@@ -932,11 +1077,12 @@ def main(argv: Sequence[str] | None = None) -> pd.DataFrame:
         description="Importance-sample every glacier UQ ensemble of a project against its observed elevation change.",
         formatter_class=ArgumentDefaultsHelpFormatter,
     )
-    parser.add_argument("RUN_DIR", help="Project directory searched recursively for dh_*_id_*_uq_*.nc files.")
+    parser.add_argument("RUN_DIR", help="Project directory searched recursively for <prefix>_*_id_*_uq_*.nc files.")
     parser.add_argument(
         "--data-path",
         default=None,
-        help="Staging tree with <rgi_id>/input/obs_<rgi_id>.nc; defaults to RUN_DIR.",
+        help="Tree with <rgi_id>/input/obs_<rgi_id>.nc or <rgi_id>/output/observations/obs_<rgi_id>.nc; "
+        "defaults to RUN_DIR.",
     )
     parser.add_argument(
         "--output-path",
@@ -981,8 +1127,33 @@ def main(argv: Sequence[str] | None = None) -> pd.DataFrame:
     parser.add_argument(
         "--min-members", type=int, default=2, help="Skip glaciers with fewer finished ensemble members than this."
     )
-    parser.add_argument("--start", default=DH_START, help="Start date in the dh file names.")
-    parser.add_argument("--end", default=DH_END, help="End date in the dh file names.")
+    parser.add_argument("--start", default=DH_START, help="Start date in the member file names.")
+    parser.add_argument("--end", default=DH_END, help="End date in the member file names.")
+    parser.add_argument(
+        "--prefix",
+        default=DEFAULT_PREFIX,
+        help="Prefix of the member files: 'dh' (post-processed elevation change) or 'state' (final states, "
+        "e.g. with --variable velsurf_mag:v:v_err). v_err is derived from vx_error and vy_error when absent.",
+    )
+    parser.add_argument(
+        "--error-floor",
+        type=float,
+        default=0.0,
+        help="Smallest observed error, in the observed variable's units; ITS_LIVE rounds its errors to whole "
+        "m/yr, so slow ice has errors of 0.",
+    )
+    parser.add_argument(
+        "--relative-error-floor",
+        type=float,
+        default=0.0,
+        help="Smallest observed error as a fraction of the observed value; combined with --error-floor by max.",
+    )
+    parser.add_argument(
+        "--ice-only",
+        action="store_true",
+        default=False,
+        help="Compare only cells with landice == 1 (ITS_LIVE speeds off the ice are fill zeros).",
+    )
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     output_path = Path(args.output_path).expanduser()
@@ -1003,6 +1174,10 @@ def main(argv: Sequence[str] | None = None) -> pd.DataFrame:
         acf_threshold=args.acf_threshold,
         start=args.start,
         end=args.end,
+        prefix=args.prefix,
+        error_floor=args.error_floor,
+        relative_error_floor=args.relative_error_floor,
+        ice_only=args.ice_only,
     )
 
 
