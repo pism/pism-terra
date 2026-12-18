@@ -26,8 +26,8 @@ distribution = "uniform"
 
 ['basal_yield_stress.mohr_coulomb.topg_to_phi.phi_min']
 
-loc = 15
-scale = 15
+loc = 10
+scale = 20
 distribution = "uniform"
 
 ['basal_yield_stress.mohr_coulomb.topg_to_phi.topg_max']
