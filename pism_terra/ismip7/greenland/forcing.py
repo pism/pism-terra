@@ -781,18 +781,18 @@ def _process_single_forcing(
     if forcing == "climate":
         monthly_fields = [f for f in fields if f not in annual_fields_set]
         annual_fields = [f for f in fields if f in annual_fields_set]
-        # (label, fields, time-axis step, bounds frequency, first timestamp)
+        # (label, fields, time-axis step, bounds frequency, first date and time)
         groups: list[tuple[str, list[str], str, str, str]] = []
         if monthly_fields:
-            groups.append(("climate", monthly_fields, freq, freq, "01-16 12:00"))
+            groups.append(("climate", monthly_fields, freq, freq, "01-16,12:00:00"))
         if annual_fields:
             # One record a year, stamped mid-year and bounded by the year.
             # ``settaxis`` steps by ``12month``, but ``settbounds,12month``
             # bounds each record by its own month (July 1 to August 1);
             # ``settbounds,year`` gives January 1 to January 1.
-            groups.append(("climate_gradient", annual_fields, "12month", "year", "07-02 12:00"))
+            groups.append(("climate_gradient", annual_fields, "12month", "year", "07-02,12:00:00"))
     else:
-        groups = [(forcing, fields, freq, freq, "01-16 12:00")]
+        groups = [(forcing, fields, freq, freq, "01-16,12:00:00")]
 
     # Intermediates (cdo ``mergetime`` tmps) live under ``staging_path``
     # instead of ``output_path``. The tempdir is removed on ``with`` exit,
@@ -815,6 +815,9 @@ def _process_single_forcing(
             out_file = output_path / Path(
                 f"ismip7_greenland_{label}_{pathway}_{gcm}_{version}_{start_year}_{end_year}.nc"
             )
+            # ``settaxis`` takes ``date,time,increment``: a time written into
+            # the date (``1958-01-16 12:00``) is dropped, and the records
+            # land at midnight instead of noon.
             # ``-merge`` is variadic; ``[ ... ]`` delimits the file list
             # so python-cdo doesn't misinterpret the ``output=`` argument
             # as another input stream.
@@ -823,7 +826,7 @@ def _process_single_forcing(
                 input=(
                     f"-setgrid,{str(grid_file)} -settbounds,{bounds_freq} "
                     f"-setreftime,1850-01-01 -settunits,hours -setcalendar,{calendar} "
-                    f"-settaxis,'{start_year}-{time_anchor},,{sub_freq}' -merge [ "
+                    f"-settaxis,{start_year}-{time_anchor},{sub_freq} -merge [ "
                     + " ".join(str(p.resolve()) for p in tmps)
                     + " ]"
                 ),

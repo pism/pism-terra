@@ -184,6 +184,9 @@ def test_forcings_are_written_on_the_standard_calendar(
             bounds = ds[ds["time"].attrs["bounds"]].values
             years = sorted({t.year for t in ds["time"].values})
             assert years == list(YEARS)
+            # Records sit at noon (``settaxis`` dropped a time written into
+            # the date, which put them at midnight).
+            assert {(t.hour, t.minute) for t in ds["time"].values} == {(12, 0)}
             if "gradient" in path.name:
                 # One record a year, mid-year, bounded by the whole year (it
                 # was bounded by July alone).

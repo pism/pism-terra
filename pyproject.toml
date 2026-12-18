@@ -33,7 +33,7 @@ dependencies = [
     "cmcrameri",
     "cmglaciology",
     "cmweather",
-    "dask[distributed,dataframe]",
+    "dask[distributed,dataframe]>=2026.11",
     "dem_stitcher",
     "earthaccess",
     "ecmwf-datastores-client",

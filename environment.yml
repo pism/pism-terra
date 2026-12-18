@@ -16,8 +16,11 @@ dependencies:
   - cmcrameri
   - cmweather
   - cycler
-  - dask
-  - distributed   # dask[distributed,dataframe] is dask and distributed for conda
+  - dask>=2026.11
+  # dask[distributed,dataframe] is dask and distributed for conda. 2026.11 or
+  # later: older releases stop the dashboard with bokeh's synchronous stop(),
+  # which bokeh 3.10 (required by panel 1.11) refuses, so Client.close() fails.
+  - distributed>=2026.11
   - dem_stitcher
   - earthaccess
   - ecmwf-datastores-client
