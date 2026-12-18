@@ -278,6 +278,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 gcms=gcms,
                 version=version,
                 data_path=data_path,
+                month_offset=config["forcing"].get("month_offset", {}),
                 n_workers=ntasks,
                 force_overwrite=force_overwrite,
             )

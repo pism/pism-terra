@@ -1,5 +1,5 @@
 ismip7_to_pism = {"acabf" = "climatic_mass_balance", "runoff" = "water_input_rate", "tas" = "ice_surface_temp", "TF" = "theta_ocean", "geothermal_heat_flux1" = "bheatflx"}
-version = "v4"
+version = "v5"
 bucket = "pism-cloud-data"
 prefix = "kitp/input"
 baseline = "hirham5"
@@ -24,6 +24,13 @@ y_bounds = [-3412550.0, -604550.0]
 
 bucket = "pism-cloud-data"
 prefix = "kitp/kitp_forcing_raw"
+
+[forcing.month_offset]
+
+# Months added to the month each raw record's time bounds give. CESM2's PAMIP
+# bounds are one month late (CESM stamps each monthly mean at the end of its
+# month), so the record bounded as January holds December.
+CESM2 = -1
 
 [gcms]
 

@@ -722,6 +722,203 @@ def _raw_forcing_files(forcing_path: Path, gcm: str, pd_forcing: str, ff: str) -
     }
 
 
+def _orog_file(forcing_path: Path, gcm: str) -> Path | None:
+    """
+    Return the CMIP6 ``orog`` (surface altitude) file of one GCM.
+
+    Parameters
+    ----------
+    forcing_path : Path
+        Local root of the raw forcing tree.
+    gcm : str
+        GCM name.
+
+    Returns
+    -------
+    Path or None
+        ``<forcing_path>/<gcm>/orog_fx_<gcm>_*.nc``, or ``None`` if there is none.
+
+    Raises
+    ------
+    ValueError
+        If more than one orography file is found for ``gcm``.
+    """
+    files = sorted((forcing_path / gcm).glob(f"orog_fx_{gcm}_*.nc"))
+    if len(files) > 1:
+        raise ValueError(f"More than one orography file for {gcm}: {[f.name for f in files]}")
+    return files[0] if files else None
+
+
+def _record_months(ds: xr.Dataset, source: str = "") -> np.ndarray:
+    """
+    Return the calendar month (1-12) of each time record, read from its bounds.
+
+    The month is that of the midpoint of each record's time bounds, so the
+    record order in the file and any ``time`` labels are not trusted (the PAMIP
+    files label their records January-December but start in December).
+
+    Parameters
+    ----------
+    ds : xarray.Dataset
+        Dataset opened with ``decode_times=False``.
+    source : str, optional
+        Name used in error messages.
+
+    Returns
+    -------
+    numpy.ndarray
+        Month of each record, in file order.
+
+    Raises
+    ------
+    ValueError
+        If the bounds are missing or carry no units.
+    """
+    time = ds["time"]
+    bounds_name = time.attrs.get("bounds")
+    if bounds_name not in ds:
+        bounds_name = next((b for b in ("time_bnds", "time_bounds") if b in ds), None)
+    if bounds_name is None:
+        raise ValueError(f"{source}: no time bounds to read the months from")
+    bounds = ds[bounds_name]
+    units = bounds.attrs.get("units") or time.attrs.get("units")
+    calendar = bounds.attrs.get("calendar") or time.attrs.get("calendar", "standard")
+    if not units:
+        raise ValueError(f"{source}: time bounds '{bounds_name}' have no units")
+    mid = bounds.values.astype("float64").mean(axis=1)
+    return np.array([d.month for d in cftime.num2date(mid, units, calendar)])
+
+
+def _monthly_climatology(path: Path, var: str, units: str, month_offset: int = 0) -> xr.DataArray:
+    """
+    Read a 12-record monthly field, ordered January to December, in ``units``.
+
+    Parameters
+    ----------
+    path : Path
+        NetCDF file holding ``var`` on ``(time, lat, lon)``.
+    var : str
+        Variable name.
+    units : str
+        Target units (``"K"`` or ``"kg m^-2 s^-1"``).
+    month_offset : int, optional
+        Months added to the month read from the time bounds, for files whose
+        bounds are known to be shifted (e.g. ``-1`` for CESM2, whose bounds are
+        one month late). Default 0.
+
+    Returns
+    -------
+    xarray.DataArray
+        ``var`` on ``(month, lat, lon)`` with ``month`` = 1..12.
+
+    Raises
+    ------
+    ValueError
+        If the file does not hold each calendar month exactly once.
+    """
+    with xr.open_dataset(path, decode_times=False) as ds:
+        months = (_record_months(ds, source=str(path)) - 1 + month_offset) % 12 + 1
+        if sorted(months.tolist()) != list(range(1, 13)):
+            raise ValueError(f"{path}: expected one record per calendar month, found months {months.tolist()}")
+        if var == "pr":
+            scale = _precipitation_scale(path, var)
+            values = ds[var].values.astype("float64") * scale
+        else:
+            src_units = ds[var].attrs.get("units")
+            if not src_units:
+                raise ValueError(f"{path}: '{var}' has no units attribute")
+            values = ureg.Quantity(ds[var].values.astype("float64"), src_units).to(units).magnitude
+        da = xr.DataArray(
+            values,
+            dims=("month", "lat", "lon"),
+            coords={"month": months, "lat": ds["lat"].values, "lon": ds["lon"].values},
+            attrs={"units": units},
+        )
+    return da.sortby("month")
+
+
+def _check_seasonal_cycle(air_temp: xr.DataArray, source: str = "") -> None:
+    """
+    Check that a monthly temperature climatology has its months in the right place.
+
+    The 30-70 N mean near-surface temperature of every model is warmest in July
+    and coldest in January, so a field ordered from wrong time bounds shows up
+    as a shifted extreme.
+
+    Parameters
+    ----------
+    air_temp : xarray.DataArray
+        Temperature on ``(month, lat, lon)``, ordered January to December.
+    source : str, optional
+        Name used in the error message.
+
+    Raises
+    ------
+    ValueError
+        If the 30-70 N mean is not warmest in July and coldest in January.
+    """
+    band = air_temp.where((air_temp["lat"] > 30) & (air_temp["lat"] < 70)).mean(("lat", "lon"))
+    months = band["month"].values
+    warmest, coldest = int(months[int(band.argmax())]), int(months[int(band.argmin())])
+    if (warmest, coldest) != (7, 1):
+        raise ValueError(
+            f"{source}: 30-70N mean temperature is warmest in month {warmest} and coldest in month {coldest} "
+            "(expected 7 and 1); its time bounds are probably shifted. Set [forcing.month_offset] for this GCM."
+        )
+
+
+def _orography(path: Path, like: xr.DataArray) -> xr.DataArray:
+    """
+    Read a GCM's surface altitude in m and check it is on the forcing grid.
+
+    Parameters
+    ----------
+    path : Path
+        CMIP6 ``orog`` file.
+    like : xarray.DataArray
+        A forcing field whose ``lat``/``lon`` the orography must match.
+
+    Returns
+    -------
+    xarray.DataArray
+        Surface altitude (m) on ``(lat, lon)``.
+
+    Raises
+    ------
+    ValueError
+        If the orography is on a different grid than the forcing.
+    """
+    with xr.open_dataset(path, decode_times=False) as ds:
+        orog = ds["orog"]
+        if orog.shape != (like.sizes["lat"], like.sizes["lon"]) or not (
+            np.allclose(ds["lat"].values, like["lat"].values, atol=1e-4)
+            and np.allclose(ds["lon"].values, like["lon"].values, atol=1e-4)
+        ):
+            raise ValueError(f"{path}: orography grid {orog.shape} does not match the forcing grid")
+        values = ureg.Quantity(orog.values.astype("float64"), orog.attrs.get("units", "m")).to("m").magnitude
+    return xr.DataArray(values, dims=("lat", "lon"), coords={"lat": like["lat"], "lon": like["lon"]})
+
+
+def _grid_template(path: Path) -> xr.Dataset:
+    """
+    Return the horizontal coordinates (and their bounds) of a raw forcing file.
+
+    Parameters
+    ----------
+    path : Path
+        Raw forcing file.
+
+    Returns
+    -------
+    xarray.Dataset
+        ``lat``/``lon`` with attributes and, where present, ``lat_bnds``/``lon_bnds``.
+    """
+    with xr.open_dataset(path, decode_times=False) as ds:
+        keep = [v for v in ("lat", "lon", "lat_bnds", "lon_bnds") if v in ds.variables]
+        grid = ds[keep].load()
+    return grid.drop_vars([v for v in grid.coords if v not in ("lat", "lon")])
+
+
 def prepare_anomalies(
     output_path: Path | str,
     bucket: str,
@@ -729,6 +926,7 @@ def prepare_anomalies(
     gcms: dict,
     version: str,
     data_path: Path | str | None = None,
+    month_offset: dict[str, int] | None = None,
     n_workers: int = 4,
     force_overwrite: bool = False,
 ) -> list[Path]:
@@ -756,6 +954,9 @@ def prepare_anomalies(
     data_path : Path or str or None, optional
         Local directory the raw forcing is downloaded to (under ``prefix``).
         Defaults to ``output_path``.
+    month_offset : dict[str, int] or None, optional
+        Per-GCM months added to the month read from the raw files' time bounds,
+        for models whose bounds are shifted (e.g. ``{"CESM2": -1}``).
     n_workers : int, optional
         Number of dask workers, by default 4.
     force_overwrite : bool, default ``False``
@@ -774,26 +975,29 @@ def prepare_anomalies(
     output_path.mkdir(parents=True, exist_ok=True)
     forcing_path = Path(data_path if data_path is not None else output_path) / Path(prefix)
 
-    height_file = forcing_path / Path("height.nc")
-
     # Build list of (gcm, pd_forcing, ff_forcing) tasks from per-GCM forcing pairs [[future, present], ...]
     tasks = [(gcm, pair[1], pair[0]) for gcm, pairs in gcms.items() for pair in pairs]
 
-    required = {height_file} | {
+    required = {
         f for gcm, pd_forcing, ff in tasks for f in _raw_forcing_files(forcing_path, gcm, pd_forcing, ff).values()
     }
     missing = sorted(f for f in required if not f.exists())
-    if missing or force_overwrite:
+    missing_orog = sorted(gcm for gcm in gcms if _orog_file(forcing_path, gcm) is None)
+    if missing or missing_orog or force_overwrite:
         logger.info(
-            "Syncing raw KITP forcing s3://%s/%s -> %s (%d of %d files missing)",
+            "Syncing raw KITP forcing s3://%s/%s -> %s (%d of %d files and %d orography files missing)",
             bucket,
             prefix,
             forcing_path,
             len(missing),
             len(required),
+            len(missing_orog),
         )
         s3_to_local(bucket, prefix=prefix, dest=forcing_path)
         still_missing = sorted(str(f) for f in required if not f.exists())
+        still_missing += [
+            f"{forcing_path / gcm}/orog_fx_{gcm}_*.nc" for gcm in gcms if _orog_file(forcing_path, gcm) is None
+        ]
         if still_missing:
             raise FileNotFoundError(f"Raw forcing not found under s3://{bucket}/{prefix}: " + ", ".join(still_missing))
     else:
@@ -825,28 +1029,62 @@ def prepare_anomalies(
         output_file = output_path / Path(f"{gcm}_anomalies_{ff}_{pd_forcing}_{version}.nc")
 
         if (not check_xr_lazy(output_file, verbose=False)) or force_overwrite:
-            # Bring both precipitation fields to kg m-2 s-1 before differencing.
-            ff_pr_scale = _precipitation_scale(ff_pr_file)
-            pd_pr_scale = _precipitation_scale(pd_pr_file)
-            with tempfile.TemporaryDirectory() as tmpdir:
-                cdo_local = Cdo(tempdir=tmpdir)
+            # Every field is ordered January-December from its time bounds and
+            # brought to K / kg m-2 s-1 before the future - present difference.
+            offset = int((month_offset or {}).get(gcm, 0))
+            ff_tas = _monthly_climatology(ff_tas_file, "tas", "K", offset)
+            pd_tas = _monthly_climatology(pd_tas_file, "tas", "K", offset)
+            _check_seasonal_cycle(ff_tas, str(ff_tas_file))
+            _check_seasonal_cycle(pd_tas, str(pd_tas_file))
+            fields = {
+                "air_temp": ff_tas - pd_tas,
+                "precipitation": _monthly_climatology(ff_pr_file, "pr", "kg m^-2 s^-1", offset).clip(min=0.0)
+                - _monthly_climatology(pd_pr_file, "pr", "kg m^-2 s^-1", offset).clip(min=0.0),
+            }
+            orog_file = _orog_file(forcing_path, gcm)
+            if orog_file is None:
+                raise FileNotFoundError(f"No orography file for {gcm} under {forcing_path / gcm}")
+            usurf = _orography(orog_file, fields["air_temp"])
 
+            grid = _grid_template(ff_tas_file)
+            anomaly = grid.copy()
+            for name, da in fields.items():
+                anomaly[name] = (("time", "lat", "lon"), da.values)
+            anomaly["usurf"] = (("lat", "lon"), usurf.values)
+            anomaly["time"] = ("time", np.arange(12, dtype="float64"), {"units": "days since 0001-01-01"})
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                gcm_grid_file = Path(tmpdir) / "anomaly_gcm_grid.nc"
+                anomaly.to_netcdf(gcm_grid_file)
+                cdo_local = Cdo(tempdir=tmpdir)
                 ds = cdo_local.setmisstodis(
-                    input=f"""-remapycon,{str(target_grid_path.resolve())} -chname,pr,precipitation,tas,air_temp -merge -setattribute,height@units="m",height@standard_name="surface_altitude" -selvar,height {height_file} -sub -merge [ -selvar,tas {str(ff_tas_file.resolve())} -maxc,0 -mulc,{ff_pr_scale} -selvar,pr {str(ff_pr_file.resolve())} ] -merge [ -selvar,tas {str(pd_tas_file.resolve())} -maxc,0 -mulc,{pd_pr_scale} -selvar,pr {str(pd_pr_file.resolve())} ] """,
+                    input=f"-remapycon,{str(target_grid_path.resolve())} {str(gcm_grid_file)}",
                     returnXDataset=True,
                     options="-f nc4 -z zip_2 -P 1",
-                )
+                ).load()
 
-                # Replace inf values introduced by CDO's setmisstodis interpolation
-                for v in list(ds.data_vars) + list(ds.coords):
-                    if np.issubdtype(ds[v].dtype, np.floating):
-                        ds[v] = ds[v].where(np.isfinite(ds[v]), 0.0)
+            # Replace inf values introduced by CDO's setmisstodis interpolation
+            for v in list(ds.data_vars) + list(ds.coords):
+                if np.issubdtype(ds[v].dtype, np.floating):
+                    ds[v] = ds[v].where(np.isfinite(ds[v]), 0.0)
 
-                ds = ds.drop_vars("height", errors="ignore").drop_dims("height", errors="ignore")
-                ds["air_temp"].attrs["units"] = "kelvin"
-                ds["precipitation"] = ds["precipitation"] * 86400.0
-                ds["precipitation"].attrs["units"] = "kg m^-2 day^-1"
-                ds = ds.drop_vars("time_bnds", errors="ignore")
+            ds = ds.drop_vars(["time_bnds", "height"], errors="ignore")
+            if "time" in ds["usurf"].dims:
+                ds["usurf"] = ds["usurf"].isel(time=0, drop=True)
+            ds["usurf"].attrs = {
+                "standard_name": "surface_altitude",
+                "long_name": f"{gcm} surface altitude (CMIP6 orog, {orog_file.name})",
+                "units": "m",
+            }
+            ds["air_temp"].attrs = {
+                "long_name": f"near-surface air temperature anomaly, {ff} - {pd_forcing}",
+                "units": "kelvin",
+            }
+            ds["precipitation"] = ds["precipitation"] * 86400.0
+            ds["precipitation"].attrs = {
+                "long_name": f"precipitation anomaly, {ff} - {pd_forcing}",
+                "units": "kg m^-2 day^-1",
+            }
 
             month_lengths = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
             bounds_start = np.cumsum([0] + month_lengths[:-1]).astype("float64")
@@ -856,14 +1094,13 @@ def prepare_anomalies(
             time_bounds = np.column_stack([bounds_start, bounds_end])
 
             ds = ds.assign_coords(time=("time", time_mid))
-            ds["time"].attrs.update(
-                {
-                    "standard_name": "time",
-                    "units": "days since 0001-01-01",
-                    "calendar": "365_day",
-                    "bounds": "time_bounds",
-                }
-            )
+            ds["time"].attrs = {
+                "standard_name": "time",
+                "units": "days since 0001-01-01",
+                "calendar": "365_day",
+                "bounds": "time_bounds",
+            }
+            ds["time"].encoding = {}
             ds["time_bounds"] = (("time", "nv"), time_bounds)
 
             for var in list(ds.data_vars) + list(ds.coords):
@@ -936,6 +1173,8 @@ def baseline_with_anomalies(
             ds = baseline.copy(deep=True)
             ds["precipitation"] = baseline["precipitation"] + anomaly["precipitation"]
             ds["air_temp"] = baseline["air_temp"] + anomaly["air_temp"]
+            if "usurf" in anomaly:
+                ds["usurf"] = anomaly["usurf"]
 
             for var in list(ds.data_vars) + list(ds.coords):
                 ds[var].attrs.pop("missing_value", None)
