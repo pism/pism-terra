@@ -46,6 +46,7 @@ import toml
 import xarray as xr
 import xarray_regrid.methods.conservative  # pylint: disable=unused-import
 from cdo import Cdo
+from cf_xarray.units import units as ureg
 from dask.distributed import Client, as_completed
 from pyfiglet import Figlet
 from pyproj import Proj
@@ -436,6 +437,15 @@ def process_hirham(
         batch_out = str((hirham_nc_dir / f"batch_{year}.nc").resolve())
         batches.append((year, batch, batch_out))
 
+    missing_years = [year for year, batch, _ in batches if not batch]
+    if missing_years:
+        raise FileNotFoundError(
+            f"No HIRHAM5 daily files (Daily*.nc) for {len(missing_years)} of {len(batches)} years "
+            f"({missing_years[0]}-{missing_years[-1]}) under {hirham_nc_dir.resolve()}/<year>/, and no "
+            f"<year>.zip archives in {hirham_zip_dir.resolve()} to extract them from. The DMI server is "
+            "offline, so point --data-path at a directory whose hirham/ sub-directory holds the data."
+        )
+
     def _merge_batch(args):
         """
         Merge and process a single year-batch of daily HIRHAM files.
@@ -624,6 +634,46 @@ def prepare_hirham5_climatology(
     print(f"Total processing time: {elapsed:.2f} seconds")
 
 
+WATER_DENSITY = 1000.0  # kg m-3, converts a precipitation depth rate to a mass flux
+
+
+def _precipitation_scale(path: Path, var: str = "pr") -> float:
+    """
+    Return the factor that converts a precipitation file's ``var`` to kg m-2 s-1.
+
+    Most raw KITP precipitation is a mass flux (``kg m-2 s-1``), but some files
+    (e.g. CESM1-WACCM-SC ``pa-*-ext``) store a water-equivalent depth rate
+    (``m/s``), which is scaled by the density of water.
+
+    Parameters
+    ----------
+    path : Path
+        NetCDF file holding ``var``.
+    var : str, optional
+        Precipitation variable name, by default ``"pr"``.
+
+    Returns
+    -------
+    float
+        Multiplier taking ``var`` to kg m-2 s-1.
+
+    Raises
+    ------
+    ValueError
+        If ``var`` has no units or units that are neither a mass flux nor a depth rate.
+    """
+    with xr.open_dataset(path, decode_times=False) as ds:
+        units = ds[var].attrs.get("units")
+    if not units:
+        raise ValueError(f"{path}: '{var}' has no units attribute")
+    q = ureg.Quantity(1.0, units)
+    if q.check("[length] / [time]"):
+        q = q * ureg.Quantity(WATER_DENSITY, "kg m^-3")
+    if not q.check("[mass] / [length] ** 2 / [time]"):
+        raise ValueError(f"{path}: cannot convert '{var}' units {units!r} to kg m-2 s-1")
+    return float(q.to("kg m^-2 s^-1").magnitude)
+
+
 def _raw_forcing_files(forcing_path: Path, gcm: str, pd_forcing: str, ff: str) -> dict[str, Path]:
     """
     Return the raw KITP forcing files one anomaly needs.
@@ -775,11 +825,14 @@ def prepare_anomalies(
         output_file = output_path / Path(f"{gcm}_anomalies_{ff}_{pd_forcing}_{version}.nc")
 
         if (not check_xr_lazy(output_file, verbose=False)) or force_overwrite:
+            # Bring both precipitation fields to kg m-2 s-1 before differencing.
+            ff_pr_scale = _precipitation_scale(ff_pr_file)
+            pd_pr_scale = _precipitation_scale(pd_pr_file)
             with tempfile.TemporaryDirectory() as tmpdir:
                 cdo_local = Cdo(tempdir=tmpdir)
 
                 ds = cdo_local.setmisstodis(
-                    input=f"""-remapycon,{str(target_grid_path.resolve())} -chname,pr,precipitation,tas,air_temp -merge -setattribute,height@units="m",height@standard_name="surface_altitude" -selvar,height {height_file} -sub -merge [ -selvar,tas {str(ff_tas_file.resolve())} -maxc,0 -selvar,pr {str(ff_pr_file.resolve())} ] -merge [ -selvar,tas {str(pd_tas_file.resolve())} -maxc,0 -selvar,pr {str(pd_pr_file.resolve())} ] """,
+                    input=f"""-remapycon,{str(target_grid_path.resolve())} -chname,pr,precipitation,tas,air_temp -merge -setattribute,height@units="m",height@standard_name="surface_altitude" -selvar,height {height_file} -sub -merge [ -selvar,tas {str(ff_tas_file.resolve())} -maxc,0 -mulc,{ff_pr_scale} -selvar,pr {str(ff_pr_file.resolve())} ] -merge [ -selvar,tas {str(pd_tas_file.resolve())} -maxc,0 -mulc,{pd_pr_scale} -selvar,pr {str(pd_pr_file.resolve())} ] """,
                     returnXDataset=True,
                     options="-f nc4 -z zip_2 -P 1",
                 )
