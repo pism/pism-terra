@@ -78,7 +78,7 @@ MRI-ESM2-0 = {climate = 2, ocean = 1}
 ['geometry']
 
 'geometry.front_retreat.prescribed.file' = "none"
-'geometry.front_retreat.prescribed.periodic' = "yes"
+'geometry.front_retreat.prescribed.periodic' = "no"
 'geometry.front_retreat.use_cfl' = 'yes'
 'geometry.part_grid.enabled' = 'yes'
 'geometry.remove_icebergs' = 'yes'
