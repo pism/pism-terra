@@ -244,7 +244,7 @@ def speed_error(ds: xr.Dataset) -> xr.DataArray:
         :data:`SPEED_ERROR`, in the units of ``vx``.
     """
     vx, vy, ex, ey = (ds[k] for k in ("vx", "vy", "vx_error", "vy_error"))
-    speed = np.hypot(vx, vy)
+    speed = xr.ufuncs.hypot(vx, vy)
     err = np.sqrt((vx * ex) ** 2 + (vy * ey) ** 2) / speed.where(speed > 0)
     err = err.fillna(np.maximum(ex, ey)).astype("float32")
     err.attrs = {"units": ds["vx"].attrs.get("units", ""), "long_name": "1-sigma error of the ice speed"}
@@ -313,7 +313,7 @@ def load_observations(
             floor = np.maximum(error_floor, relative_error_floor * abs(ds[obs_var]))
             raised = int((ds[obs_var].notnull() & (ds[obs_std] < floor)).sum())
             attrs = ds[obs_std].attrs
-            ds[obs_std] = np.maximum(ds[obs_std].fillna(0), floor).where(ds[obs_var].notnull())
+            ds[obs_std] = xr.ufuncs.maximum(ds[obs_std].fillna(0), floor).where(ds[obs_var].notnull())
             ds[obs_std].attrs = {**attrs, "error_floor": error_floor, "relative_error_floor": relative_error_floor}
             logger.info(
                 "%s: %s raised to max(%g, %g * |%s|) in %d of %d cells",
