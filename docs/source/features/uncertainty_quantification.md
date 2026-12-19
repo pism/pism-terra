@@ -43,6 +43,16 @@ This is distinct from the `mapping` block, which stays the way to point a flag
 at *staged* files: there, an integer `randint` draw indexes a column of the
 staging table (see {py:func}`pism_terra.workflow.apply_choice_mapping`).
 
+```{admonition} Sensitivity in small ensembles
+:class: warning
+
+The first-order index (S1) comes out too low for a parameter with two labels.
+In a test where the label explained nearly all the variance, S1 was 0.66 with
+80 members, 0.81 with 500 and 0.97 with 2000. The cause is how SALib groups the
+members: it splits them into classes of equal size, so one class may mix both
+labels. Choices between two numbers should be affected too.
+```
+
 ### Linked choices
 
 Some choices affect more than one input. An initial state is a boot file, the
