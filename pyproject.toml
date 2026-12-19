@@ -23,8 +23,11 @@ classifiers = [
         ]
 dynamic = ["version"]
 dependencies = [
+    # Not botocore[crt]: that extra pins one exact awscrt, which conflicts with
+    # the one awscli pins.
+    "awscrt",
     "boto3",
-    "botocore[crt]",
+    "botocore",
     "cdo",
     "cf_xarray",
     "cfgrib",
