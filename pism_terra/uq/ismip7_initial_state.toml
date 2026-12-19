@@ -1,0 +1,61 @@
+samples = 100
+
+# The priors of ismip7_ppe.toml, plus the initial state. Each draw of it sets
+# the three files together; the times of the run stay those of the config.
+[initial_state]
+
+distribution = "choices"
+
+[initial_state.choices.pohle]
+
+boot_file = "boot_1985_g450m_GreenlandObsISMIP7-v1.3.nc"
+obs_file = "obs_1985_g450m_GreenlandObsISMIP7-v1.3.nc"
+regrid_file = "g900m_1985_id_BAYES-MEDIAN_HYBRID.nc"
+
+[initial_state.choices.grimp]
+
+boot_file = "boot_2007_g450m_GreenlandObsISMIP7-v1.3.nc"
+obs_file = "obs_2007_g450m_GreenlandObsISMIP7-v1.3.nc"
+regrid_file = "g900m_2007_id_BAYES-MEDIAN_HYBRID.nc"
+
+['calving.vonmises_calving.sigma_max']
+
+loc = 350000
+scale = 400000
+distribution = "uniform"
+
+['frontal_melt.routing.parameter_a']
+
+loc = 4e-4
+scale = 2e-4
+distribution = "uniform"
+
+['frontal_melt.routing.parameter_b']
+
+loc = 0.2
+scale = 0.2
+distribution = "uniform"
+
+['ocean.plume.power_alpha']
+
+loc = 0.3
+scale = 0.3
+distribution = "uniform"
+
+['ocean.plume.drag_coefficient']
+
+loc = 1e-3
+scale = 2e-3
+distribution = "uniform"
+
+['ocean.plume.length_scale_factor']
+
+loc = 0.1
+scale = 0.25
+distribution = "uniform"
+
+['ocean.plume.melt_rate_parameter']
+
+loc = 1
+scale = 4
+distribution = "uniform"
