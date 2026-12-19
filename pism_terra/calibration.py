@@ -646,9 +646,39 @@ def posterior_table(weighted: xr.Dataset, uq_df: pd.DataFrame, dim="exp_id") -> 
     return uq_df.reindex(table.index).join(table, how="right")
 
 
+def _plot_label_shares(ax, values: pd.Series, repeats: np.ndarray, *, prior: bool) -> None:
+    """
+    Draw the share of each label of a text parameter as bars.
+
+    Parameters
+    ----------
+    ax : matplotlib.axes.Axes
+        Panel to draw into.
+    values : pandas.Series
+        Label per member; members without one are left out.
+    repeats : numpy.ndarray
+        Repetitions per member.
+    prior : bool
+        Outline the share of each label among the members themselves.
+    """
+    labels = sorted(values.dropna().astype(str).unique())
+    position = np.arange(len(labels))
+    codes = pd.Categorical(values.astype(str), categories=labels).codes
+    known = codes >= 0
+    if prior:
+        share = np.bincount(codes[known], minlength=len(labels)) / max(int(known.sum()), 1)
+        ax.bar(position, share, width=0.8, fill=False, edgecolor="0.4", label="prior")
+    drawn = np.bincount(codes[known], weights=repeats[known], minlength=len(labels))
+    ax.bar(position, drawn / max(float(drawn.sum()), 1.0), width=0.8, alpha=0.7, label="posterior")
+    ax.set_xticks(position, labels)
+    ax.set_yticks([])
+
+
 def plot_parameter_histograms(uq_df, uq_vars, counts, filename, *, prior=False, title=None, bins=15):
     """
     Histogram each UQ parameter with every member repeated ``counts`` times.
+
+    A text parameter gets one bar per label instead of bins.
 
     Parameters
     ----------
@@ -679,6 +709,10 @@ def plot_parameter_histograms(uq_df, uq_vars, counts, filename, *, prior=False, 
             ax.set_visible(False)
         repeats = counts.reindex(uq_df.index, fill_value=0).values.astype(int)
         for ax, (key, value) in zip(axes.flat, uq_vars.items()):
+            if not pd.api.types.is_numeric_dtype(uq_df[key]):
+                _plot_label_shares(ax, uq_df[key], repeats, prior=prior)
+                ax.set_xlabel(value)
+                continue
             lo, hi = float(uq_df[key].min()), float(uq_df[key].max())
             edges = np.linspace(lo, hi, bins + 1) if hi > lo else bins
             if prior:

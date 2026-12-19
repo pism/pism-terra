@@ -23,6 +23,7 @@ Staging.
 
 import re
 from argparse import ArgumentDefaultsHelpFormatter, ArgumentParser
+from collections.abc import Sequence
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from pathlib import Path
 
@@ -418,6 +419,7 @@ def stage(
     force_overwrite: bool = False,
     include_projection: bool = True,
     resolution: int | float | str | None = None,
+    extra_files: Sequence[str] = (),
 ) -> pd.DataFrame:
     """
     Stage ISMIP7 Greenland inputs and return a file index.
@@ -483,6 +485,10 @@ def stage(
         The run's grid resolution (``"1800m"``). Selects the front-retreat mask
         built for that grid (see :func:`select_retreat_file`); with ``None`` the
         configured ``retreat_file`` is staged as is.
+    extra_files : sequence of str, default ``()``
+        Further files to stage beside the configured ones, named like
+        ``boot_file``: those an ensemble chooses between
+        (:meth:`pism_terra.config.UQConfig.linked_files`).
 
     Returns
     -------
@@ -491,6 +497,11 @@ def stage(
         ``boot_file``, ``grid_file``, ``heatflux_file``, ``regrid_file``,
         ``outline_file``, ``climate_file``, ``ocean_file``,
         ``surface_input_file``, ``frontal_melt_file``, and ``sample``.
+
+    Raises
+    ------
+    FileNotFoundError
+        If one of ``extra_files`` could not be staged.
     """
 
     f = Figlet(font="standard")
@@ -582,6 +593,11 @@ def stage(
     # exactly as before.
     for name in config.get("dh_files") or []:
         required_files.append((name, input_path / Path(name)))
+    # One of these is usually the configured file too; fetching it twice at
+    # once would have two downloads write the same path.
+    configured = {rel for rel, _ in required_files}
+    extra_paths = {name: input_path / Path(name) for name in extra_files if name not in configured}
+    required_files.extend(extra_paths.items())
     # ``prepare`` publishes one file per (epoch, gcm, forcing) — the
     # historical span and each projection pathway live side-by-side.
     # ``climate_gradient`` is the annual elevation-gradient companion of
@@ -657,11 +673,18 @@ def stage(
                 except Exception as exc:  # pylint: disable=broad-exception-caught
                     print(f"Failed to download s3://{bucket}/{prefix}/{futures[dl_future]}: {exc}")
 
+    # Members drawn from a choice whose files are missing would only fail once
+    # they run, so stop here.
+    missing = [name for name, p in extra_paths.items() if not p.exists()]
+    if missing:
+        raise FileNotFoundError(f"could not stage {missing} from s3://{bucket}/{prefix}/")
+
     # Grid file gets the heavier full-load check; leave it sequential.
     check_xr_fully(grid_file)
 
     # Validate the lazy-check inputs concurrently; only invalid files print.
     input_lazy_files = [f for f in (boot_file, heatflux_file, regrid_file, retreat_file) if f is not None]
+    input_lazy_files += extra_paths.values()
     # Processes (not threads): HDF5 isn't reliably thread-safe across all
     # builds (Chinook segfaults), so each worker gets its own interpreter
     # and HDF5 state.

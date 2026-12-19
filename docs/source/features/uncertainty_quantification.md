@@ -43,6 +43,46 @@ This is distinct from the `mapping` block, which stays the way to point a flag
 at *staged* files: there, an integer `randint` draw indexes a column of the
 staging table (see {py:func}`pism_terra.workflow.apply_choice_mapping`).
 
+### Linked choices
+
+Some choices affect more than one input. An initial state is a boot file, the
+observations it was inverted from and the state to regrid from, and mixing
+those of two states makes no sense. Give `choices` as a table to draw them
+together:
+
+```toml
+[initial_state]
+distribution = "choices"
+
+[initial_state.choices.grimp]
+boot_file = "boot_grimp.nc"
+obs_file = "obs_grimp.nc"
+regrid_file = "state_grimp.nc"
+
+[initial_state.choices.pohle]
+boot_file = "boot_pohle.nc"
+obs_file = "obs_pohle.nc"
+regrid_file = "state_pohle.nc"
+```
+
+The parameter (`initial_state`) and the labels (`grimp`, `pohle`) are free to
+choose; quote a label that contains a dot. Each label sets fields of
+`[campaign]`, not PISM options, so one `boot_file` reaches every option that
+reads it. `boot_file`, `heatflux_file`, `obs_file` and `regrid_file` can be
+linked, and every label must set the same ones. `weights` works as above, in
+the order the labels are declared.
+
+The files are looked up where the config's own are, under `campaign.prefix` and
+`campaign.version`. All of them are staged, and a missing one stops the run
+generator. `uq.csv` records the label. Only the ISMIP7 Greenland runners support
+linked choices.
+
+```{admonition} Times are not linked
+:class: note
+
+Every member runs over the times of the config, whichever state it starts from.
+```
+
 ### Derived parameters
 
 Some PISM options are not independent. A mass-balance profile, for instance,

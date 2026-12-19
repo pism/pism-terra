@@ -1637,6 +1637,7 @@ def _build_ensemble_df(
     """
     rng = np.random.default_rng(seed=seed)
     uq = load_uq(uq_file)
+    uq.reject_linked("glacier")
     n_samples = samples if samples is not None else uq.samples
 
     uq_df = generate_samples(uq.to_flat(), n_samples=n_samples, method=uq.method, seed=seed)

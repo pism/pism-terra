@@ -1588,6 +1588,7 @@ def _build_ensemble_df(
     posterior_file: str | Path | None,
     seed: int = 42,
     samples: int | None = None,
+    input_path: Path | None = None,
 ) -> pd.DataFrame:
     """
     Build the per-member DataFrame for an ensemble run.
@@ -1613,15 +1614,25 @@ def _build_ensemble_df(
     samples : int or None, optional
         Number of ensemble members to draw; overrides the ``samples`` entry
         of the UQ file when given.
+    input_path : Path or None, optional
+        Directory of the staged inputs. Required when the UQ file has linked
+        choices, whose files replace the staged ones member by member.
 
     Returns
     -------
     pandas.DataFrame
         Per-ensemble-member DataFrame with all columns from ``df`` plus the
         sampled UQ columns and a composite string ``sample`` column.
+
+    Raises
+    ------
+    ValueError
+        If the UQ file has linked choices and ``input_path`` is not given.
     """
     rng = np.random.default_rng(seed=seed)
     uq = load_uq(uq_file)
+    if uq.linked() and input_path is None:
+        raise ValueError("linked choices need input_path, the directory their files are staged into")
     n_samples = samples if samples is not None else uq.samples
 
     uq_df = generate_samples(uq.to_flat(), n_samples=n_samples, method=uq.method, seed=seed)
@@ -1653,6 +1664,8 @@ def _build_ensemble_df(
         merged_df["sample_df"].astype(str) + UQ_SEPARATOR + merged_df["sample_uq"].astype(int).astype(str)
     )
     merged_df = merged_df.drop(columns=["sample_df", "sample_uq"])
+    if input_path is not None:
+        merged_df = uq.apply_linked(merged_df, input_path)
     return merged_df
 
 
@@ -1736,6 +1749,11 @@ def _run(*, kind: str) -> None:
         # itself a projection (a historical run needs no projection continuation).
         include_projection = pathway != "historical"
 
+    # A linked choice draws a label that stands for several input files; every
+    # choice is staged, and the label itself is no PISM option.
+    uq = load_uq(uq_file) if uq_file is not None else None
+    linked_parameters = list(uq.linked()) if uq is not None else []
+
     df = stage(
         campaign_config,
         paths=paths,
@@ -1744,6 +1762,7 @@ def _run(*, kind: str) -> None:
         # The front-retreat mask is per grid; stage the one this run's
         # resolution was built for (see stage.select_retreat_file).
         resolution=options.resolution or cfg.grid.resolution,
+        extra_files=uq.linked_files() if uq is not None else (),
     )
 
     # The observed mass balance the run is validated against, staged into
@@ -1764,7 +1783,9 @@ def _run(*, kind: str) -> None:
         )
 
     if uq_file is not None:
-        rows_df = _build_ensemble_df(df, uq_file, output_path, options.posterior_file, samples=options.samples)
+        rows_df = _build_ensemble_df(
+            df, uq_file, output_path, options.posterior_file, samples=options.samples, input_path=input_path
+        )
         header = f"Generate Ensemble {kind.capitalize()} Runs for ISMIP7 Greenland"
     else:
         rows_df = df
@@ -1803,6 +1824,8 @@ def _run(*, kind: str) -> None:
         # Captured before the staged file paths are merged in below, so the
         # member table records the sampled parameters and not a row of paths.
         sampled_parameters = dict(uq_overrides)
+        for name in linked_parameters:
+            uq_overrides.pop(name, None)
 
         # File paths from the staging table override UQ-supplied paths for the
         # same flag (matches the glacier behavior). ``uq_overrides`` carries

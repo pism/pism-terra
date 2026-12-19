@@ -723,6 +723,7 @@ def run_ensemble():
     seed = 42
     rng = np.random.default_rng(seed=seed)
     uq = load_uq(uq_file)
+    uq.reject_linked("KITP")
     n_samples = options.samples if options.samples is not None else uq.samples
     mapping = uq.mapping
 

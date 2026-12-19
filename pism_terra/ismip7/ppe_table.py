@@ -591,6 +591,24 @@ def parameter_doc(name: str, cdl: dict[str, tuple[str, str]] | None) -> tuple[st
     return "", "", "General"
 
 
+def linked_files(spec: dict[str, Any]) -> list[str]:
+    """
+    Campaign files a linked choice sets, empty for any other prior.
+
+    Parameters
+    ----------
+    spec : dict
+        One ``DistSpec`` table of the UQ TOML.
+
+    Returns
+    -------
+    list of str
+        The campaign keys, e.g. ``["boot_file", "regrid_file"]``.
+    """
+    choices = spec.get("choices")
+    return list(next(iter(choices.values()), {})) if isinstance(choices, dict) else []
+
+
 def prior_bounds(spec: dict[str, Any]) -> tuple[float | None, float | None, str]:
     """
     Lower and upper bound of a sampled prior, when it has them.
@@ -605,7 +623,14 @@ def prior_bounds(spec: dict[str, Any]) -> tuple[float | None, float | None, str]
     tuple
         ``(lower, upper, extra)``: bounds for ``uniform``/``randint``, else
         ``None``, and the remaining parameters as text (e.g. ``"a=-1, b=1"``).
+        A linked choice lists its labels with the files each stands for.
     """
+    choices = spec.get("choices")
+    if isinstance(choices, dict):
+        lines = [f"{label}: " + ", ".join(f"{k}={v}" for k, v in files.items()) for label, files in choices.items()]
+        if "weights" in spec:
+            lines.append(f"weights={spec['weights']}")
+        return None, None, "; ".join(lines)
     dist = str(spec.get("distribution", "")).lower()
     loc, scale = spec.get("loc"), spec.get("scale")
     if dist == "uniform" and loc is not None and scale is not None:
@@ -722,7 +747,7 @@ def build_table(
         logger.info("Reading posterior sample %s", posterior_file)
         posterior = pd.read_csv(posterior_file, index_col=0)
         have = [p for p in posterior_params if p in posterior.columns]
-        quantiles = posterior[have].quantile([0.025, 0.5, 0.975])
+        quantiles = posterior[have].quantile([0.025, 0.5, 0.975], numeric_only=True)
         n_posterior = len(posterior)
         # one complete row per member means a joint draw; say so only when true
         joint = pd.merge(
@@ -734,6 +759,7 @@ def build_table(
 
     per_member = members.sort_values("ism_member_id").groupby("ism_member_id").first()
     n_members = len(per_member)
+    numeric = {p for p in params if pd.api.types.is_numeric_dtype(per_member[p])}
     esms = list(dict.fromkeys(members["esm_id"]))
     forcing_ids = sorted(set(members["forcing_member_id"]))
     set_ids = sorted(set(members["set_id"]))
@@ -880,7 +906,8 @@ def build_table(
             wm.cell(i, 3 + k, None if pd.isna(counter) else counter).font = _BODY
         wm.cell(i, 3 + len(esms), int(completed_per_member.get(mid, 0))).font = _BODY
         for j, name in enumerate(ordered, start=first_param_col):
-            c = wm.cell(i, j, float(r[name]))
+            # A text parameter, such as the label of a linked choice, stays text.
+            c = wm.cell(i, j, float(r[name]) if name in numeric else str(r[name]))
             c.font, c.number_format, c.alignment = _BODY, parameter_doc(name, cdl)[2], _RIGHT
     last_m = first_m + n_members - 1
     wm.row_dimensions[2].height = 80
@@ -919,6 +946,9 @@ def build_table(
     wp.row_dimensions[2].height = 32
     for i, name in enumerate(ordered, start=3):
         desc, unit, fmt = parameter_doc(name, cdl)
+        files = linked_files(priors.get(name, {}))
+        if files and not desc:
+            desc = f"choice that sets {', '.join(files)} together"
         wp.cell(i, 1, name)
         wp.cell(i, 2, desc)
         wp.cell(i, 3, unit)
@@ -940,8 +970,9 @@ def build_table(
             if quantiles is not None and name in quantiles.columns:
                 for j, qq in zip((10, 11, 12), (0.025, 0.5, 0.975)):
                     wp.cell(i, j, float(quantiles.loc[qq, name])).number_format = fmt
-        wp.cell(i, 13, float(per_member[name].min())).number_format = fmt
-        wp.cell(i, 14, float(per_member[name].max())).number_format = fmt
+        if name in numeric and not files:
+            wp.cell(i, 13, float(per_member[name].min())).number_format = fmt
+            wp.cell(i, 14, float(per_member[name].max())).number_format = fmt
         for j in range(1, len(ph) + 1):
             c = wp.cell(i, j)
             c.font = _BODY

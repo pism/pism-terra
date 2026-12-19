@@ -46,6 +46,11 @@ _JINJA = Environment(autoescape=False)
 # unit-cube quantiles into category picks.
 CHOICE_DISTS = frozenset({"choices", "choice", "categorical"})
 
+# Campaign inputs a *linked* choice may set together (``choices`` given as a
+# table). Only files that are staged by name alone belong here; the grid and
+# the front-retreat mask are picked per resolution.
+LINKED_FILE_KEYS = ("boot_file", "heatflux_file", "obs_file", "regrid_file")
+
 
 def load_config(path: str | Path) -> PismConfig:
     """
@@ -143,7 +148,10 @@ class DistSpec(BaseModel):
     Categorical specs carry two extra keys (both in ``model_extra``):
 
     - ``choices``: non-empty list of values to draw from. Values are used
-      verbatim, so strings stay strings and numbers stay numbers.
+      verbatim, so strings stay strings and numbers stay numbers. A table
+      instead of a list makes a *linked* choice: its keys are the labels that
+      are drawn, and each label sets the same campaign files
+      (:data:`LINKED_FILE_KEYS`) together.
     - ``weights``: optional list of non-negative relative probabilities, one per
       choice. Omitted means a uniform draw.
 
@@ -191,7 +199,7 @@ class DistSpec(BaseModel):
         required parameters are present:
 
         - categoricals (:data:`CHOICE_DISTS`): must provide a non-empty
-          ``choices`` list and, if given, ``weights`` of matching length with
+          ``choices`` list or table (see :meth:`_check_linked_choices`) and, if given, ``weights`` of matching length with
           non-negative entries summing to more than zero.
         - ``randint``: must provide ``low`` and ``high`` in ``model_extra``.
         - ``truncnorm``: must provide either standardized bounds ``a``, ``b`` or
@@ -219,8 +227,10 @@ class DistSpec(BaseModel):
         if name in CHOICE_DISTS:
             extra = dict(getattr(self, "model_extra", {}) or {})
             choices = extra.get("choices")
-            if not isinstance(choices, (list, tuple)) or len(choices) == 0:
-                raise ValueError(f"distribution '{name}' requires a non-empty 'choices' list")
+            if not isinstance(choices, (list, tuple, dict)) or len(choices) == 0:
+                raise ValueError(f"distribution '{name}' requires a non-empty 'choices' list or table")
+            if isinstance(choices, dict):
+                self._check_linked_choices(choices)
             weights = extra.get("weights")
             if weights is not None:
                 if not isinstance(weights, (list, tuple)) or len(weights) != len(choices):
@@ -278,6 +288,44 @@ class DistSpec(BaseModel):
                     f"{', '.join(req_shapes)} (missing: {', '.join(missing)})"
                 )
         return self
+
+    @staticmethod
+    def _check_linked_choices(choices: dict[str, Any]) -> None:
+        """
+        Check the table of a linked choice.
+
+        Parameters
+        ----------
+        choices : dict
+            Mapping ``label -> {campaign key: file name}``.
+
+        Raises
+        ------
+        ValueError
+            If a label sets nothing, sets a key outside
+            :data:`LINKED_FILE_KEYS` or a value that is not a file name, or if
+            the labels do not all set the same keys.
+        """
+        expected: set[str] | None = None
+        for label, files in choices.items():
+            if not isinstance(files, dict) or not files:
+                raise ValueError(f"linked choice '{label}' must be a table of campaign files")
+            unknown = sorted(set(files) - set(LINKED_FILE_KEYS))
+            if unknown:
+                raise ValueError(
+                    f"linked choice '{label}' sets {unknown}; only {list(LINKED_FILE_KEYS)} can be linked "
+                    "(a label must not contain a dot unless it is quoted)"
+                )
+            bad = sorted(k for k, v in files.items() if not isinstance(v, str) or not v.strip())
+            if bad:
+                raise ValueError(f"linked choice '{label}' needs a file name for {bad}")
+            if expected is None:
+                expected = set(files)
+            elif set(files) != expected:
+                raise ValueError(
+                    f"linked choices must all set the same keys: '{label}' sets {sorted(files)}, "
+                    f"the first choice sets {sorted(expected)}"
+                )
 
 
 class DerivedSpec(BaseModel):
@@ -381,6 +429,21 @@ class UQConfig(BaseModel):
         ['inverse.state_func']
         distribution = "choices"
         choices = ["meansquare", "huber"]
+
+    A table of ``choices`` links several campaign files to one draw:
+
+    .. code-block:: toml
+
+        [initial_state]
+        distribution = "choices"
+
+        [initial_state.choices.grimp]
+        boot_file = "boot_grimp.nc"
+        regrid_file = "state_grimp.nc"
+
+        [initial_state.choices.pohle]
+        boot_file = "boot_pohle.nc"
+        regrid_file = "state_pohle.nc"
 
     After parsing:
 
@@ -703,6 +766,112 @@ class UQConfig(BaseModel):
         for name in self.derived:
             visit(name, [])
         return self
+
+    @model_validator(mode="after")
+    def _check_linked(self) -> "UQConfig":
+        """
+        Check that linked choices do not compete and are not derived from.
+
+        Returns
+        -------
+        UQConfig
+            The validated model.
+
+        Raises
+        ------
+        ValueError
+            If two linked choices set the same campaign file, or a parameter
+            is derived from the label of one.
+        """
+        linked = self.linked()
+        owner: dict[str, str] = {}
+        for name, choices in linked.items():
+            for key in next(iter(choices.values())):
+                if key in owner:
+                    raise ValueError(f"'{key}' is set by two linked choices: '{owner[key]}' and '{name}'")
+                owner[key] = name
+        derived = sorted(k for k, spec in self.derived.items() if spec.derived_from in linked)
+        if derived:
+            raise ValueError(f"cannot derive {derived} from a linked choice: its values are labels")
+        return self
+
+    def linked(self) -> dict[str, dict[str, dict[str, str]]]:
+        """
+        Return the linked choices: those whose ``choices`` is a table.
+
+        Returns
+        -------
+        dict
+            Mapping ``parameter -> label -> {campaign key: file name}``.
+        """
+        out: dict[str, dict[str, dict[str, str]]] = {}
+        for name, spec in self.tree.items():
+            choices = (spec.model_extra or {}).get("choices")
+            if spec.distribution in CHOICE_DISTS and isinstance(choices, dict):
+                out[name] = choices
+        return out
+
+    def linked_files(self) -> list[str]:
+        """
+        List every file the linked choices name, so that all can be staged.
+
+        Returns
+        -------
+        list of str
+            File names without duplicates, in declaration order.
+        """
+        names = (f for choices in self.linked().values() for files in choices.values() for f in files.values())
+        return list(dict.fromkeys(names))
+
+    def apply_linked(self, df: pd.DataFrame, input_path: str | Path) -> pd.DataFrame:
+        """
+        Point the staged file columns of each member at the files of its label.
+
+        Parameters
+        ----------
+        df : pandas.DataFrame
+            One row per run, carrying a label column per linked choice.
+        input_path : str or Path
+            Directory the files were staged into.
+
+        Returns
+        -------
+        pandas.DataFrame
+            A copy with the linked campaign columns replaced by absolute paths.
+
+        Raises
+        ------
+        ValueError
+            If a row holds a label that is not declared, e.g. from a posterior.
+        """
+        out = df.copy()
+        for name, choices in self.linked().items():
+            # A label like 1985 read back from a posterior CSV is a number.
+            labels = [str(v) for v in out[name]]
+            unknown = sorted(set(labels) - set(choices))
+            if unknown:
+                raise ValueError(f"'{name}' has no choice {unknown}; available: {list(choices)}")
+            for key in next(iter(choices.values())):
+                out[key] = [(Path(input_path) / choices[label][key]).resolve() for label in labels]
+        return out
+
+    def reject_linked(self, runner: str) -> None:
+        """
+        Refuse linked choices in a runner that does not stage their files.
+
+        Parameters
+        ----------
+        runner : str
+            Name of the runner, for the message.
+
+        Raises
+        ------
+        ValueError
+            If the specification has a linked choice.
+        """
+        linked = sorted(self.linked())
+        if linked:
+            raise ValueError(f"{runner} runs do not support linked choices (a table of 'choices'): {linked}")
 
     def derived_order(self) -> list[str]:
         """

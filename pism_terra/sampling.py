@@ -39,7 +39,8 @@ def _choice_values(u: np.ndarray, spec: dict[str, Any]) -> list[Any]:
     u : numpy.ndarray
         One-dimensional array of quantiles in ``[0, 1]``.
     spec : dict
-        Categorical spec with a non-empty ``choices`` list and optional
+        Categorical spec with a non-empty ``choices`` list, or a table whose
+        keys are the labels to draw (a linked choice), and optional
         ``weights`` (non-negative relative probabilities, one per choice).
 
     Returns
@@ -61,8 +62,8 @@ def _choice_values(u: np.ndarray, spec: dict[str, Any]) -> list[Any]:
     sweeps the categories deterministically.
     """
     choices = spec.get("choices")
-    if not isinstance(choices, (list, tuple)) or len(choices) == 0:
-        raise ValueError("categorical spec requires a non-empty 'choices' list")
+    if not isinstance(choices, (list, tuple, dict)) or len(choices) == 0:
+        raise ValueError("categorical spec requires a non-empty 'choices' list or table")
     choices = list(choices)
     n = len(choices)
 

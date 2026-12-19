@@ -69,6 +69,40 @@ rc_params = {
 }
 
 
+def numeric_parameters(uq_df: pd.DataFrame) -> tuple[pd.DataFrame, dict[str, list[str]]]:
+    """
+    Code text parameters as integers, which is all SALib can work with.
+
+    The codes follow the sorted labels. Their order carries no meaning, which
+    does not matter for two labels; with many, the indices of the parameter
+    depend somewhat on how neighbouring labels are grouped. As for a numeric
+    choice, S1 comes out low in a small ensemble: SALib splits the members into
+    classes of equal size, so one class may mix two labels.
+
+    Parameters
+    ----------
+    uq_df : pandas.DataFrame
+        Parameter values per member, one column per parameter.
+
+    Returns
+    -------
+    pandas.DataFrame
+        ``uq_df`` with float columns; a missing label stays NaN.
+    dict
+        The labels of each coded parameter, in code order.
+    """
+    columns, labels = {}, {}
+    for name in uq_df.columns:
+        values = uq_df[name]
+        if not pd.api.types.is_numeric_dtype(values):
+            text = values.astype(str).where(values.notna())
+            names = sorted(str(n) for n in text.dropna().unique())
+            labels[str(name)] = names
+            values = text.map({n: i for i, n in enumerate(names)})
+        columns[name] = values.astype(float)
+    return pd.DataFrame(columns, index=uq_df.index), labels
+
+
 def sensitivity_problem(uq_df: pd.DataFrame) -> dict[str, Any]:
     """
     Build the SALib problem definition from the sampled parameters.
@@ -198,7 +232,8 @@ def sensitivity_indices(
         dimension ``iter_dim`` and any further (group) dimensions.
     uq_df : pandas.DataFrame
         Parameter values indexed by member id; members missing from either
-        side are dropped.
+        side are dropped. Text parameters are coded as integers
+        (:func:`numeric_parameters`).
     dim : str, optional
         Member dimension.
     iter_dim : str, optional
@@ -215,7 +250,8 @@ def sensitivity_indices(
     -------
     xarray.Dataset
         ``S1``, ``S1_conf``, ``delta`` and ``delta_conf`` on the group
-        dimensions, ``iter_dim`` and ``uq_var``; attrs record the member count.
+        dimensions, ``iter_dim`` and ``uq_var``; attrs record the member count
+        and, as ``labels``, the text parameters with their labels in code order.
 
     Raises
     ------
@@ -226,6 +262,7 @@ def sensitivity_indices(
     if not members:
         raise ValueError(f"no member of the ensemble ({dim}) is listed in the parameter table")
     response = response.sel({dim: members}).load()
+    uq_df, labels = numeric_parameters(uq_df)
     X = uq_df.loc[[str(m) for m in members]].to_numpy(dtype=float)
     problem = sensitivity_problem(uq_df)
 
@@ -265,6 +302,8 @@ def sensitivity_indices(
     ds["S1"].attrs.update({"long_name": "first-order Sobol index", "units": "1"})
     ds["delta"].attrs.update({"long_name": "Borgonovo delta index", "units": "1"})
     ds.attrs.update({"n_members": len(members), "num_resamples": num_resamples, "response": str(response.name or "")})
+    if labels:
+        ds.attrs["labels"] = "; ".join(f"{name}: {', '.join(names)}" for name, names in labels.items())
     return ds
 
 

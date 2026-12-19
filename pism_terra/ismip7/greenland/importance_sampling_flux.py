@@ -850,7 +850,11 @@ def write_region(
     table.to_csv(output_dir / f"importance_sampling_{variable}.csv")
     out = xr.merge([weighted, stats])
     for column in uq_df.columns:
-        out[column] = (MEMBER_DIM, members[column].values)
+        values = members[column]
+        if not pd.api.types.is_numeric_dtype(values):
+            # pandas' own string dtype cannot be written to NetCDF.
+            values = values.astype(object).where(values.notna(), "")
+        out[column] = (MEMBER_DIM, values.to_numpy())
     out.attrs.update(
         {"region": region, "variable": variable, "start": str(window[0].date()), "end": str(window[1].date())}
     )
