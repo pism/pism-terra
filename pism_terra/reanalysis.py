@@ -26,7 +26,8 @@ Three data sets, each daily or monthly:
   :mod:`pism_terra.glacier.s4f_carra2` (daily) and snow4flow (monthly) make, so
   the files already downloaded are reused; snowfall is a request of its own.
 * ``era5``: ERA5 daily statistics (2 m temperature as the daily mean,
-  precipitation and snowfall as daily sums) or monthly means, over
+  precipitation and snowfall as daily sums, a request each: the CDS caps a
+  daily-statistics request at 400 variable-days) or monthly means, over
   :data:`ARCTIC_AREA`, the box around the CARRA2 domain.
 * ``era5-land``: as ERA5, but the CDS daily statistics of ERA5-Land leave out
   the accumulated fields. Precipitation and snowfall are the hourly field at
@@ -285,16 +286,21 @@ def _carra2_requests(frequency: str) -> list[Request]:
     ]
 
 
-def _daily_statistics(dataset: str, variables: Sequence[str], statistic: str) -> Request:
+def _daily_statistics(dataset: str, name: str, variable: str, statistic: str) -> Request:
     """
     Return a request for ERA5 or ERA5-Land daily statistics in UTC.
+
+    One variable per request: the CDS caps a daily-statistics request at
+    400 variable-days, and a year of one variable is 365 or 366.
 
     Parameters
     ----------
     dataset : str
         :data:`ERA5_DAILY` or :data:`ERA5_LAND_DAILY`.
-    variables : sequence of str
-        CDS variables.
+    name : str
+        Short name of the request.
+    variable : str
+        CDS variable.
     statistic : str
         ``"daily_mean"`` or ``"daily_sum"``.
 
@@ -304,7 +310,7 @@ def _daily_statistics(dataset: str, variables: Sequence[str], statistic: str) ->
         Over :data:`ARCTIC_AREA`, from hourly data.
     """
     body: dict[str, Any] = {
-        "variable": list(variables),
+        "variable": [variable],
         "month": list(MONTHS),
         "day": list(DAYS),
         "daily_statistic": statistic,
@@ -314,7 +320,6 @@ def _daily_statistics(dataset: str, variables: Sequence[str], statistic: str) ->
     }
     if dataset == ERA5_DAILY:
         body["product_type"] = "reanalysis"
-    name = "surface_temperature" if statistic == "daily_mean" else "precipitation"
     return Request(name, dataset, body, "day")
 
 
@@ -407,8 +412,9 @@ def requests(data_set: str, frequency: str, levels: str = "single") -> list[Requ
             return [_geopotential(ERA5_HOURLY), _monthly_means(ERA5_MONTHLY)]
         return [
             _geopotential(ERA5_HOURLY),
-            _daily_statistics(ERA5_DAILY, ["2m_temperature"], "daily_mean"),
-            _daily_statistics(ERA5_DAILY, ["total_precipitation", "snowfall"], "daily_sum"),
+            _daily_statistics(ERA5_DAILY, "surface_temperature", "2m_temperature", "daily_mean"),
+            _daily_statistics(ERA5_DAILY, "precipitation", "total_precipitation", "daily_sum"),
+            _daily_statistics(ERA5_DAILY, "snowfall", "snowfall", "daily_sum"),
         ]
     if data_set == "era5-land":
         if frequency == "monthly":
@@ -424,7 +430,7 @@ def requests(data_set: str, frequency: str, levels: str = "single") -> list[Requ
         }
         return [
             _geopotential(ERA5_LAND_HOURLY),
-            _daily_statistics(ERA5_LAND_DAILY, ["2m_temperature"], "daily_mean"),
+            _daily_statistics(ERA5_LAND_DAILY, "surface_temperature", "2m_temperature", "daily_mean"),
             Request("precipitation", ERA5_LAND_HOURLY, accumulated, "previous_day"),
         ]
     raise ValueError(f"data set {data_set!r} is not one of {DATA_SETS}")

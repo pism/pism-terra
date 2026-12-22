@@ -90,6 +90,9 @@ def test_era5_land_takes_accumulations_from_the_hourly_data():
     assert precipitation.dating == "previous_day"
     era5 = {r.name: r for r in reanalysis.requests("era5", "daily")}
     assert era5["precipitation"].body["daily_statistic"] == "daily_sum"
+    # One variable per daily-statistics request, under the CDS's 400 variable-day cap.
+    assert all(len(r.variables) == 1 for r in era5.values())
+    assert era5["snowfall"].variables == ["snowfall"]
     assert era5["surface_temperature"].body["daily_statistic"] == "daily_mean"
 
 
@@ -248,10 +251,10 @@ def test_ingest_era5_daily_in_any_order(tmp_path, monkeypatch):
 
     kwargs: dict[str, Any] = {"time_chunk": 40, "space_chunk": 2}
     first = reanalysis.ingest("era5", "daily", [2001], src, repo, **kwargs)
-    assert first["written"] == ["orography", "surface_temperature 2001", "precipitation 2001"]
+    assert first["written"] == ["orography", "surface_temperature 2001", "precipitation 2001", "snowfall 2001"]
     reanalysis.ingest("era5", "daily", [1999], src, repo, **kwargs)
     again = reanalysis.ingest("era5", "daily", [1999, 2001], src, repo, **kwargs)
-    assert len(again["skipped"]) == 5 and not again["written"]
+    assert len(again["skipped"]) == 7 and not again["written"]
 
     ds = open_group(repo, "daily")
     assert ds["time"].values[0] == np.datetime64("1985-01-01")
