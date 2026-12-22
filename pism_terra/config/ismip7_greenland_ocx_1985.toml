@@ -292,6 +292,8 @@ model = "routing"
 
 'hydrology.model' = "routing"
 'hydrology.surface_input_from_runoff' = "yes"
+'hydrology.routing.implicit.enabled' = "yes"
+'hydrology.routing.implicit.time_step_factor' = 40
 
 [bed_deformation]
 
