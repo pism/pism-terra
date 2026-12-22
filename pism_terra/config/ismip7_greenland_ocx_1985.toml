@@ -1,3 +1,5 @@
+# Bed Deformation is off
+
 [run_info]
 
 'run_info.contact_email' = "aaschwanden@alaska.edu"
@@ -293,7 +295,7 @@ model = "routing"
 
 [bed_deformation]
 
-model="lc"
+model="none"
 
 [bed_deformation.options.none]
 
