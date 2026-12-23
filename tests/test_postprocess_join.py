@@ -116,8 +116,12 @@ def test_joins_the_legs_in_time_order(tmp_path: Path):
     with xr.open_dataset(out, decode_times=coder) as ds:
         np.testing.assert_array_equal(ds.time.dt.year, np.arange(1958, 2301))
         assert ds["ice_mass"].dims == ("time", "region")
-        for years, value in ((("1958", "1989"), 1.0), (("1990", "2014"), 2.0), (("2015", "2300"), 3.0)):
-            assert (ds["ice_mass"].sel(time=slice(*years)) == value).all()
+        # By year, not ``sel(time=slice("2015", "2300"))``: pandas resolves a
+        # year string to its last nanosecond, which overflows after 2262 even
+        # on an index in seconds.
+        year = ds.time.dt.year.values
+        for (first, last), value in (((1958, 1989), 1.0), ((1990, 2014), 2.0), ((2015, 2300), 3.0)):
+            assert (ds["ice_mass"].isel(time=(year >= first) & (year <= last)) == value).all()
         assert list(ds["region_name"].values) == ["GIS_CE", "GIS_GIS"]
         assert ds["area"].dims == ("region",)
         assert ds.attrs["title"] == "proj"
