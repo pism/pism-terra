@@ -41,9 +41,11 @@ import xarray as xr
 from pism_terra.ismip7.postprocess_flux import (
     FLUX_VARS,
     cell_area,
+    experiment_stems,
     find_flux_files,
     integrated_units,
     output_name,
+    postprocess_flux,
     process_experiment,
     submission_crs,
 )
@@ -53,7 +55,7 @@ SPACING = 1000.0
 STEM = "GrIS_UAF_PISM_m001_CESM2-WACCM_f001_ssp126_C005_2015-2299"
 
 
-def write_submission(directory: Path, n_time: int = 3, n_xy: int = 6, value: float = 2.0) -> Path:
+def write_submission(directory: Path, n_time: int = 3, n_xy: int = 6, value: float = 2.0, stem: str = STEM) -> Path:
     """
     Write a miniature ISMIP7 submission directory.
 
@@ -71,6 +73,8 @@ def write_submission(directory: Path, n_time: int = 3, n_xy: int = 6, value: flo
         Grid size, both dimensions.
     value : float, optional
         Constant every flux variable is filled with.
+    stem : str, optional
+        What follows the variable in the file names.
 
     Returns
     -------
@@ -104,7 +108,7 @@ def write_submission(directory: Path, n_time: int = 3, n_xy: int = 6, value: flo
                 "y": ("y", y),
             },
         )
-        ds.to_netcdf(directory / f"{variable}_{STEM}.nc", encoding={"time": {"dtype": "float32"}})
+        ds.to_netcdf(directory / f"{variable}_{stem}.nc", encoding={"time": {"dtype": "float32"}})
     return directory
 
 
@@ -169,7 +173,7 @@ def test_output_name_drops_the_variable_prefix(submission: Path):
     submission : pathlib.Path
         Miniature submission directory.
     """
-    assert output_name(find_flux_files(submission)) == f"basin_flux_{STEM}.nc"
+    assert output_name(find_flux_files(submission)) == f"region_{STEM}.nc"
 
 
 def test_output_name_needs_files():
@@ -272,11 +276,11 @@ def test_process_experiment_integrates_and_keeps_time(tmp_path: Path, submission
         {"basin": ["B1"]}, geometry=[box(-SPACING / 2, -SPACING / 2, 2.5 * SPACING, 2.5 * SPACING)], crs="EPSG:3413"
     ).to_file(outline)
 
-    out = tmp_path / "basins"
+    out = tmp_path / "regions"
     with Client(processes=False, n_workers=1, threads_per_worker=2, dashboard_address=None) as client:
         written = process_experiment(submission, out, outline, client, column="basin")
 
-    assert written is not None and written.name == f"basin_flux_{STEM}.nc"
+    assert written is not None and written.name == f"region_{STEM}.nc"
     with xr.open_dataset(written, decode_times=False) as result:
         # 9 cells x 1e6 m^2 x 2.0 = 1.8e7 in the integrated units.
         expected = 2.0 * SPACING * SPACING * 9
@@ -293,3 +297,47 @@ def test_process_experiment_integrates_and_keeps_time(tmp_path: Path, submission
                 assert result["time"].attrs[key] == original["time"].attrs[key]
             assert "time_bounds" in result
             np.testing.assert_array_equal(result["time_bounds"].values, original["time_bounds"].values)
+
+
+def test_every_run_in_the_directory_and_a_combined_file_are_reduced(tmp_path: Path, submission: Path):
+    """
+    A directory with two runs gives two files, and an unsubmitted leg's combined file gives its own.
+
+    A PPE submits its historical and projection legs into one directory. Only
+    the first match per variable used to be read, so the projection was
+    dropped.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Pytest temporary directory.
+    submission : pathlib.Path
+        Miniature submission directory.
+    """
+    import geopandas as gpd  # pylint: disable=import-outside-toplevel
+    from shapely.geometry import box  # pylint: disable=import-outside-toplevel
+
+    historical = STEM.replace("ssp126", "historical").replace("2015-2299", "1985-2014")
+    write_submission(submission, value=1.0, stem=historical)
+    assert experiment_stems(submission) == sorted([STEM, historical])
+
+    combined = tmp_path / "spatial_g1000m_id_C005_1980-01-01_1985-01-01.nc"
+    parts = [xr.open_dataset(f, decode_times=False) for f in sorted(submission.glob(f"*_{STEM}.nc"))]
+    xr.merge(parts, compat="override", join="override").to_netcdf(combined)
+
+    outline = tmp_path / "basin.gpkg"
+    gpd.GeoDataFrame({"glacier_id": ["B1"]}, geometry=[box(-500, -500, 2500, 2500)], crs="EPSG:3413").to_file(outline)
+
+    out = tmp_path / "regions"
+    written = postprocess_flux(submission, out, outline, n_workers=1)
+    written += postprocess_flux(combined, out, outline, n_workers=1)
+    assert {f.name for f in written} == {
+        f"region_{STEM}.nc",
+        f"region_{historical}.nc",
+        "region_g1000m_id_C005_1980-01-01_1985-01-01.nc",
+    }
+    for path in written:
+        with xr.open_dataset(path, decode_times=False) as ds:
+            value = 1.0 if "historical" in path.name else 2.0
+            assert float(ds["acabf"].isel(time=0).squeeze()) == pytest.approx(9 * SPACING**2 * value)
+            assert "tendacabf" not in ds

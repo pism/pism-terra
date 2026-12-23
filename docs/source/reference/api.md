@@ -325,6 +325,7 @@ Read the files PISM writes with `-profile` when `campaign.profile` is set
 .. autosummary::
     :toctree: generated/
 
+    postprocess_join
     postprocess_scalar
     postprocess_spatial
 ```

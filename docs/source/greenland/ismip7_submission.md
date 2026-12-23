@@ -21,7 +21,7 @@ through a laptop.
 
 Only the submission tree `output/GrIS/` of a cloud project is uploaded. It holds one
 directory per experiment counter, for example `GrIS/UAF/PISM/CORE/C011/`, with one file per
-ISMIP7 variable. The other directories next to it in `output/` (`basins/`,
+ISMIP7 variable. The other directories next to it in `output/` (`regions/`, `basins/` in older runs,
 `observations/`, the per-job `Cxxx/` copies) are working products and stay in the cloud
 bucket.
 
@@ -35,7 +35,7 @@ The copy happens inside S3 and leaves the job directories in place:
 ```bash
 BASE=s3://pism-cloud-data/ismip7_production/<project>
 aws s3 ls "$BASE/" | awk '$1 == "PRE" && $2 != "output/" {print $2}' | tr -d / | while read -r h; do
-  aws s3 sync "$BASE/$h/output/" "$BASE/output/" --exclude "basins/postprocess_flux.log" --only-show-errors || echo "FAILED $h"
+  aws s3 sync "$BASE/$h/output/" "$BASE/output/" --exclude "*regions/*.log" --exclude "basins/*.log" --only-show-errors || echo "FAILED $h"
 done
 ```
 
@@ -43,8 +43,8 @@ The merge is safe to rerun, and it adds a second copy of the data to the bucket.
 
 - **Check for files with the same name.** Files that share a path in different job
   directories overwrite each other. In `2026_10_ppe`, `uq.csv` and the files in
-  `observations/` are identical across jobs. Each `basins/postprocess_flux.log` is different,
-  so it is excluded and stays in its job directory.
+  `observations/` are identical across jobs. The logs in `basins/` and `regions/` are different,
+  so they are excluded and stay in their job directories.
 - **Check for incomplete jobs.** The merged tree no longer shows which job a file came from,
   so count the files per job first. Of the 52 job directories in `2026_10_ppe`, 42 held the
   usual 77 files in `GrIS/` and the other 10 held fewer.

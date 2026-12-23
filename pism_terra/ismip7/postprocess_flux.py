@@ -85,7 +85,37 @@ FLUX_VARS = {
 CARRIED_VARS = ("time_bounds", "time_bnds")
 
 
-def find_flux_files(experiment_dir: Path | str, variables: set[str] = FLUX_VARS) -> dict[str, Path]:
+def experiment_stems(experiment_dir: Path | str, variables: set[str] = FLUX_VARS) -> list[str]:
+    """
+    List the runs whose flux files share a submission directory.
+
+    A PPE or ESM run submits its historical and its projection leg, and both
+    go into the directory of its set counter; they differ in the experiment
+    and the years, i.e. in what follows the variable name.
+
+    Parameters
+    ----------
+    experiment_dir : pathlib.Path or str
+        A submission directory.
+    variables : set of str, optional
+        Variable names to look for; defaults to :data:`FLUX_VARS`.
+
+    Returns
+    -------
+    list of str
+        The distinct ``<domain>_<group>_..._<years>`` stems, sorted.
+    """
+    stems = set()
+    for path in Path(experiment_dir).glob("*.nc"):
+        variable, _, stem = path.stem.partition("_")
+        if variable in variables and stem:
+            stems.add(stem)
+    return sorted(stems)
+
+
+def find_flux_files(
+    experiment_dir: Path | str, variables: set[str] = FLUX_VARS, stem: str | None = None
+) -> dict[str, Path]:
     """
     Locate one file per flux variable in an ISMIP7 experiment directory.
 
@@ -100,6 +130,9 @@ def find_flux_files(experiment_dir: Path | str, variables: set[str] = FLUX_VARS)
         A submission directory, e.g. ``output/GrIS/UAF/PISM/CORE/C005``.
     variables : set of str, optional
         Variable names to look for; defaults to :data:`FLUX_VARS`.
+    stem : str or None, optional
+        Take only the files of this run, one of :func:`experiment_stems`.
+        ``None`` takes the first match per variable.
 
     Returns
     -------
@@ -111,7 +144,8 @@ def find_flux_files(experiment_dir: Path | str, variables: set[str] = FLUX_VARS)
     experiment_dir = Path(experiment_dir)
     found: dict[str, Path] = {}
     for variable in sorted(variables):
-        matches = sorted(f for f in experiment_dir.glob(f"{variable}_*.nc") if f.name.split("_")[0] == variable)
+        pattern = f"{variable}_*.nc" if stem is None else f"{variable}_{stem}.nc"
+        matches = sorted(f for f in experiment_dir.glob(pattern) if f.name.split("_")[0] == variable)
         if not matches:
             logger.warning("%s: no file for %s", experiment_dir.name, variable)
             continue
@@ -123,7 +157,7 @@ def find_flux_files(experiment_dir: Path | str, variables: set[str] = FLUX_VARS)
     return found
 
 
-def output_name(files: dict[str, Path], prefix: str = "basin_flux") -> str:
+def output_name(files: dict[str, Path], prefix: str = "region") -> str:
     """
     Name the basin file after the experiment the flux files belong to.
 
@@ -142,7 +176,7 @@ def output_name(files: dict[str, Path], prefix: str = "basin_flux") -> str:
     -------
     str
         File name, e.g.
-        ``basin_flux_GrIS_UAF_PISM_m001_CESM2-WACCM_f001_ssp126_C005_2015-2299.nc``.
+        ``region_GrIS_UAF_PISM_m001_CESM2-WACCM_f001_ssp126_C005_2015-2299.nc``.
 
     Raises
     ------
@@ -153,6 +187,31 @@ def output_name(files: dict[str, Path], prefix: str = "basin_flux") -> str:
         raise ValueError("no flux files to name the output after")
     variable, path = sorted(files.items())[0]
     return f"{prefix}_{path.name[len(variable) + 1 :]}"
+
+
+def flux_variables(spatial_file: Path | str, variables: set[str] = FLUX_VARS) -> dict[str, Path]:
+    """
+    Locate the flux variables in one combined spatial file.
+
+    The legs of an ISMIP7 run that are not submitted -- the init leg, and the
+    historical leg in front of a CORE projection -- report the same variables
+    under the same names, but in a single ``spatial_*.nc``.
+
+    Parameters
+    ----------
+    spatial_file : pathlib.Path or str
+        Combined spatial file.
+    variables : set of str, optional
+        Variable names to look for; defaults to :data:`FLUX_VARS`.
+
+    Returns
+    -------
+    dict
+        Variable name to ``spatial_file``, for those present.
+    """
+    spatial_file = Path(spatial_file)
+    with xr.open_dataset(spatial_file, decode_times=False, decode_timedelta=False, engine="h5netcdf") as ds:
+        return {name: spatial_file for name in sorted(variables) if name in ds.data_vars}
 
 
 def cell_area(ds: xr.Dataset) -> float:
@@ -286,6 +345,7 @@ def process_experiment(
     dim_name: str = "basin",
     total_name: str | None = None,
     all_touched: bool = False,
+    stem: str | None = None,
 ) -> Path | None:
     """
     Integrate one experiment's flux variables over every basin and write the result.
@@ -293,7 +353,8 @@ def process_experiment(
     Parameters
     ----------
     experiment_dir : pathlib.Path or str
-        Submission directory holding the per-variable files.
+        Submission directory holding the per-variable files, or the combined
+        ``spatial_*.nc`` of a leg that is not submitted.
     output_dir : pathlib.Path or str
         Directory the basin file is written to; created if absent.
     outlinefile : pathlib.Path or str
@@ -312,6 +373,9 @@ def process_experiment(
     all_touched : bool, optional
         Count every cell an outline touches, not only those whose centre it
         contains.
+    stem : str or None, optional
+        The run to integrate when the directory holds several, one of
+        :func:`experiment_stems`.
 
     Returns
     -------
@@ -319,7 +383,8 @@ def process_experiment(
         The file written, or None when the directory holds no flux files.
     """
     experiment_dir = Path(experiment_dir)
-    files = find_flux_files(experiment_dir)
+    combined = experiment_dir.is_file()
+    files = flux_variables(experiment_dir) if combined else find_flux_files(experiment_dir, stem=stem)
     if not files:
         logger.warning("%s: no flux variables found; nothing to do", experiment_dir)
         return None
@@ -330,7 +395,7 @@ def process_experiment(
     # have already been placed inside their averaging interval by
     # pism-ismip7-fix-time-flux-variables.
     ds = xr.open_mfdataset(
-        [str(p) for p in files.values()],
+        sorted({str(p) for p in files.values()}),
         decode_times=False,
         decode_timedelta=False,
         combine="by_coords",
@@ -397,7 +462,8 @@ def process_experiment(
 
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
-    outfile = output_dir / output_name(files)
+    name = f"region_{experiment_dir.name.removeprefix('spatial_')}" if combined else output_name(files)
+    outfile = output_dir / name
 
     encoding = {var: {"zlib": True, "complevel": 2} for var in basins.data_vars}
     # Write time with the on-disk dtype it had, so the axis round-trips
@@ -417,14 +483,18 @@ def postprocess_flux(
     n_workers: int = 4,
     local_directory: str | Path | None = None,
     **kwargs,
-) -> Path | None:
+) -> list[Path]:
     """
     Integrate an experiment's fluxes per basin, managing the Dask cluster.
+
+    A directory holding several runs (a historical and a projection leg that
+    are both submitted) gives one file per run.
 
     Parameters
     ----------
     experiment_dir : pathlib.Path or str
-        Submission directory holding the per-variable files.
+        Submission directory holding the per-variable files, or the combined
+        ``spatial_*.nc`` of a leg that is not submitted.
     output_dir : pathlib.Path or str
         Directory the basin file is written to.
     outlinefile : pathlib.Path or str
@@ -439,8 +509,8 @@ def postprocess_flux(
 
     Returns
     -------
-    pathlib.Path or None
-        The file written, or None when there was nothing to do.
+    list of pathlib.Path
+        The files written; empty when there was nothing to do.
     """
     import os  # pylint: disable=import-outside-toplevel
     import tempfile  # pylint: disable=import-outside-toplevel
@@ -453,12 +523,17 @@ def postprocess_flux(
 
     client = Client(n_workers=n_workers, threads_per_worker=1, local_directory=scratch)
     logger.info("Dask dashboard: %s", client.dashboard_link)
+    stems: list[str | None] = [None]
+    if Path(experiment_dir).is_dir():
+        stems = list(experiment_stems(experiment_dir)) or [None]
     try:
-        outfile = process_experiment(experiment_dir, output_dir, outlinefile, client, **kwargs)
+        written = [
+            process_experiment(experiment_dir, output_dir, outlinefile, client, stem=stem, **kwargs) for stem in stems
+        ]
     finally:
         client.close()
     logger.info("Time elapsed %.0fs", time.time() - started)
-    return outfile
+    return [path for path in written if path is not None]
 
 
 def main() -> None:
@@ -500,7 +575,12 @@ def main() -> None:
         action="store_true",
         default=False,
     )
-    parser.add_argument("EXPERIMENT_DIR", help="Submission directory, e.g. output/GrIS/UAF/PISM/CORE/C005.", nargs=1)
+    parser.add_argument(
+        "EXPERIMENT_DIR",
+        help="Submission directory, e.g. output/GrIS/UAF/PISM/CORE/C005, or the combined spatial_*.nc "
+        "of a leg that is not submitted.",
+        nargs=1,
+    )
     parser.add_argument("OUTDIR", help="Directory the basin file is written to.", nargs=1)
     parser.add_argument("OUTLINEFILE", help="Basin outline file (GeoPackage/shapefile).", nargs=1)
 

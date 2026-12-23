@@ -421,6 +421,7 @@ def _build_forward_legs(
     proj_overrides: Mapping[str, object] | None,
     pism_config_cdl: str | Path | None,
     run_index: int | None = None,
+    init_leg: tuple[str, Path] | None = None,
 ) -> dict[str, str | list[str]]:
     """
     Build the forward leg command line(s) and post-processing strings.
@@ -470,6 +471,10 @@ def _build_forward_legs(
         0-based position of this run within the invocation. Offset by
         ``campaign.set_counter_start`` it becomes ``set_counter``, which the
         protocol increments per *run* rather than per member.
+    init_leg : tuple of (str, pathlib.Path) or None, optional
+        Start date and spatial file of the init leg in front of these legs.
+        It is then reduced to regions like they are, and the joined record
+        starts with it.
 
     Returns
     -------
@@ -555,6 +560,29 @@ def _build_forward_legs(
             "set_counter": set_counter,
         }
 
+    # Per-region output, for every kind of run. It stays out of the submission
+    # directory: everything under that is checked for ISMIP7 conformance, and
+    # a per-region file is not a submission product. It sits beside scalar/,
+    # i.e. under output/<counter>/ for a counter-driven run, because the init
+    # leg's files are named after the forcing GCM, which counters share.
+    regions_path = scalar_path.resolve().parent / "regions"
+
+    def _region_file(spatial: Path) -> Path:
+        """
+        Name the per-region file of a combined spatial file.
+
+        Parameters
+        ----------
+        spatial : pathlib.Path
+            A leg's ``spatial_<tag>.nc``.
+
+        Returns
+        -------
+        pathlib.Path
+            The file the post-processing step writes for it.
+        """
+        return regions_path / f"region_{spatial.name.removeprefix('spatial_')}"
+
     def _output_files(
         experiment_id: str, start_str: str, end_str: str, *, ismip7: bool
     ) -> tuple[Path, Path, Path, Path]:
@@ -593,8 +621,8 @@ def _build_forward_legs(
         tuple of pathlib.Path
             ``(state, spatial, scalar, basin)`` — absolute paths for PISM's
             ``output.file``, ``output.spatial.file``, ``output.scalar.file``,
-            and the per-region scalar file (``region_<tag>.nc``) written by the
-            post-processing step.
+            and the per-region file the post-processing step writes for this
+            leg, ``regions/region_<tag>.nc``.
             The ISMIP7-tree ``spatial`` carries a ``{var}`` placeholder that
             PISM fills in per variable (one conforming file per variable); the
             flat ``spatial`` is a single combined file so it can be fed to
@@ -605,7 +633,7 @@ def _build_forward_legs(
         if ismip7_ctx is None or not ismip7:
             spatial = spatial_path / Path(f"spatial_g{resolution}_{name_options}_{start_str}_{end_str}.nc")
             scalar = scalar_path / Path(f"scalar_g{resolution}_{name_options}_{start_str}_{end_str}.nc")
-            basin = scalar_path / Path(f"region_g{resolution}_{name_options}_{start_str}_{end_str}.nc")
+            basin = _region_file(spatial)
             return state, spatial, scalar, basin
         end_ts = pd.Timestamp(end_str)
         last_year = end_ts.year - 1 if (end_ts.month == 1 and end_ts.day == 1) else end_ts.year
@@ -615,7 +643,7 @@ def _build_forward_legs(
         ismip7_dir.mkdir(parents=True, exist_ok=True)
         spatial = ismip7_dir / names.filename("{var}")
         scalar = ismip7_dir / f"scalar_{names.stem()}.nc"
-        basin = ismip7_dir / f"region_{names.stem()}.nc"
+        basin = regions_path / f"region_{names.stem()}.nc"
         return state, spatial, scalar, basin
 
     # Which leg is the ISMIP7 submission product: for a counter-driven run only the
@@ -624,9 +652,11 @@ def _build_forward_legs(
     hist_ismip7 = product_leg in (None, "historical")
     proj_ismip7 = product_leg in (None, "projection")
 
-    # Per-basin post-processing command, populated only for the single-leg run
-    # (counter-driven product runs use the ISMIP7 scalar splitter instead).
-    post_process_str = ""
+    # (spatial, region) file of every leg, in the order they run; the
+    # per-region post-processing below is built from it.
+    legs: list[tuple[Path, Path]] = []
+    if init_leg is not None:
+        legs.append((init_leg[1], _region_file(init_leg[1])))
 
     if single_leg:
         # --- Single-pathway run (no ISMIP7 counter) ---
@@ -665,24 +695,18 @@ def _build_forward_legs(
         # post-processing block below expects (scalar_hist, gated by hist_ismip7).
         scalar_hist = scalar_one
         scalar_proj = None
-        # Clip the (combined) spatial output to basins and write per-basin
-        # scalar sums. Needs a real outline, and a spatial file that can be
-        # opened: the ISMIP7 tree writes one file per variable through a
-        # ``{var}`` placeholder PISM expands, so those runs get the per-basin
-        # flux integration below instead.
-        if outline_file != "none" and "{var}" not in str(spatial_one):
-            _nt = postprocess_ntasks(config_cli)
-            post_process_str = (
-                f"pism-postprocess-scalar "
-                f"{spatial_one.resolve()} {basin_one.resolve()} {outline_file} "
-                f"--dim-name region --total-name GIS_GIS{_nt}"
-            )
+        legs.append((spatial_one, basin_one))
+        last_leg = (experiment_id, True)
     else:
         # --- Counter-driven ISMIP7 two-leg run (historical -> projection) ---
         # Historical experiments (C001/C002) are historical-only: skip the projection
         # continuation (and its forcing) entirely (product_leg == "historical").
         run_projection = product_leg != "historical"
-        state_hist, spatial_hist, scalar_hist, _ = _output_files("historical", start, "2015-01-01", ismip7=hist_ismip7)
+        state_hist, spatial_hist, scalar_hist, basin_hist = _output_files(
+            "historical", start, "2015-01-01", ismip7=hist_ismip7
+        )
+        legs.append((spatial_hist, basin_hist))
+        last_leg = ("historical", hist_ismip7)
         proj_experiment = str(cfg.run_info.experiment) if cfg.run_info.experiment else "none"
 
         run_hist.update(
@@ -708,9 +732,11 @@ def _build_forward_legs(
             # Projection end comes from the config (time.end), which the counter
             # resolver sets to January 1 after the Core Experiment's proj_end_year
             # (2100 or 2300), the last year of the forcing.
-            state_proj, spatial_proj, scalar_proj, _ = _output_files(
+            state_proj, spatial_proj, scalar_proj, basin_proj = _output_files(
                 proj_experiment, "2015-01-01", end, ismip7=proj_ismip7
             )
+            legs.append((spatial_proj, basin_proj))
+            last_leg = (proj_experiment, proj_ismip7)
 
             run_proj = run_hist.copy()
             # Restore run_info.experiment to the projection value (run_hist has it
@@ -755,6 +781,7 @@ def _build_forward_legs(
     # hardcoded path. The directory depends only on the ismip7_ctx identity fields
     # (experiment_id/time_range don't affect it), and both forward legs write into
     # it. When ISMIP7 naming is off there is no submission tree, so leave it empty.
+    submission_dir: Path | None = None
     if ismip7_ctx is not None:
         submission_dir = ISMIP7Names(experiment_id=proj_experiment, time_range="", **ismip7_ctx).directory(
             output_path.resolve()
@@ -772,24 +799,24 @@ def _build_forward_legs(
         if run_projection and proj_ismip7 and scalar_proj is not None:
             post_scalars.append(scalar_proj)
         post_scalar_str = "\n".join(f"bash {post_script} {s.resolve()}" for s in post_scalars)
-        # Integrate the submission's per-area flux variables over the basins.
-        # The result goes to output/basins/ rather than into the submission
-        # directory: everything under the latter is checked for ISMIP7
-        # conformance, and a per-basin file is not a submission product.
-        if outline_file != "none":
-            _nt = postprocess_ntasks(config_cli)
-            flux_command = (
-                f"pism-ismip7-postprocess-flux "
-                f"{submission_dir} {(output_path / 'basins').resolve()} {outline_file} "
-                f"--dim-name region --total-name GIS_GIS{_nt}"
-            )
-            # Appended, not assigned: a single-leg run with ISMIP7 naming on
-            # reaches here having already put its own pism-postprocess-scalar
-            # command in post_process_str, and both steps should run.
-            post_process_str = "\n".join(c for c in (post_process_str, flux_command) if c)
     else:
         ism_checker_str = ""
         post_scalar_str = ""
+
+    # Reduce every leg to regions, then join the legs into one record spanning
+    # the whole run, from the start of the first leg to the end of the last.
+    post_process_str = ""
+    if outline_file != "none":
+        span_start = init_leg[0] if init_leg is not None else start
+        span_end = end if single_leg or run_projection else "2015-01-01"
+        joined = _output_files(last_leg[0], span_start, span_end, ismip7=last_leg[1])[3]
+        post_process_str = _region_commands(
+            legs,
+            joined,
+            outline_file,
+            submission_dir=submission_dir,
+            options=f"--dim-name region --total-name GIS_GIS{postprocess_ntasks(config_cli)}",
+        )
 
     return {
         "run_hist_str": run_hist_str,
@@ -799,6 +826,59 @@ def _build_forward_legs(
         "post_scalar_str": post_scalar_str,
         "output_dirs": run_directories(output_path),
     }
+
+
+def _region_commands(
+    legs: list[tuple[Path, Path]],
+    joined: Path,
+    outline_file: str,
+    *,
+    submission_dir: Path | None,
+    options: str,
+) -> str:
+    """
+    Build the commands that reduce a run to regions, one line per command.
+
+    One reduction per leg, then ``pism-postprocess-join`` when there is more
+    than one leg. The submitted legs of an ISMIP7 run come first and take one
+    command together: their ``output.spatial.file`` is a ``{var}`` pattern
+    PISM expands into one file per variable, so there is no file to name and
+    the flux step walks the submission directory instead.
+
+    Parameters
+    ----------
+    legs : list of (pathlib.Path, pathlib.Path)
+        Spatial file and per-region file of every leg.
+    joined : pathlib.Path
+        File the joined record is written to.
+    outline_file : str
+        Outlines to reduce over.
+    submission_dir : pathlib.Path or None
+        The run's ISMIP7 submission directory; ``None`` without ISMIP7 naming.
+    options : str
+        Options shared by the reductions.
+
+    Returns
+    -------
+    str
+        The commands, newline-separated.
+    """
+    commands = []
+    if submission_dir is not None:
+        commands.append(f"pism-ismip7-postprocess-flux {submission_dir} {joined.parent} {outline_file} {options}")
+    for spatial, region in legs:
+        if "{var}" in spatial.name:
+            continue
+        if submission_dir is not None:
+            commands.append(
+                f"pism-ismip7-postprocess-flux {spatial.resolve()} {region.parent} {outline_file} {options}"
+            )
+        else:
+            commands.append(f"pism-postprocess-scalar {spatial.resolve()} {region.resolve()} {outline_file} {options}")
+    if len(legs) > 1:
+        files = " ".join(str(region.resolve()) for _, region in legs)
+        commands.append(f"pism-postprocess-join {joined.resolve()} {files}")
+    return "\n".join(commands)
 
 
 def run_directories(output_path: Path | str) -> list[str]:
@@ -1036,9 +1116,10 @@ def _render_forward_run(
     # bootstraps as before.
     init_start, init_end = _init_span(cfg, config_cli)
     run_init_str = ""
+    init_leg = None
     if init_start and init_end:
         name_options_init = f"id_{sample}" if sample is not None else name_options
-        run_init_str, state_init, _ = _build_init_leg(
+        run_init_str, state_init, init_tag = _build_init_leg(
             cfg,
             init_start=init_start,
             init_end=init_end,
@@ -1051,6 +1132,7 @@ def _render_forward_run(
             spatial_path=spatial_path,
             pism_config_cdl=pism_config_cdl,
         )
+        init_leg = (init_start, spatial_path / f"spatial_{init_tag}.nc")
         run_hist.update({"input.file": state_init.resolve()})
         run_hist.pop("input.bootstrap", None)
         run_hist.pop("input.regrid.file", None)
@@ -1075,6 +1157,7 @@ def _render_forward_run(
         proj_overrides=proj_overrides,
         pism_config_cdl=pism_config_cdl,
         run_index=run_index,
+        init_leg=init_leg,
     )
 
     job_opts = JobConfig(**cfg.job.model_dump())
