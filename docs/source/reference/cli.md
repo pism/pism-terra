@@ -120,6 +120,10 @@ keeps their outputs apart.
   - Purpose
 * - `pism-postprocess-scalar`
   - Reduce a spatial file to per-region scalar sums.
+* - `pism-postprocess-join`
+  - Join the per-region files of a run's legs along time into one record:
+    `pism-postprocess-join OUTFILE LEGFILE...`. See
+    {doc}`../features/postprocessing`.
 * - `pism-postprocess-spatial`
   - Extract per-region masked spatial fields, one file per region.
 * - `pism-validate`

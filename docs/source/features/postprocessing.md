@@ -9,6 +9,8 @@ whatever the outline file contains.
 
 - `pism-postprocess-scalar` — per-region sums over `x`/`y`, one row per outline.
 - `pism-postprocess-spatial` — per-region masked fields, one NetCDF per outline.
+- `pism-postprocess-join` — the per-region files of a run's legs, joined along
+  `time` into one record.
 - `pism-glacier-postprocess` — legacy TOML-driven glacier variant. The glacier
   run scripts no longer generate its input TOML; keep using it only against
   TOMLs written by an earlier version.
@@ -53,6 +55,37 @@ Region labels live in a companion `<dim>_name` coordinate, so select by name
 with `ds.set_index(glacier_id="glacier_id_name").sel(glacier_id="GIS_CE")`.
 With the packaged Mouginot outlines the Greenland basins are labelled
 `GIS_CE`, `GIS_CW`, … and the appended total is `GIS`.
+
+## One record for a run with several legs
+
+An ISMIP7 Greenland run is split into an init leg, a historical leg and a
+projection leg, or into an init leg and one forward leg (OCX). Each leg writes
+its own spatial output. The run script reduces every leg and then joins the
+results, so the last file spans the whole run:
+
+| Run | Per leg | Whole run |
+| --- | --- | --- |
+| OCX, `output.ISMIP` off | `regions/region_<...>_1958-01-01_1990-01-01.nc`, `regions/region_<...>_1990-01-01_2025-01-01.nc` | `regions/region_<...>_1958-01-01_2025-01-01.nc` |
+| Projection, `output.ISMIP` on | `regions/region_<...>_1980-01-01_1985-01-01.nc`, `regions/region_<...>_1985-01-01_2015-01-01.nc`, `regions/region_<...>_ssp126_C005_2015-2299.nc` | `regions/region_<...>_ssp126_C005_1980-2299.nc` |
+
+The files are in `output/regions/`, or in `output/<counter>/regions/` for a
+run with an ISMIP7 counter. With `output.ISMIP` on, they hold the ISMIP7 flux variables integrated
+over each basin. To join legs that were reduced earlier:
+
+```bash
+pism-postprocess-join WHOLE_RUN.nc INIT_LEG.nc MAIN_LEG.nc
+```
+
+Only the reduced files are read. Time stamps are rounded to the whole second,
+because PISM's clock can drift by a fraction of a second within a leg. Where
+two legs overlap, the later leg is used. A missing leg is an error. The init
+leg may use another surface model than the run of interest
+(`campaign.init_surface_model`), so expect a step at the junction. Mind this
+when you glob `region_*.nc`: a member now has several files. Runs
+post-processed by an earlier version have theirs in `output/scalar/` and
+`output/basins/basin_flux_*.nc`.
+
+Runs of `pism-ismip7-greenland-run-inverse` are not post-processed by region.
 
 ## Combining the glaciers of several complexes
 

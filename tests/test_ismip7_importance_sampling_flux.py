@@ -230,6 +230,33 @@ def test_load_ensemble_labels_members_and_regions(case):
     assert sim.sizes["time"] == 12 * (MODEL_YEARS[1] - MODEL_YEARS[0] + 1)
 
 
+def test_find_region_files_takes_one_file_per_member(case):
+    """
+    The init leg and the joined record do not turn up as further members.
+
+    Parameters
+    ----------
+    case : tuple of pathlib.Path
+        The run directory and the observation file.
+    """
+    run_dir, _ = case
+    main_legs = find_region_files(run_dir)
+    scalar_dir = main_legs[0].parent
+    for uq in MEMBER_BIAS:
+        for tag in ("1958-01-01_1990-01-01", "ocx_prescribed_1958-01-01_2000-01-01"):
+            (scalar_dir / f"region_g1500m_id_OCX_uq_{uq}_{tag}.nc").touch()
+    assert find_region_files(run_dir) == main_legs
+    # Post-processed again since the files moved to regions/: still one per member.
+    regions_dir = scalar_dir.with_name("regions")
+    regions_dir.mkdir()
+    for path in list(scalar_dir.glob("region_*.nc")):
+        (regions_dir / path.name).touch()
+    assert find_region_files(run_dir) == [regions_dir / path.name for path in main_legs]
+    for path in scalar_dir.glob("region_*.nc"):
+        path.unlink()
+    assert len(find_region_files(run_dir, "region_*_1958-01-01_2000-01-01.nc")) == len(MEMBER_BIAS)
+
+
 def test_load_observations_flips_the_basal_sign(case):
     """
     Basal melt is a positive loss for Mankoff and a negative flux for PISM.

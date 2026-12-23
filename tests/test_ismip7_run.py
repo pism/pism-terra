@@ -698,7 +698,8 @@ def test_forward_c011_ocx_postprocesses_the_submission_fluxes(tmp_path):
         Pytest-provided temporary output directory.
     """
     script = _render_forward(tmp_path, C011, OUTLINE, sample="OCX")
-    assert _postprocess_commands(script) == ["pism-ismip7-postprocess-flux"]
+    # The submission, the init leg, and the two joined.
+    assert _postprocess_commands(script) == ["pism-ismip7-postprocess-flux"] * 2 + ["pism-postprocess-join"]
     flux = next(line for line in script.splitlines() if line.startswith("pism-ismip7-postprocess-flux"))
     assert flux.split()[1].endswith("/CORE/C011")
 
@@ -981,7 +982,7 @@ def _postprocess_commands(script_text: str) -> list[str]:
     list of str
         Command names, in the order they appear.
     """
-    wanted = ("pism-postprocess-scalar", "pism-ismip7-postprocess-flux")
+    wanted = ("pism-postprocess-scalar", "pism-ismip7-postprocess-flux", "pism-postprocess-join")
     return [line.split()[0] for line in script_text.splitlines() if line.startswith(wanted)]
 
 
@@ -995,12 +996,14 @@ def test_counter_run_postprocesses_the_submission_fluxes(tmp_path):
         Pytest-provided temporary output directory.
     """
     script = _render_forward(tmp_path, C005, OUTLINE, sample="CESM2-WACCM")
-    assert _postprocess_commands(script) == ["pism-ismip7-postprocess-flux"]
+    # The submitted projection, the init and historical legs in front of it, and all three joined.
+    assert _postprocess_commands(script) == ["pism-ismip7-postprocess-flux"] * 3 + ["pism-postprocess-join"]
     # Out of the submission tree, whose contents are checked for conformance.
     flux = next(line for line in script.splitlines() if line.startswith("pism-ismip7-postprocess-flux"))
     source, destination = flux.split()[1], flux.split()[2]
     assert source.endswith("/CORE/C005")
-    assert destination.endswith("/output/basins")
+    # Beside scalar/, per counter: the init leg's file name is the same for every counter of a GCM.
+    assert destination.endswith("/output/C005/regions")
     assert "--dim-name region --total-name GIS_GIS" in script
 
 
@@ -1021,7 +1024,8 @@ def test_single_leg_ismip7_run_postprocesses_only_the_fluxes(tmp_path):
     """
     cfg = _single_leg_with_ismip7_naming(tmp_path)
     script = _render_forward(tmp_path / "run", cfg, OUTLINE, sample="CESM2-WACCM")
-    assert _postprocess_commands(script) == ["pism-ismip7-postprocess-flux"]
+    assert _postprocess_commands(script) == ["pism-ismip7-postprocess-flux"] * 2 + ["pism-postprocess-join"]
+    assert "{var}" not in "".join(line for line in script.splitlines() if "postprocess" in line)
 
 
 def test_single_leg_flat_run_postprocesses_the_spatial_file(tmp_path):
@@ -1040,12 +1044,108 @@ def test_single_leg_flat_run_postprocesses_the_spatial_file(tmp_path):
     cfg_path = _single_leg_with_ismip7_naming(tmp_path)
     cfg_path.write_text(cfg_path.read_text().replace("'output.ISMIP' = \"yes\"", "'output.ISMIP' = \"no\""))
     script = _render_forward(tmp_path / "run", cfg_path, OUTLINE, sample="CESM2-WACCM")
-    assert _postprocess_commands(script) == ["pism-postprocess-scalar"]
-    (command,) = [line for line in script.splitlines() if line.startswith("pism-postprocess-scalar")]
+    assert _postprocess_commands(script) == ["pism-postprocess-scalar"] * 2 + ["pism-postprocess-join"]
+    _init, command = [line for line in script.splitlines() if line.startswith("pism-postprocess-scalar")]
     # ISMIP7 conventions: the region dimension and the GIS_GIS total match the
     # observed mass-balance products, and the file is region_<tag>.nc.
     assert "--dim-name region --total-name GIS_GIS" in command
-    assert "/region_" in command.split()[2]
+    assert "/output/regions/region_" in command.split()[2]
+
+
+def _join_command(script: str) -> list[str]:
+    """
+    Give the file names the join command of a script works on.
+
+    Parameters
+    ----------
+    script : str
+        The rendered run script.
+
+    Returns
+    -------
+    list of str
+        The joined file, then the legs.
+    """
+    (line,) = [line for line in script.splitlines() if line.startswith("pism-postprocess-join")]
+    assert {Path(argument).parent.name for argument in line.split()[1:]} == {"regions"}
+    return [Path(argument).name for argument in line.split()[1:]]
+
+
+def test_flat_run_joins_its_legs_over_the_whole_span(tmp_path):
+    """
+    The region file of an OCX calibration run starts with its init leg.
+
+    Every file the join reads has to be one an earlier command writes.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Pytest-provided temporary output directory.
+    """
+    config = CONFIG_DIR / "ismip7_greenland_ocx.toml"
+    script = _render_forward(tmp_path, config, OUTLINE, sample="OCX_uq_0")
+    joined, *legs = _join_command(script)
+    assert len(legs) == 2
+    assert legs[0].endswith("_id_OCX_uq_0_1980-01-01_1990-01-01.nc")
+    start, end = legs[1].removesuffix(".nc").rsplit("_", 2)[1:]
+    assert start == "1990-01-01"
+    assert joined == legs[1].replace(start, "1980-01-01") and joined.endswith(f"_{end}.nc")
+
+    written = [Path(line.split()[2]).name for line in script.splitlines() if line.startswith("pism-postprocess-scalar")]
+    assert written == legs
+
+
+def test_flat_run_without_an_init_leg_has_nothing_to_join(tmp_path):
+    """
+    One leg is the whole run already.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Pytest-provided temporary output directory.
+    """
+    raw = toml.loads((CONFIG_DIR / "ismip7_greenland_ocx.toml").read_text())
+    del raw["campaign"]["init_start"], raw["campaign"]["init_end"]
+    config = tmp_path / "no_init.toml"
+    config.write_text(toml.dumps(raw))
+    script = _render_forward(tmp_path / "run", config, OUTLINE, sample="OCX_uq_0")
+    assert _postprocess_commands(script) == ["pism-postprocess-scalar"]
+
+
+def test_projection_joins_init_historical_and_projection(tmp_path):
+    """
+    A CORE projection's record runs from the init leg to the end of the projection.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Pytest-provided temporary output directory.
+    """
+    script = _render_forward(tmp_path, C005, OUTLINE, sample="CESM2-WACCM")
+    joined, *legs = _join_command(script)
+    assert len(legs) == 3
+    assert legs[0].startswith("region_g") and legs[0].endswith("_1980-01-01_1985-01-01.nc")
+    assert legs[1].startswith("region_g") and legs[1].endswith("_1985-01-01_2015-01-01.nc")
+    assert "_ssp126_C005_2015-" in legs[2]
+    assert joined == legs[2].replace("_2015-", "_1980-")
+
+
+def test_two_leg_run_joins_both_submitted_legs(tmp_path):
+    """
+    A PPE submits both forward legs; one command reduces them and the join names both.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Pytest-provided temporary output directory.
+    """
+    config = _ppe_config(tmp_path, two_leg=True)
+    script = _render_forward(tmp_path / "run", config, OUTLINE, sample="CESM2-WACCM_uq_3")
+    assert _postprocess_commands(script) == ["pism-ismip7-postprocess-flux"] * 2 + ["pism-postprocess-join"]
+    joined, _init, hist, proj = _join_command(script)
+    assert "_historical_P004_1985-2014.nc" in hist
+    assert "_ssp585_P004_2015-2300.nc" in proj
+    assert "_ssp585_P004_1980-2300.nc" in joined
 
 
 def test_run_without_outlines_postprocesses_nothing(tmp_path):

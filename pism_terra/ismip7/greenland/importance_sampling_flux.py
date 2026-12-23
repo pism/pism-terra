@@ -65,6 +65,7 @@ to ``<output-path>/joint/`` and the summary table to the top level.
 from __future__ import annotations
 
 import logging
+import re
 from argparse import ArgumentDefaultsHelpFormatter, ArgumentParser
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -110,6 +111,9 @@ OBS_FILE = Path("output") / "observations" / "mankoff_greenland_mass_balance.nc"
 
 #: The parameter table the run generator writes, relative to a run directory.
 UQ_FILE = Path("output") / "uq.csv"
+
+#: A member's region file: everything up to the UQ draw, then the time span.
+REGION_FILE = re.compile(r"(?P<member>.+_uq_\d+)(?:_.*)?_(?P<start>\d{4}-\d{2}-\d{2})_\d{4}-\d{2}-\d{2}\.nc$")
 
 #: The observed region that is the ice-sheet total. It is the sum of the
 #: basins, so it is left out of the joint posterior.
@@ -224,6 +228,14 @@ def find_region_files(run_dir: Path | str, pattern: str = "region_*.nc") -> list
     """
     Collect the per-member region files of an ensemble.
 
+    A run with several legs has a region file for each and one for the whole
+    span, all of the same member. The leg that starts last is used -- the run
+    of interest, without the init leg in front of it. The files are in
+    ``output/regions/``; a run post-processed before that directory existed
+    has them in ``output/scalar/``, and of a file in both the first is used. To weigh the members on
+    the whole record, name it in ``pattern``, e.g.
+    ``"region_*_1958-01-01_2025-01-01.nc"``.
+
     Parameters
     ----------
     run_dir : Path or str
@@ -241,9 +253,40 @@ def find_region_files(run_dir: Path | str, pattern: str = "region_*.nc") -> list
     FileNotFoundError
         If nothing matches.
     """
-    files = sorted(Path(run_dir).expanduser().rglob(pattern))
-    if not files:
+    matches = sorted(Path(run_dir).expanduser().rglob(pattern))
+    if not matches:
         raise FileNotFoundError(f"no files matching {pattern!r} under {run_dir}")
+
+    def member_and_start(path: Path) -> tuple[Path, str]:
+        """
+        Tell which member a file belongs to and when it starts.
+
+        Parameters
+        ----------
+        path : pathlib.Path
+            Region file, ``region_<res>_id_<id>_uq_<n>[_<experiment>]_<start>_<end>.nc``.
+
+        Returns
+        -------
+        tuple of (pathlib.Path, str)
+            The output directory joined with the name up to the UQ draw, and
+            the ISO start date; the whole path and an empty string for a name
+            of another form.
+        """
+        found = REGION_FILE.match(path.name)
+        return (path.parent.parent / found["member"], found["start"]) if found else (path, "")
+
+    latest: dict[Path, str] = {}
+    for member, start in map(member_and_start, matches):
+        latest[member] = max(start, latest.get(member, ""))
+    files = [
+        path
+        for path in matches
+        if member_and_start(path)[1] == latest[member_and_start(path)[0]]
+        and not (path.parent.name == "scalar" and path.parent.with_name("regions") / path.name in matches)
+    ]
+    if len(files) < len(matches):
+        logger.info("Using the last leg of each member, e.g. %s; --pattern picks other files", files[0].name)
     logger.info("Found %d member file(s) under %s", len(files), run_dir)
     return files
 
