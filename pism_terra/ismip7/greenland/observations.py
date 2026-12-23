@@ -65,7 +65,7 @@ xr.set_options(keep_attrs=True)
 GRACE_TELLUS_SHORT_NAME = "GREENLAND_MASS_TELLUS_MASCON_CRI_TIME_SERIES_RL06.3_V4"
 
 #: Mankoff et al. (2021) mass balance, GEUS Dataverse.
-MANKOFF_URL = "https://dataverse.geus.dk/api/access/datafile/:persistentId?persistentId=doi:10.22008/FK2/OHI23Z/MRSBQR"
+MANKOFF_URL = "https://dataverse.geus.dk/api/datasets/:persistentId/dirindex?persistentId=doi:10.22008/FK2/OHI23Z"
 
 #: Mankoff per-basin variables, source name to ours. ``_ROI`` are the
 #: per-region series; the un-suffixed names are the ice-sheet totals.
