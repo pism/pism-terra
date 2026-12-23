@@ -962,8 +962,10 @@ def check_xr_lazy(path: Path | str, verbose: bool = True) -> bool:
     time_coder = xr.coders.CFDatetimeCoder(use_cftime=True)  # pylint: disable=no-member
     delta_coder = xr.coders.CFTimedeltaCoder()  # pylint: disable=no-member
     try:
-        ds = xr.open_dataset(p, decode_times=time_coder, decode_timedelta=delta_coder)
-        check_dataset_lazy(ds)  # your sampled checker
+        # Closed on the way out: a handle left in xarray's file cache keeps
+        # the file open, and h5netcdf then cannot overwrite it in this process.
+        with xr.open_dataset(p, decode_times=time_coder, decode_timedelta=delta_coder) as ds:
+            check_dataset_lazy(ds)  # your sampled checker
         if verbose:
             print(f"{p} is valid ✓")
         is_ok = True
@@ -1013,8 +1015,10 @@ def check_xr_fully(path: Path | str) -> bool:
     time_coder = xr.coders.CFDatetimeCoder(use_cftime=True)  # pylint: disable=no-member
     delta_coder = xr.coders.CFTimedeltaCoder()  # pylint: disable=no-member
     try:
-        ds = xr.open_dataset(p, decode_times=time_coder, decode_timedelta=delta_coder)
-        check_dataset_fully(ds)  # your full-load checker
+        # Closed on the way out: a handle left in xarray's file cache keeps
+        # the file open, and h5netcdf then cannot overwrite it in this process.
+        with xr.open_dataset(p, decode_times=time_coder, decode_timedelta=delta_coder) as ds:
+            check_dataset_fully(ds)  # your full-load checker
         print(f"{p} is valid ✓")
         is_ok = True
     except FileNotFoundError:

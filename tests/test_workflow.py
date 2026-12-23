@@ -21,7 +21,17 @@ Tests for ``pism_terra.workflow`` helpers used by the run-script generators.
 
 from __future__ import annotations
 
-from pism_terra.workflow import filter_overrides_by_config
+from pathlib import Path
+
+import numpy as np
+import pytest
+import xarray as xr
+
+from pism_terra.workflow import (
+    check_xr_fully,
+    check_xr_lazy,
+    filter_overrides_by_config,
+)
 
 
 def test_filter_drops_keys_not_in_config():
@@ -99,3 +109,28 @@ def test_filter_skipped_is_sorted():
     overrides = {"z": 1, "a": 2, "m": 3}
     _, skipped = filter_overrides_by_config(overrides, set())
     assert skipped == ["a", "m", "z"]
+
+
+@pytest.mark.parametrize("check", [check_xr_lazy, check_xr_fully])
+def test_a_checked_file_can_be_written_again(tmp_path: Path, check):
+    """
+    A check leaves no handle open, so the same process can overwrite the file.
+
+    ``pism-ismip7-greenland-prepare`` checks the heat-flux file of the 1985
+    observations and then writes it again for 2007; h5netcdf cannot truncate
+    a file this process still holds open.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Pytest temporary directory.
+    check : callable
+        The checker under test.
+    """
+    path = tmp_path / "heatflux.nc"
+    ds = xr.Dataset({"bheatflx": (("y", "x"), np.ones((3, 4)))})
+    ds.to_netcdf(path, engine="h5netcdf")
+    assert check(path)
+    (2 * ds).to_netcdf(path, engine="h5netcdf")
+    with xr.open_dataset(path) as again:
+        assert float(again["bheatflx"].max()) == 2.0
