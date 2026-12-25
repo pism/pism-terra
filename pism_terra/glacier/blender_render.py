@@ -71,8 +71,21 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--azimuth", type=float, default=235.0, help="Direction the camera looks from, degrees from north.")
     p.add_argument("--elevation", type=float, default=30.0, help="Camera angle above the horizon, degrees.")
     p.add_argument("--zoom", type=float, default=1.0, help="Zoom; 1 fits the whole scene (default 1).")
+    p.add_argument(
+        "--pan",
+        type=float,
+        nargs=2,
+        default=(0.0, 0.0),
+        metavar=("X", "Y"),
+        help="Shift the picture right by X and up by Y, in frame heights (default 0 0).",
+    )
+    p.add_argument("--outline-width", type=float, default=1.5, help="Width of the outlines, pixels (default 1.5).")
+    p.add_argument("--trail-width", type=float, default=1.5, help="Width of the flow trails, pixels (default 1.5).")
     p.add_argument("--light-azimuth", type=float, default=315.0, help="Direction of the sun, degrees from north.")
     p.add_argument("--light-altitude", type=float, default=35.0, help="Height of the sun, degrees.")
+    p.add_argument(
+        "--light-strength", type=float, default=1.0, help="Brightness of the sun and the sky; 1 is the default."
+    )
     p.add_argument("--self-lit", type=float, default=0.35, help="Self-lit share of the ice colors, 0 to 1.")
     return p.parse_args(argv)
 
@@ -151,6 +164,116 @@ def make_material(
     return material
 
 
+def make_line_material(name: str, color: tuple[float, float, float]) -> bpy.types.Material:
+    """
+    Create an unlit material whose opacity is the vertex attribute ``fade``.
+
+    Parameters
+    ----------
+    name : str
+        Material name.
+    color : tuple of float
+        Linear RGB.
+
+    Returns
+    -------
+    bpy.types.Material
+        The material.
+    """
+    material = bpy.data.materials.new(name)
+    material.use_nodes = True
+    nodes, links = material.node_tree.nodes, material.node_tree.links
+    nodes.clear()
+    fade = nodes.new("ShaderNodeAttribute")
+    fade.attribute_name = "fade"
+    emission = nodes.new("ShaderNodeEmission")
+    emission.inputs["Color"].default_value = (*color, 1.0)
+    mix = nodes.new("ShaderNodeMixShader")
+    links.new(fade.outputs["Fac"], mix.inputs[0])
+    links.new(nodes.new("ShaderNodeBsdfTransparent").outputs["BSDF"], mix.inputs[1])
+    links.new(emission.outputs["Emission"], mix.inputs[2])
+    links.new(mix.outputs["Shader"], nodes.new("ShaderNodeOutputMaterial").inputs["Surface"])
+    return material
+
+
+def new_mesh(name: str, vertices: np.ndarray, faces: np.ndarray) -> bpy.types.Mesh:
+    """
+    Create a mesh from arrays; much faster than ``from_pydata`` for large ones.
+
+    Parameters
+    ----------
+    name : str
+        Mesh name.
+    vertices : numpy.ndarray
+        Vertices, shape ``(n, 3)``.
+    faces : numpy.ndarray
+        Vertex indices of the faces, all with the same number of corners.
+
+    Returns
+    -------
+    bpy.types.Mesh
+        The mesh.
+    """
+    mesh = bpy.data.meshes.new(name)
+    mesh.vertices.add(len(vertices))
+    mesh.vertices.foreach_set("co", vertices.astype(np.float32).ravel())
+    mesh.loops.add(faces.size)
+    mesh.loops.foreach_set("vertex_index", faces.astype(np.int32).ravel())
+    mesh.polygons.add(len(faces))
+    mesh.polygons.foreach_set("loop_start", np.arange(0, faces.size, faces.shape[1], dtype=np.int32))
+    mesh.update(calc_edges=True)
+    return mesh
+
+
+def add_lines(
+    data: np.lib.npyio.NpzFile, name: str, material: bpy.types.Material, radius: float, z_exaggeration: float
+) -> None:
+    """
+    Add exported lines as thin tubes that touch the surface.
+
+    Parameters
+    ----------
+    data : numpy.lib.npyio.NpzFile
+        The exported meshes of one frame.
+    name : str
+        Name of the lines: ``outlines`` or ``trails``.
+    material : bpy.types.Material
+        Their material.
+    radius : float
+        Radius of the tubes, scene units.
+    z_exaggeration : float
+        Factor applied to the heights.
+    """
+    if f"{name}_points" not in data or len(data[f"{name}_points"]) == 0:
+        return
+    sides = 6
+    points = data[f"{name}_points"].astype(float) * (1.0, 1.0, z_exaggeration) + (0.0, 0.0, radius)
+    line = np.repeat(np.arange(len(data[f"{name}_counts"])), data[f"{name}_counts"])
+    joined = np.flatnonzero(line[1:] == line[:-1])  # points with a next one on the same line
+    before, after = np.arange(len(points)), np.arange(len(points))
+    after[joined] += 1
+    before[joined + 1] -= 1
+    along = points[after] - points[before]
+    along /= np.maximum(np.linalg.norm(along, axis=1, keepdims=True), 1e-12)
+    across = np.column_stack([along[:, 1], -along[:, 0], np.zeros(len(along))])
+    across /= np.maximum(np.linalg.norm(across, axis=1, keepdims=True), 1e-12)
+    up = np.cross(across, along)
+    angle = 2.0 * np.pi * np.arange(sides) / sides
+    ring = np.cos(angle)[None, :, None] * across[:, None] + np.sin(angle)[None, :, None] * up[:, None]
+    vertices = (points[:, None] + radius * ring).reshape(-1, 3)
+    k = np.arange(sides)
+    first, second = joined[:, None] * sides + k, joined[:, None] * sides + (k + 1) % sides
+    faces = np.stack([first, second, second + sides, first + sides], axis=-1).reshape(-1, 4)
+    mesh = new_mesh(name, vertices, faces)
+    mesh.materials.append(material)
+    fade = mesh.attributes.new(name="fade", type="FLOAT", domain="POINT")
+    fade.data.foreach_set("value", np.repeat(data[f"{name}_fade"], sides).astype(np.float32))
+    tubes = bpy.data.objects.new(name, mesh)
+    # Drawn on the picture, not part of the landscape: no shadows, no glow.
+    tubes.visible_shadow = tubes.visible_diffuse = tubes.visible_glossy = False
+    bpy.context.scene.collection.objects.link(tubes)
+
+
 def add_solid(
     data: np.lib.npyio.NpzFile, name: str, materials: list[bpy.types.Material], z_exaggeration: float
 ) -> None:
@@ -172,8 +295,7 @@ def add_solid(
     faces = data[f"{name}_faces"]
     if len(faces) == 0:
         return
-    mesh = bpy.data.meshes.new(name)
-    mesh.from_pydata(vertices.tolist(), [], faces.tolist())
+    mesh = new_mesh(name, vertices, faces)
     is_top = np.arange(len(faces)) < int(data[f"{name}_n_top"])
     # Smooth on top, with a sharp edge to the walls.
     mesh.polygons.foreach_set("use_smooth", is_top)
@@ -190,7 +312,7 @@ def add_solid(
     bpy.context.scene.collection.objects.link(bpy.data.objects.new(name, mesh))
 
 
-def add_camera(bounds: np.ndarray, args: argparse.Namespace) -> None:
+def add_camera(bounds: np.ndarray, args: argparse.Namespace) -> float:
     """
     Add a camera that has the whole scene in view.
 
@@ -199,7 +321,12 @@ def add_camera(bounds: np.ndarray, args: argparse.Namespace) -> None:
     bounds : numpy.ndarray
         Lowest and highest corner of the box to keep in view, shape ``(2, 3)``.
     args : argparse.Namespace
-        Arguments with ``azimuth``, ``elevation`` and ``zoom``.
+        Arguments with ``azimuth``, ``elevation``, ``zoom``, ``pan`` and ``resolution``.
+
+    Returns
+    -------
+    float
+        Size of a pixel at the center of the scene, scene units.
     """
     scene = bpy.context.scene
     toward = direction(args.azimuth, args.elevation)
@@ -218,9 +345,13 @@ def add_camera(bounds: np.ndarray, args: argparse.Namespace) -> None:
     distance = (location - Vector([float(c) for c in (low + high) / 2.0])).length
     camera.location = location + 0.12 * distance * toward
     camera.data.lens *= args.zoom
+    # Shifts are in units of the longer side; moving the frame moves the picture the other way.
+    width, height = args.resolution
+    camera.data.shift_x, camera.data.shift_y = (-p * height / max(width, height) for p in args.pan)
+    return 1.12 * distance * camera.data.sensor_width / camera.data.lens / max(width, height)
 
 
-def add_light(azimuth: float, altitude: float) -> None:
+def add_light(azimuth: float, altitude: float, strength: float) -> None:
     """
     Add the sun and an even skylight that fills its shadows.
 
@@ -230,9 +361,11 @@ def add_light(azimuth: float, altitude: float) -> None:
         Direction of the sun, degrees from north.
     altitude : float
         Height of the sun, degrees.
+    strength : float
+        Factor applied to the brightness of both.
     """
     sun = bpy.data.lights.new("sun", type="SUN")
-    sun.energy = 2.8
+    sun.energy = 2.8 * strength
     sun.angle = math.radians(1.0)
     lamp = bpy.data.objects.new("sun", sun)
     lamp.rotation_euler = (-direction(azimuth, altitude)).to_track_quat("-Z", "Y").to_euler()
@@ -244,7 +377,7 @@ def add_light(azimuth: float, altitude: float) -> None:
     nodes.clear()
     background = nodes.new("ShaderNodeBackground")
     background.inputs["Color"].default_value = (0.85, 0.92, 1.0, 1.0)
-    background.inputs["Strength"].default_value = 0.4
+    background.inputs["Strength"].default_value = 0.4 * strength
     links.new(background.outputs["Background"], nodes.new("ShaderNodeOutputWorld").inputs["Surface"])
     bpy.context.scene.world = world
 
@@ -313,11 +446,13 @@ def main() -> None:
     bpy.ops.wm.read_factory_settings(use_empty=True)
     setup_render(args)
     rock = make_material("rock", (0.13, 0.10, 0.08), 0.95)
+    terrain = make_material("terrain", (0.8, 0.8, 0.8), 0.95, attribute="overlay")
+    black, white = make_line_material("outlines", (0.0, 0.0, 0.0)), make_line_material("trails", (1.0, 1.0, 1.0))
     ice_top = make_material("ice_top", (0.8, 0.8, 0.8), 0.6, attribute="overlay", self_lit=args.self_lit)
     ice_wall = make_material("ice_wall", (0.45, 0.68, 0.80), 0.4)
     ocean = make_material("ocean", (0.01, 0.05, 0.09), 0.15)
-    add_light(args.light_azimuth, args.light_altitude)
-    add_camera(np.array(meta["bounds"]) * np.array([1.0, 1.0, args.z_exaggeration]), args)
+    add_light(args.light_azimuth, args.light_altitude, args.light_strength)
+    pixel = add_camera(np.array(meta["bounds"]) * np.array([1.0, 1.0, args.z_exaggeration]), args)
 
     for frame in range(first, last + 1):
         output = folder / "render" / f"{frame:04d}.png"
@@ -326,9 +461,11 @@ def main() -> None:
         start = time.perf_counter()
         remove_solids()
         with np.load(folder / "meshes" / f"{frame:04d}.npz") as data:
-            add_solid(data, "bed", [rock], args.z_exaggeration)
+            add_solid(data, "bed", [terrain, rock] if "bed_colors" in data else [rock], args.z_exaggeration)
             add_solid(data, "ice", [ice_top, ice_wall], args.z_exaggeration)
             add_solid(data, "water", [ocean], args.z_exaggeration)
+            add_lines(data, "trails", white, 0.5 * args.trail_width * pixel, args.z_exaggeration)
+            add_lines(data, "outlines", black, 0.5 * args.outline_width * pixel, args.z_exaggeration)
         if args.save_blend and frame == first:
             bpy.ops.wm.save_as_mainfile(filepath=str(Path(args.save_blend).expanduser().resolve()))
         # Render beside the target and move it there, so that a picture cut

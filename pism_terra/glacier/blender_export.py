@@ -24,6 +24,14 @@ The bed is the ice base wherever the ice is grounded, and comes from ``topg`` in
 the file or from ``--bed-file`` (the run's boot file, same CRS) under water and
 floating ice.
 
+``--base-cmap`` colors the terrain by its elevation in place of plain rock.
+``--outlines`` drapes the outlines of a vector file over the surface, and
+``--particles`` adds trails that follow the surface flow, as in
+``render_terrain_3d.py``. They need the velocity components (``uvelsurf``,
+``vvelsurf``). For a file with only the speed, ``--flow-from-slope`` points the
+flow down the surface slope: an approximation, good for showing motion, not for
+reading flow directions.
+
 ``--refine`` interpolates the fields to a finer grid so that the surface looks
 smooth, and the ice edge is traced as a smooth line through the cells. Neither
 adds detail the model did not resolve.
@@ -35,6 +43,9 @@ Examples
     python blender_export.py annotate scene --ntasks 8
     # a single frame, the last one:
     python blender_export.py export spatial.nc --bed-file boot.nc -o scene --time-index -1
+    # surface speed with colored terrain, glacier outlines and flow trails:
+    python blender_export.py export spatial.nc -o scene --overlay-var velsurf_mag --overlay-cmap speed \\
+        --base-cmap aktopo --outlines glaciers.gpkg --particles 3000
 """
 
 from __future__ import annotations
@@ -61,7 +72,17 @@ from scipy.ndimage import (
     map_coordinates,
 )
 
-from pism_terra.glacier.render_terrain_3d import resolve_cmap, robust_clim, time_label
+from pism_terra.glacier.render_terrain_3d import (
+    GridSampler,
+    faded_cmap,
+    load_outlines,
+    particle_trails,
+    per_year,
+    resolve_cmap,
+    robust_clim,
+    time_label,
+    trace_particles,
+)
 from pism_terra.ntasks_option import add_ntasks_argument
 from pism_terra.workflow import dataset_crs
 
@@ -123,6 +144,32 @@ def parse_args() -> argparse.Namespace:
         default=0.5,
         help="Smoothing of the ice edge, in grid cells; more than about 0.5 loses single cells (default 0.5).",
     )
+    e.add_argument("--base-cmap", default=None, help="Color the terrain by elevation, e.g. aktopo (default: rock).")
+    e.add_argument(
+        "--base-clim", type=float, nargs=2, default=(0.0, 3500.0), help="Terrain color limits, m (default 0 3500)."
+    )
+    e.add_argument(
+        "--base-tint", type=float, default=0.4, help="Strength of the terrain colors, 0 (white) to 1 (default 0.4)."
+    )
+    e.add_argument("--outlines", default=None, help="Vector file whose outlines are all drawn on the surface; any CRS.")
+    e.add_argument("--particles", type=int, default=0, help="Number of flow-tracing particles (default 0).")
+    e.add_argument(
+        "--flow-from-slope",
+        action="store_true",
+        help="Trace the particles down the surface slope at the speed velsurf_mag, for files without uvelsurf and vvelsurf.",
+    )
+    e.add_argument(
+        "--particle-step",
+        type=float,
+        default=None,
+        help="Years of flow per frame (default: fast ice moves one cell per frame).",
+    )
+    e.add_argument("--particle-life", type=int, default=40, help="Frames a particle lives (default 40).")
+    e.add_argument("--particle-trail", type=int, default=12, help="Frames of trail behind a particle (default 12).")
+    e.add_argument(
+        "--particle-min-speed", type=float, default=1.0, help="Slowest ice with particles, m/yr (default 1)."
+    )
+    e.add_argument("--particle-seed", type=int, default=0, help="Random seed of the particles (default 0).")
     e.add_argument("--crs", default=None, help="CRS of the grid (default: read from the file).")
 
     a = sub.add_parser("annotate", help="Add the color bar and the date to the rendered pictures.")
@@ -511,8 +558,146 @@ def read_fields(ds: xr.Dataset, t: int, overlay_var: str, bed: np.ndarray | None
         for v in ("usurf", "thk", "mask", overlay_var)
     )
     wet = np.isin(mask, (FLOATING, OCEAN))
+    if not wet.any():  # the ice base is the bed everywhere
+        return Fields(usurf, thk, overlay, wet, usurf - thk)
     bed = read_bed(ds, t, None) if bed is None else bed
     return Fields(usurf, thk, overlay, wet, np.where(wet, bed, usurf - thk))
+
+
+class Lines(NamedTuple):
+    """
+    Lines to drape over the surface, joined into flat arrays.
+    """
+
+    #: Points relative to the origin of the scene, m, shape ``(n, 2)``.
+    points: np.ndarray
+    #: Number of points of each line.
+    counts: np.ndarray
+    #: Opacity at the points, 0 to 1.
+    fade: np.ndarray
+
+
+def read_flow(ds: xr.Dataset, t: int, from_slope: bool) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Read the surface velocity of one time step.
+
+    Parameters
+    ----------
+    ds : xarray.Dataset
+        The spatial file, with increasing coordinates.
+    t : int
+        Time step.
+    from_slope : bool
+        Point ``velsurf_mag`` down the surface slope in place of reading the
+        components.
+
+    Returns
+    -------
+    tuple of numpy.ndarray
+        The components, m/yr.
+    """
+    names = ("velsurf_mag",) if from_slope else ("uvelsurf", "vvelsurf")
+    flow = [
+        per_year(ds[n].isel(time=t).transpose("y", "x").values.astype(np.float32), ds[n].attrs.get("units", ""))
+        for n in names
+    ]
+    if not from_slope:
+        return flow[0], flow[1]
+    usurf = ds["usurf"].isel(time=t).transpose("y", "x").values.astype(float)
+    # One cell of smoothing: bumps of the surface do not turn the flow.
+    gy, gx = np.gradient(gaussian_filter(usurf, 1.0), ds["y"].values, ds["x"].values)
+    slope = np.maximum(np.hypot(gx, gy), 1e-9)
+    return (-flow[0] * gx / slope).astype(np.float32), (-flow[0] * gy / slope).astype(np.float32)
+
+
+def trace_trails(
+    ds: xr.Dataset, steps: list[int], origin: tuple[float, float], args: argparse.Namespace
+) -> list[Lines]:
+    """
+    Trace particles through the exported time steps.
+
+    Parameters
+    ----------
+    ds : xarray.Dataset
+        The spatial file, with increasing coordinates.
+    steps : list of int
+        The time steps.
+    origin : tuple of float
+        Map coordinates of the origin of the scene.
+    args : argparse.Namespace
+        Arguments of the ``export`` command.
+
+    Returns
+    -------
+    list of Lines
+        The trails of each frame, fading toward their tails.
+
+    Raises
+    ------
+    SystemExit
+        If the velocity is not in the file.
+    """
+    missing = [v for v in (("velsurf_mag",) if args.flow_from_slope else ("uvelsurf", "vvelsurf")) if v not in ds]
+    if missing:
+        hint = "" if args.flow_from_slope else " --flow-from-slope needs only velsurf_mag."
+        raise SystemExit(f"--particles needs {', '.join(missing)}, which the file does not have.{hint}")
+    x, y = ds["x"].values, ds["y"].values
+    velocity = []
+    for t in steps:
+        ice = ds["thk"].isel(time=t).transpose("y", "x").values > args.min_thk
+        velocity.append((*read_flow(ds, t, args.flow_from_slope), ice))
+    step = args.particle_step
+    if step is None:
+        speed = np.hypot(*velocity[0][:2])[velocity[0][2]]
+        speed = speed[np.isfinite(speed)]
+        fast = float(np.percentile(speed, 95)) if speed.size else 1.0
+        step = float(x[1] - x[0]) / max(fast, 1e-6)
+    print(f"Tracing {args.particles} particles, {step:.3g} years of flow per frame")
+    positions, births = trace_particles(
+        velocity,
+        x,
+        y,
+        n=args.particles,
+        step=step,
+        life=args.particle_life,
+        min_speed=args.particle_min_speed,
+        seed=args.particle_seed,
+    )
+    sample, flat = GridSampler(x, y), np.zeros((len(y), len(x)))
+    trails = []
+    for frame in range(len(steps)):
+        mesh = particle_trails(positions, births, frame, trail=args.particle_trail, height=flat, sample=sample)
+        if mesh is None:
+            trails.append(Lines(np.empty((0, 2)), np.empty(0, dtype=int), np.empty(0)))
+            continue
+        fade = np.asarray(mesh["fade"])
+        # Every trail ends with a fade of 1, at its head.
+        counts = np.diff(np.flatnonzero(fade == 1.0), prepend=-1)
+        points = np.asarray(mesh.points)[:, :2].astype(float) - origin
+        trails.append(Lines(points.astype(np.float32), counts, fade.astype(np.float32)))
+    return trails
+
+
+def apply_colormap(values: np.ndarray, clim: tuple[float, float], colors: np.ndarray) -> np.ndarray:
+    """
+    Map values to colors.
+
+    Parameters
+    ----------
+    values : numpy.ndarray
+        The values, one-dimensional.
+    clim : tuple of float
+        Color limits.
+    colors : numpy.ndarray
+        Colormap, shape ``(256, 3)``.
+
+    Returns
+    -------
+    numpy.ndarray
+        The colors, shape ``(n, 3)``.
+    """
+    s = np.clip((values - clim[0]) / (clim[1] - clim[0]), 0.0, 1.0)
+    return np.column_stack([np.interp(s, np.linspace(0, 1, 256), colors[:, i]) for i in range(3)])
 
 
 def build_meshes(
@@ -526,6 +711,8 @@ def build_meshes(
     min_thk: float,
     refine: int,
     smooth_edge: float,
+    terrain: tuple[np.ndarray, tuple[float, float]] | None = None,
+    lines: dict[str, Lines] | None = None,
 ) -> dict[str, np.ndarray]:
     """
     Build the bed, ice and ocean of one time step.
@@ -548,13 +735,20 @@ def build_meshes(
         Refinement factor.
     smooth_edge : float
         Smoothing of the ice edge, in grid cells.
+    terrain : tuple or None, optional
+        Colormap and limits for the elevation of the terrain; ``None`` leaves it
+        without colors.
+    lines : dict of str to Lines or None, optional
+        Lines to drape over the surface, by name.
 
     Returns
     -------
     dict of str to numpy.ndarray
         ``<name>_vertices`` (in scene units), ``<name>_faces`` and
         ``<name>_n_top`` for ``bed``, ``ice`` and ``water``, and the linear RGB
-        ``ice_colors``. Without ice its arrays are empty.
+        ``ice_colors``. Without ice its arrays are empty. With ``terrain`` also
+        ``bed_colors``, and for each of the ``lines`` ``<name>_points``,
+        ``<name>_counts`` and ``<name>_fade``.
     """
     # Values keep to the range of the data (order 1) where that matters; the
     # surfaces and the ice edge are smooth (order 3).
@@ -564,21 +758,21 @@ def build_meshes(
     x, y = (np.linspace(v[0], v[-1], (len(v) - 1) * refine + 1) for v in (x, y))
     level = refine_grid(gaussian_filter(ice.astype(float), smooth_edge, mode="nearest"), refine, 3) - 0.5
     parts, ice_colors = {}, np.empty((0, 3))
+    visible = bed
     if (level > 0).any():
         top = refine_grid(fill_nearest(fields.usurf, ice), refine, 3)
         base = top - np.maximum(refine_grid(fill_nearest(fields.thk, ice), refine, 3), 1.0)
         # Keep the bed just below the ice, or the two would coincide.
         bed = np.where(level > 0, np.maximum(np.minimum(bed, base - 5.0), floor + 1.0), bed)
+        visible = np.where(level > 0, top, bed)
         surface = clip(level)
         parts["ice"] = solid(x, y, top, base, surface)
         rgb = np.tile(ICE_COLOR, (top.size, 1))
         valid = ice & np.isfinite(fields.overlay)
         if valid.any():
             values = refine_grid(fill_nearest(fields.overlay, valid), refine, 1).ravel()
-            values = np.clip((values - clim[0]) / (clim[1] - clim[0]), 0.0, 1.0)
             known = refine_grid(valid | ~ice, refine, 1).ravel() > 0.5
-            lookup = np.column_stack([np.interp(values, np.linspace(0, 1, 256), colors[:, i]) for i in range(3)])
-            rgb[known] = lookup[known]
+            rgb[known] = apply_colormap(values, clim, colors)[known]
         ice_colors = surface.at(rgb)[parts["ice"][3]]
 
     parts["bed"] = solid(x, y, bed, np.full(shape, floor), triangulate(shape))
@@ -604,19 +798,35 @@ def build_meshes(
         arrays[f"{name}_faces"] = faces.astype(np.int32)
         arrays[f"{name}_n_top"] = np.array(n_top)
     arrays["ice_colors"] = srgb_to_linear(ice_colors).astype(np.float32)
+    if terrain is not None:
+        rgb = apply_colormap(refine_grid(fields.usurf, refine, 1).ravel(), terrain[1], terrain[0])
+        arrays["bed_colors"] = srgb_to_linear(rgb[parts["bed"][3]]).astype(np.float32)
+    for name, line in (lines or {}).items():
+        xy = np.clip(line.points, (x[0], y[0]), (x[-1], y[-1]))
+        z = GridSampler(x, y)(visible, xy)
+        z[~np.isfinite(z)] = visible.max()  # rounding at the edge of the grid
+        arrays[f"{name}_points"] = (np.column_stack([xy, z]) / M_PER_UNIT).astype(np.float32)
+        arrays[f"{name}_counts"] = line.counts.astype(np.int32)
+        arrays[f"{name}_fade"] = line.fade.astype(np.float32)
     return arrays
 
 
 def export_frame(
-    job: tuple[int, int], *, infile: Path, overlay_var: str, bed: np.ndarray | None, outdir: Path, options: dict
+    job: tuple[int, int, dict[str, Lines]],
+    *,
+    infile: Path,
+    overlay_var: str,
+    bed: np.ndarray | None,
+    outdir: Path,
+    options: dict,
 ) -> str:
     """
     Write the meshes of one frame.
 
     Parameters
     ----------
-    job : tuple of int
-        Frame number and time step.
+    job : tuple
+        Frame number, time step and the lines to drape.
     infile : Path
         The spatial file.
     overlay_var : str
@@ -633,14 +843,14 @@ def export_frame(
     str
         Path of the file written.
     """
-    frame, t = job
+    frame, t, lines = job
     options = dict(options)
     origin = options.pop("origin")
     with open_spatial(infile) as ds:
         fields = read_fields(ds, t, overlay_var, bed)
         x, y = ds["x"].values - origin[0], ds["y"].values - origin[1]
     out = outdir / f"{frame:04d}.npz"
-    np.savez_compressed(out, **build_meshes(fields, x, y, **options))
+    np.savez_compressed(out, **build_meshes(fields, x, y, lines=lines, **options))
     return str(out)
 
 
@@ -733,8 +943,24 @@ def export(args: argparse.Namespace) -> None:
     origin = (float(x[0] + x[-1]) / 2.0, float(y[0] + y[-1]) / 2.0)
     half = (float(x[-1] - x[0]) / 2.0, float(y[-1] - y[0]) / 2.0)
     colors = ice_colormap(args.overlay_cmap, args.overlay_fade)
+    base = None
+    if args.base_cmap:
+        base_colors = faded_cmap(resolve_cmap(args.base_cmap), args.base_tint)(np.linspace(0.0, 1.0, 256))[:, :3]
+        base = (base_colors, tuple(args.base_clim))
+    lines: list[dict[str, Lines]] = [{} for _ in steps]
+    if args.particles > 0:
+        for frame_lines, trails in zip(lines, trace_trails(ds, steps, origin, args)):
+            frame_lines["trails"] = trails
+    if args.outlines:
+        outlines = load_outlines(Path(args.outlines).expanduser(), crs, x, y)
+        print(f"Drawing {len(outlines)} outline(s) from {args.outlines}")
+        if outlines:
+            points = np.concatenate(outlines) - origin
+            joined = Lines(points, np.array([len(o) for o in outlines]), np.ones(len(points)))
+            for frame_lines in lines:
+                frame_lines["outlines"] = joined
 
-    units = ds[args.overlay_var].attrs.get("units", "")
+    units = ds[args.overlay_var].attrs.get("units", "").replace("m year^-1", "m/yr")
     meta = {
         "source": str(infile),
         "crs": crs,
@@ -744,6 +970,7 @@ def export(args: argparse.Namespace) -> None:
         "overlay_title": args.overlay_var.replace("_", " ") + (f" ({units})" if units not in ("", "1") else ""),
         "overlay_clim": [float(c) for c in clim],
         "colormap": colors.round(5).tolist(),
+        "base": base and {"title": "elevation (m)", "clim": base[1], "colormap": base[0].round(5).tolist()},
         "frames": [{"time_index": t, "label": time_label(ds, t)} for t in steps],
     }
     ds.close()
@@ -758,11 +985,12 @@ def export(args: argparse.Namespace) -> None:
         "min_thk": args.min_thk,
         "refine": args.refine,
         "smooth_edge": args.smooth_edge,
+        "terrain": base,
     }
     write = partial(
         export_frame, infile=infile, overlay_var=args.overlay_var, bed=bed, outdir=outdir / "meshes", options=options
     )
-    run_all(write, enumerate(steps), args.ntasks)
+    run_all(write, zip(range(len(steps)), steps, lines), args.ntasks)
     print(f"Wrote {len(steps)} frame(s) to {outdir}")
 
 
@@ -795,11 +1023,20 @@ def annotate_frame(job: tuple[int, str], *, scene: Path, meta: dict) -> str:
     ax.imshow(image, interpolation="none", aspect="auto")
     ax.axis("off")
     fig.text(0.03, 0.95, label, fontsize=1.4 * font, va="top")
-    cax = fig.add_axes((0.04, 0.11, 0.26, 0.02))
-    mappable = plt.cm.ScalarMappable(norm=Normalize(*meta["overlay_clim"]), cmap=ListedColormap(meta["colormap"]))
-    colorbar = fig.colorbar(mappable, cax=cax, orientation="horizontal")
-    colorbar.set_label(meta["overlay_title"], fontsize=font)
-    colorbar.ax.tick_params(labelsize=font)
+    bars = [(0.04, meta["overlay_title"], meta["overlay_clim"], meta["colormap"])]
+    base = meta.get("base")
+    if base:
+        # The terrain on the left, the ice on the right.
+        bars = [(0.04, base["title"], base["clim"], base["colormap"]), (0.70, *bars[0][1:])]
+    for left, title, clim, colors in bars:
+        # A pale panel, so that the bar can be read on top of the landscape.
+        panel = plt.Rectangle((left - 0.025, 0.02), 0.31, 0.13, transform=fig.transFigure, fc="white", alpha=0.8)
+        ax.add_patch(panel)
+        cax = fig.add_axes((left, 0.11, 0.26, 0.02))
+        mappable = plt.cm.ScalarMappable(norm=Normalize(*clim), cmap=ListedColormap(colors))
+        colorbar = fig.colorbar(mappable, cax=cax, orientation="horizontal")
+        colorbar.set_label(title, fontsize=font)
+        colorbar.ax.tick_params(labelsize=font)
     out = scene / "frames" / f"{frame:04d}.png"
     fig.savefig(out, dpi=dpi)
     plt.close(fig)
