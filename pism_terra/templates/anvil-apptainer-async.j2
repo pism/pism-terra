@@ -33,6 +33,19 @@ set -e
 module purge
 module load intel/2024.1 impi/2021.12
 
+if [ "${SLURM_JOB_NUM_NODES:-1}" -eq 1 ]; then
+    # Single node: shared memory only. MPI_Init otherwise fails in
+    # fi_getinfo() inside the container, and one node needs no network anyway.
+    export I_MPI_FABRICS=shm
+else
+    # Multi-node: shared memory within a node, libfabric between nodes. The
+    # impi module's provider settings may name host paths or providers the
+    # container does not have, so drop them. If MPI_Init still fails in
+    # fi_getinfo(), try  FI_PROVIDER=verbs  (or tcp to rule out the fabric).
+    unset FI_PROVIDER_PATH FI_PROVIDER
+    export I_MPI_FABRICS=shm:ofi
+fi
+
 # Honour a container passed in from the submitting environment
 # (``container=/path/to/other.sif sbatch this_script.sh``); SLURM's default
 # --export=ALL carries it into the job. Falls back to the usual image.
