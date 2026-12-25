@@ -12,6 +12,7 @@ The colors, the depth of the block and the extent the camera frames are the same
 in every frame. A scene directory holds::
 
     scene.json            what the frames share, and their dates
+    surface.npz           the shape of the landscape, with --surface-dem only
     meshes/0000.npz       one per frame, numbered from 0 without gaps
     render/0000.png       written by blender_render.py
     frames/0000.png       written by annotate
@@ -36,6 +37,14 @@ reading flow directions.
 smooth, and the ice edge is traced as a smooth line through the cells. Neither
 adds detail the model did not resolve.
 
+``--surface-dem`` shows the landscape of a finer DEM, such as the 30 m one written
+by ``download_surface_dem.py``, in place of the modeled surface. Ice is then a
+color on the DEM wherever the model has ice, and bare ground is the DEM too, also
+where the model has lost ice that the DEM still shows. The shape is the same in
+every frame: the ice edge and the colors change, thinning does not show. The
+surface is stored once, as ``surface.npz``, and the frames hold only the colors
+and the trails. There is no ocean.
+
 Examples
 --------
     python blender_export.py export spatial.nc --bed-file boot.nc -o scene --ntasks 8
@@ -46,6 +55,10 @@ Examples
     # surface speed with colored terrain, glacier outlines and flow trails:
     python blender_export.py export spatial.nc -o scene --overlay-var velsurf_mag --overlay-cmap speed \\
         --base-cmap aktopo --outlines glaciers.gpkg --particles 3000
+    # the same on a 30 m DEM:
+    python download_surface_dem.py spatial.nc -o dem
+    python blender_export.py export spatial.nc -o scene --surface-dem dem/surface.nc --overlay-var velsurf_mag \\
+        --overlay-cmap speed --base-cmap aktopo --outlines glaciers.gpkg --particles 3000
 """
 
 from __future__ import annotations
@@ -65,6 +78,7 @@ import numpy as np
 import rioxarray  # noqa: F401  pylint: disable=unused-import
 import xarray as xr
 from matplotlib.colors import ListedColormap, Normalize
+from pyproj import Transformer
 from scipy.ndimage import (
     binary_dilation,
     distance_transform_edt,
@@ -121,6 +135,9 @@ def parse_args() -> argparse.Namespace:
     )
     e.add_argument("--time-stride", type=int, default=1, help="Export every Nth of the time steps (default 1).")
     e.add_argument("--bed-file", default=None, help="File with topg or bed, used when the input has no topg.")
+    e.add_argument(
+        "--surface-dem", default=None, help="DEM to show in place of the modeled surface, from download_surface_dem.py."
+    )
     e.add_argument("--overlay-var", default="fracture_density", help="Variable coloring the ice.")
     e.add_argument("--overlay-cmap", default="YlOrRd", help="Colormap of the ice (default: YlOrRd).")
     e.add_argument(
@@ -805,10 +822,218 @@ def build_meshes(
         xy = np.clip(line.points, (x[0], y[0]), (x[-1], y[-1]))
         z = GridSampler(x, y)(visible, xy)
         z[~np.isfinite(z)] = visible.max()  # rounding at the edge of the grid
-        arrays[f"{name}_points"] = (np.column_stack([xy, z]) / M_PER_UNIT).astype(np.float32)
-        arrays[f"{name}_counts"] = line.counts.astype(np.int32)
-        arrays[f"{name}_fade"] = line.fade.astype(np.float32)
+        arrays.update(line_arrays(name, Lines(np.column_stack([xy, z]), line.counts, line.fade)))
     return arrays
+
+
+class Dem(NamedTuple):
+    """
+    The surface of a DEM.
+    """
+
+    #: Cell-center map coordinates, increasing.
+    x: np.ndarray
+    #: The same for the other axis.
+    y: np.ndarray
+    #: Elevation, m, shape ``(ny, nx)``.
+    height: np.ndarray
+
+
+def read_surface_dem(path: str, crs: str, x: np.ndarray, y: np.ndarray) -> Dem:
+    """
+    Read the DEM to show in place of the modeled surface.
+
+    Parameters
+    ----------
+    path : str
+        File with ``surface``, written by ``download_surface_dem.py``.
+    crs : str
+        CRS of the model grid.
+    x, y : numpy.ndarray
+        Coordinates of the model grid.
+
+    Returns
+    -------
+    Dem
+        The DEM.
+
+    Raises
+    ------
+    SystemExit
+        If it is not in the CRS of the model, or does not cover its grid.
+    """
+    with xr.open_dataset(Path(path).expanduser(), decode_coords="all") as ds:
+        if "surface" not in ds:
+            raise SystemExit(f"No variable surface in {path}.")
+        surface = ds["surface"].sortby(["x", "y"]).transpose("y", "x")
+        dem = Dem(surface["x"].values, surface["y"].values, surface.values.astype(np.float32))
+        dem_crs = dataset_crs(ds)
+    # The same CRS can be written in several ways; compare what it does.
+    moved = Transformer.from_crs(crs, dem_crs, always_xy=True).transform(x[[0, -1]], y[[0, -1]])
+    if not np.allclose(moved, (x[[0, -1]], y[[0, -1]]), rtol=0.0, atol=1.0):
+        raise SystemExit(f"{path} is not in the CRS of the model grid.")
+    if dem.x[0] > x[0] or dem.x[-1] < x[-1] or dem.y[0] > y[0] or dem.y[-1] < y[-1]:
+        raise SystemExit(f"{path} does not cover the model grid.")
+    if not np.isfinite(dem.height).all():
+        raise SystemExit(f"{path} has missing values.")
+    return dem
+
+
+def densify(lines: Lines, spacing: float) -> Lines:
+    """
+    Add points to lines, so that they can follow a finer surface.
+
+    Parameters
+    ----------
+    lines : Lines
+        The lines.
+    spacing : float
+        Largest distance between points, m.
+
+    Returns
+    -------
+    Lines
+        The same lines with points in between.
+    """
+    if len(lines.points) == 0:
+        return lines
+    points = lines.points.astype(float)
+    ends = np.cumsum(lines.counts) - 1
+    following = np.arange(len(points)) + 1
+    following[ends] = ends
+    pieces = np.maximum(np.ceil(np.linalg.norm(points[following] - points, axis=1) / spacing), 1).astype(int)
+    first = np.repeat(np.arange(len(points)), pieces)
+    w = (np.arange(len(first)) - np.repeat(np.cumsum(pieces) - pieces, pieces)) / pieces[first]
+    second = following[first]
+    return Lines(
+        points[first] * (1.0 - w[:, None]) + points[second] * w[:, None],
+        np.add.reduceat(pieces, ends + 1 - lines.counts),
+        lines.fade[first] * (1.0 - w) + lines.fade[second] * w,
+    )
+
+
+def drape(lines: Lines, dem: Dem, origin: tuple[float, float]) -> Lines:
+    """
+    Lay lines on a DEM.
+
+    Parameters
+    ----------
+    lines : Lines
+        Lines inside the DEM, relative to the origin of the scene.
+    dem : Dem
+        The DEM.
+    origin : tuple of float
+        Map coordinates of the origin of the scene.
+
+    Returns
+    -------
+    Lines
+        The lines with three coordinates, no two points farther apart than its cells.
+    """
+    if len(lines.points) == 0:
+        return Lines(np.empty((0, 3)), lines.counts, lines.fade)
+    fine = densify(lines, float(dem.x[1] - dem.x[0]))
+    xy = np.clip(fine.points + origin, (dem.x[0], dem.y[0]), (dem.x[-1], dem.y[-1]))
+    z = GridSampler(dem.x, dem.y)(dem.height, xy)
+    z[~np.isfinite(z)] = dem.height.max()  # rounding at the edge of the grid
+    return Lines(np.column_stack([xy - origin, z]), fine.counts, fine.fade)
+
+
+def line_arrays(name: str, lines: Lines) -> dict[str, np.ndarray]:
+    """
+    Name the arrays of draped lines as the renderer expects them.
+
+    Parameters
+    ----------
+    name : str
+        Name of the lines.
+    lines : Lines
+        The lines, with three coordinates, m.
+
+    Returns
+    -------
+    dict of str to numpy.ndarray
+        ``<name>_points`` (in scene units), ``<name>_counts`` and ``<name>_fade``.
+    """
+    return {
+        f"{name}_points": (lines.points / M_PER_UNIT).astype(np.float32),
+        f"{name}_counts": lines.counts.astype(np.int32),
+        f"{name}_fade": lines.fade.astype(np.float32),
+    }
+
+
+def ice_skin(
+    fields: Fields, *, colors: np.ndarray, clim: tuple[float, float], min_thk: float, refine: int, smooth_edge: float
+) -> np.ndarray:
+    """
+    Paint the ice of one time step as a picture to lay over a DEM.
+
+    Parameters
+    ----------
+    fields : Fields
+        The fields on the model grid.
+    colors : numpy.ndarray
+        Colormap in sRGB, shape ``(256, 3)``.
+    clim : tuple of float
+        Color limits.
+    min_thk : float
+        Thinnest ice drawn, m.
+    refine : int
+        Refinement factor.
+    smooth_edge : float
+        Smoothing of the ice edge, in grid cells.
+
+    Returns
+    -------
+    numpy.ndarray
+        Shape ``(ny, nx, 4)``, 8 bit, first row at the lowest ``y``: the sRGB
+        color, and a level above half its range where there is ice.
+    """
+    ice = fields.thk > min_thk
+    level = refine_grid(gaussian_filter(ice.astype(float), smooth_edge, mode="nearest"), refine, 3)
+    rgb = np.tile(ICE_COLOR, (level.size, 1))
+    valid = ice & np.isfinite(fields.overlay)
+    if valid.any():
+        values = refine_grid(fill_nearest(fields.overlay, valid), refine, 1).ravel()
+        known = refine_grid(valid | ~ice, refine, 1).ravel() > 0.5
+        rgb[known] = apply_colormap(values, clim, colors)[known]
+    skin = np.concatenate([rgb.reshape(*level.shape, 3), level[..., None]], axis=-1)
+    return np.round(255.0 * np.clip(skin, 0.0, 1.0)).astype(np.uint8)
+
+
+def export_skin(
+    job: tuple[int, int, dict[str, Lines]], *, infile: Path, overlay_var: str, outdir: Path, options: dict
+) -> str:
+    """
+    Write the ice colors and the draped lines of one frame.
+
+    Parameters
+    ----------
+    job : tuple
+        Frame number, time step and the draped lines.
+    infile : Path
+        The spatial file.
+    overlay_var : str
+        The draped variable.
+    outdir : Path
+        Directory of the frames.
+    options : dict
+        Keyword arguments of :func:`ice_skin`.
+
+    Returns
+    -------
+    str
+        Path of the file written.
+    """
+    frame, t, lines = job
+    with open_spatial(infile) as ds:
+        fields = read_fields(ds, t, overlay_var, None)
+    arrays = {"skin": ice_skin(fields, **options)}
+    for name, line in lines.items():
+        arrays.update(line_arrays(name, line))
+    out = outdir / f"{frame:04d}.npz"
+    np.savez_compressed(out, **arrays)
+    return str(out)
 
 
 def export_frame(
@@ -922,10 +1147,14 @@ def export(args: argparse.Namespace) -> None:
     except (ValueError, IndexError) as err:
         raise SystemExit(str(err)) from err
     bed = read_bed(ds, 0, args.bed_file) if args.bed_file else None
+    x, y = ds["x"].values, ds["y"].values
+    dem = read_surface_dem(args.surface_dem, crs, x, y) if args.surface_dem else None
 
     # What has to be the same in every frame: block depth, view and colors.
     deepest, highest, ice_values = np.inf, -np.inf, []
     for t in steps:
+        if dem is not None and np.isin(ds["mask"].isel(time=t).values, (FLOATING, OCEAN)).any():
+            raise SystemExit("--surface-dem shows no ocean or floating ice, which this file has.")
         fields = read_fields(ds, t, args.overlay_var, bed)
         deepest = min(deepest, float(fields.bed.min()))
         highest = max(highest, float(fields.usurf.max()))
@@ -939,7 +1168,6 @@ def export(args: argparse.Namespace) -> None:
         clim = (0.0, 1.0)
     else:
         clim = robust_clim(np.concatenate(ice_values), False)
-    x, y = ds["x"].values, ds["y"].values
     origin = (float(x[0] + x[-1]) / 2.0, float(y[0] + y[-1]) / 2.0)
     half = (float(x[-1] - x[0]) / 2.0, float(y[-1] - y[0]) / 2.0)
     colors = ice_colormap(args.overlay_cmap, args.overlay_fade)
@@ -952,7 +1180,11 @@ def export(args: argparse.Namespace) -> None:
         for frame_lines, trails in zip(lines, trace_trails(ds, steps, origin, args)):
             frame_lines["trails"] = trails
     if args.outlines:
-        outlines = load_outlines(Path(args.outlines).expanduser(), crs, x, y)
+        # On the DEM they keep its detail, but stay within the model grid.
+        inside = (x, y)
+        if dem is not None:
+            inside = tuple(v[(v >= grid[0]) & (v <= grid[-1])] for v, grid in ((dem.x, x), (dem.y, y)))
+        outlines = load_outlines(Path(args.outlines).expanduser(), crs, *inside)
         print(f"Drawing {len(outlines)} outline(s) from {args.outlines}")
         if outlines:
             points = np.concatenate(outlines) - origin
@@ -973,10 +1205,45 @@ def export(args: argparse.Namespace) -> None:
         "base": base and {"title": "elevation (m)", "clim": base[1], "colormap": base[0].round(5).tolist()},
         "frames": [{"time_index": t, "label": time_label(ds, t)} for t in steps],
     }
+    if dem is not None:
+        # Outer edges of the pixels of the skin, whose centers are the grid nodes.
+        pad = 0.5 * float(x[1] - x[0]) / args.refine, 0.5 * float(y[1] - y[0]) / args.refine
+        meta["surface"] = {
+            "floor": (float(dem.height.min()) - ROCK_DEPTH) / M_PER_UNIT,
+            "skin_low": [(-h - p) / M_PER_UNIT for h, p in zip(half, pad)],
+            "skin_size": [2.0 * (h + p) / M_PER_UNIT for h, p in zip(half, pad)],
+        }
     ds.close()
     outdir = Path(args.outdir).expanduser()
     (outdir / "meshes").mkdir(parents=True, exist_ok=True)
     (outdir / "scene.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    if dem is not None:
+        arrays = {
+            "x": ((dem.x - origin[0]) / M_PER_UNIT).astype(np.float32),
+            "y": ((dem.y - origin[1]) / M_PER_UNIT).astype(np.float32),
+            "height": dem.height / np.float32(M_PER_UNIT),
+        }
+        if "outlines" in lines[0]:
+            arrays.update(line_arrays("outlines", drape(lines[0]["outlines"], dem, origin)))
+        np.savez_compressed(outdir / "surface.npz", **arrays)
+        print(f"Wrote {outdir / 'surface.npz'}, {len(dem.x)} x {len(dem.y)} cells", flush=True)
+        trails_only = [{n: drape(v, dem, origin) for n, v in f.items() if n != "outlines"} for f in lines]
+        paint = partial(
+            export_skin,
+            infile=infile,
+            overlay_var=args.overlay_var,
+            outdir=outdir / "meshes",
+            options={
+                "colors": colors,
+                "clim": clim,
+                "min_thk": args.min_thk,
+                "refine": args.refine,
+                "smooth_edge": args.smooth_edge,
+            },
+        )
+        run_all(paint, zip(range(len(steps)), steps, trails_only), args.ntasks)
+        print(f"Wrote {len(steps)} frame(s) to {outdir}")
+        return
     options = {
         "origin": origin,
         "colors": colors,

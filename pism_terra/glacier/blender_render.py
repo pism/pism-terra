@@ -196,6 +196,215 @@ def make_line_material(name: str, color: tuple[float, float, float]) -> bpy.type
     return material
 
 
+def add_image_node(nodes: bpy.types.Nodes, name: str, pixels: np.ndarray, extension: str) -> bpy.types.Node:
+    """
+    Add a texture that shows an array as it is, without color management.
+
+    Parameters
+    ----------
+    nodes : bpy.types.Nodes
+        Nodes of the material.
+    name : str
+        Name of the image.
+    pixels : numpy.ndarray
+        Values of shape ``(ny, nx, 4)``, the first row at the bottom.
+    extension : str
+        What lies outside: ``CLIP`` (zero) or ``EXTEND`` (the edge).
+
+    Returns
+    -------
+    bpy.types.Node
+        The texture node.
+    """
+    node = nodes.new("ShaderNodeTexImage")
+    node.extension = extension
+    set_image(node, name, pixels)
+    return node
+
+
+def set_image(node: bpy.types.Node, name: str, pixels: np.ndarray) -> None:
+    """
+    Replace the image of a texture.
+
+    Parameters
+    ----------
+    node : bpy.types.Node
+        The texture node.
+    name : str
+        Name of the image.
+    pixels : numpy.ndarray
+        Values of shape ``(ny, nx, 4)``, the first row at the bottom.
+    """
+    old = node.image
+    image = bpy.data.images.new(name, pixels.shape[1], pixels.shape[0], alpha=True, float_buffer=True, is_data=True)
+    image.alpha_mode = "CHANNEL_PACKED"  # the fourth channel is not an opacity
+    image.pixels.foreach_set(np.ascontiguousarray(pixels, dtype=np.float32).ravel())
+    image.update()
+    node.image = image
+    if old is not None:
+        bpy.data.images.remove(old)
+
+
+def srgb_to_linear(rgb: np.ndarray) -> np.ndarray:
+    """
+    Convert sRGB colors to the linear colors Blender computes with.
+
+    Parameters
+    ----------
+    rgb : numpy.ndarray
+        Values in sRGB, in ``[0, 1]``.
+
+    Returns
+    -------
+    numpy.ndarray
+        Linear values, same shape.
+    """
+    return np.where(rgb <= 0.04045, rgb / 12.92, ((rgb + 0.055) / 1.055) ** 2.4)
+
+
+def make_landscape(meta: dict, self_lit: float, z_exaggeration: float) -> tuple[bpy.types.Material, bpy.types.Node]:
+    """
+    Create the material of a DEM: terrain, with the ice painted on it.
+
+    Parameters
+    ----------
+    meta : dict
+        Content of ``scene.json``.
+    self_lit : float
+        Share of the ice colors emitted regardless of the light.
+    z_exaggeration : float
+        Factor applied to the heights.
+
+    Returns
+    -------
+    material : bpy.types.Material
+        The material.
+    skin : bpy.types.Node
+        The texture to give the ice of each frame, see :func:`set_skin`.
+    """
+    material = bpy.data.materials.new("landscape")
+    material.use_nodes = True
+    nodes, links = material.node_tree.nodes, material.node_tree.links
+    nodes.clear()
+    position = nodes.new("ShaderNodeTexCoord").outputs["Object"]
+
+    ground = nodes.new("ShaderNodeBsdfPrincipled")
+    ground.inputs["Base Color"].default_value = (0.13, 0.10, 0.08, 1.0)
+    ground.inputs["Roughness"].default_value = 0.95
+    if meta["base"]:
+        colors = srgb_to_linear(np.array(meta["base"]["colormap"]))
+        low, high = (c / meta["m_per_unit"] * z_exaggeration for c in meta["base"]["clim"])
+        split = nodes.new("ShaderNodeSeparateXYZ")
+        scaled = nodes.new("ShaderNodeMapRange")
+        scaled.inputs["From Min"].default_value, scaled.inputs["From Max"].default_value = low, high
+        # Centers of the first and the last pixel of the colormap.
+        scaled.inputs["To Min"].default_value = 0.5 / len(colors)
+        scaled.inputs["To Max"].default_value = 1.0 - 0.5 / len(colors)
+        across = nodes.new("ShaderNodeCombineXYZ")
+        across.inputs["Y"].default_value = 0.5
+        pixels = np.column_stack([colors, np.ones(len(colors))])[None]
+        elevation = add_image_node(nodes, "elevation", pixels, "EXTEND")
+        links.new(position, split.inputs["Vector"])
+        links.new(split.outputs["Z"], scaled.inputs["Value"])
+        links.new(scaled.outputs["Result"], across.inputs["X"])
+        links.new(across.outputs["Vector"], elevation.inputs["Vector"])
+        links.new(elevation.outputs["Color"], ground.inputs["Base Color"])
+
+    place = nodes.new("ShaderNodeMapping")
+    place.vector_type = "TEXTURE"  # location and size of the picture on the map
+    place.inputs["Location"].default_value = (*meta["surface"]["skin_low"], 0.0)
+    place.inputs["Scale"].default_value = (*meta["surface"]["skin_size"], 1.0)
+    skin = add_image_node(nodes, "skin", np.zeros((1, 1, 4)), "CLIP")
+    ice = nodes.new("ShaderNodeBsdfPrincipled")
+    ice.inputs["Roughness"].default_value = 0.6
+    glow = nodes.new("ShaderNodeEmission")
+    lit = nodes.new("ShaderNodeMixShader")
+    lit.inputs[0].default_value = self_lit
+    is_ice = nodes.new("ShaderNodeMath")
+    is_ice.operation = "GREATER_THAN"
+    is_ice.inputs[1].default_value = 0.5
+    both = nodes.new("ShaderNodeMixShader")
+    links.new(position, place.inputs["Vector"])
+    links.new(place.outputs["Vector"], skin.inputs["Vector"])
+    links.new(skin.outputs["Color"], ice.inputs["Base Color"])
+    links.new(skin.outputs["Color"], glow.inputs["Color"])
+    links.new(skin.outputs["Alpha"], is_ice.inputs[0])
+    links.new(ice.outputs["BSDF"], lit.inputs[1])
+    links.new(glow.outputs["Emission"], lit.inputs[2])
+    links.new(is_ice.outputs["Value"], both.inputs[0])
+    links.new(ground.outputs["BSDF"], both.inputs[1])
+    links.new(lit.outputs["Shader"], both.inputs[2])
+    links.new(both.outputs["Shader"], nodes.new("ShaderNodeOutputMaterial").inputs["Surface"])
+    return material, skin
+
+
+def set_skin(node: bpy.types.Node, skin: np.ndarray) -> None:
+    """
+    Show the ice of one frame.
+
+    Parameters
+    ----------
+    node : bpy.types.Node
+        The texture returned by :func:`make_landscape`.
+    skin : numpy.ndarray
+        The exported picture, 8 bit, shape ``(ny, nx, 4)``.
+    """
+    linear = srgb_to_linear(np.arange(256) / 255.0).astype(np.float32)
+    pixels = np.empty(skin.shape, dtype=np.float32)
+    pixels[..., :3] = linear[skin[..., :3]]
+    pixels[..., 3] = skin[..., 3] / 255.0
+    set_image(node, "skin", pixels)
+
+
+def add_landscape(
+    data: np.lib.npyio.NpzFile,
+    floor: float,
+    top: bpy.types.Material,
+    walls: bpy.types.Material,
+    z_exaggeration: float,
+) -> None:
+    """
+    Add the surface of a DEM, and the walls of the block below it.
+
+    Parameters
+    ----------
+    data : numpy.lib.npyio.NpzFile
+        The exported surface.
+    floor : float
+        Elevation of the lower end of the walls, scene units.
+    top : bpy.types.Material
+        Material of the surface.
+    walls : bpy.types.Material
+        Material of the walls.
+    z_exaggeration : float
+        Factor applied to the heights.
+    """
+    height = data["height"] * np.float32(z_exaggeration)
+    ny, nx = height.shape
+    xx, yy = np.meshgrid(data["x"], data["y"])
+    vertices = np.stack([xx, yy, height], axis=-1).reshape(-1, 3)
+    nodes = np.arange(ny * nx, dtype=np.int32).reshape(ny, nx)
+    faces = np.stack([nodes[:-1, :-1], nodes[:-1, 1:], nodes[1:, 1:], nodes[1:, :-1]], axis=-1).reshape(-1, 4)
+    surface = new_mesh("landscape", vertices, faces)
+    surface.polygons.foreach_set("use_smooth", np.ones(len(faces), dtype=bool))
+    surface.materials.append(top)
+
+    # Around the edge, counter-clockwise from above.
+    rim = vertices[np.concatenate([nodes[0], nodes[1:, -1], nodes[-1, -2::-1], nodes[-2:0:-1, 0]])]
+    foot = rim.copy()
+    foot[:, 2] = floor * z_exaggeration
+    here = np.arange(len(rim))
+    after = np.roll(here, -1)
+    sides = new_mesh(
+        "walls",
+        np.concatenate([rim, foot]),
+        np.column_stack([here + len(rim), after + len(rim), after, here]),
+    )
+    sides.materials.append(walls)
+    for mesh in (surface, sides):
+        bpy.context.scene.collection.objects.link(bpy.data.objects.new(mesh.name, mesh))
+
+
 def new_mesh(name: str, vertices: np.ndarray, faces: np.ndarray) -> bpy.types.Mesh:
     """
     Create a mesh from arrays; much faster than ``from_pydata`` for large ones.
@@ -425,9 +634,16 @@ def setup_render(args: argparse.Namespace) -> None:
     scene.view_settings.look = "None"
 
 
-def remove_solids() -> None:
-    """Delete the meshes of the previous frame."""
-    for mesh in list(bpy.data.meshes):
+def remove_meshes(keep: set[str]) -> None:
+    """
+    Delete the meshes of the previous frame.
+
+    Parameters
+    ----------
+    keep : set of str
+        Names of the meshes that all frames share.
+    """
+    for mesh in [m for m in bpy.data.meshes if m.name not in keep]:
         for user in [o for o in bpy.data.objects if o.data == mesh]:
             bpy.data.objects.remove(user)
         bpy.data.meshes.remove(mesh)
@@ -454,16 +670,29 @@ def main() -> None:
     add_light(args.light_azimuth, args.light_altitude, args.light_strength)
     pixel = add_camera(np.array(meta["bounds"]) * np.array([1.0, 1.0, args.z_exaggeration]), args)
 
+    skin = None
+    if "surface" in meta:
+        landscape, skin = make_landscape(meta, args.self_lit, args.z_exaggeration)
+        with np.load(folder / "surface.npz") as data:
+            add_landscape(data, meta["surface"]["floor"], landscape, rock, args.z_exaggeration)
+            add_lines(data, "outlines", black, 0.5 * args.outline_width * pixel, args.z_exaggeration)
+        # Only the colors and the trails change: keep the rest between frames.
+        bpy.context.scene.render.use_persistent_data = True
+    shared = {mesh.name for mesh in bpy.data.meshes}
+
     for frame in range(first, last + 1):
         output = folder / "render" / f"{frame:04d}.png"
         if args.skip_existing and output.exists():
             continue
         start = time.perf_counter()
-        remove_solids()
+        remove_meshes(shared)
         with np.load(folder / "meshes" / f"{frame:04d}.npz") as data:
-            add_solid(data, "bed", [terrain, rock] if "bed_colors" in data else [rock], args.z_exaggeration)
-            add_solid(data, "ice", [ice_top, ice_wall], args.z_exaggeration)
-            add_solid(data, "water", [ocean], args.z_exaggeration)
+            if skin is not None:
+                set_skin(skin, data["skin"])
+            else:
+                add_solid(data, "bed", [terrain, rock] if "bed_colors" in data else [rock], args.z_exaggeration)
+                add_solid(data, "ice", [ice_top, ice_wall], args.z_exaggeration)
+                add_solid(data, "water", [ocean], args.z_exaggeration)
             add_lines(data, "trails", white, 0.5 * args.trail_width * pixel, args.z_exaggeration)
             add_lines(data, "outlines", black, 0.5 * args.outline_width * pixel, args.z_exaggeration)
         if args.save_blend and frame == first:
