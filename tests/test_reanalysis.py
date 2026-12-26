@@ -63,6 +63,28 @@ def test_carra2_requests_are_the_ones_already_downloaded(frequency, digests):
     assert found["snowfall"].variables == [reanalysis.CARRA2_SNOWFALL]
 
 
+def test_carra2_daily_has_the_fields_of_a_surface_energy_balance():
+    """
+    Request each energy-balance field alone, after the fields already downloaded, and only daily.
+    """
+    daily = reanalysis.requests("carra2", "daily")
+    names = [r.name for r in daily]
+    assert names[:4] == ["orography", "surface_temperature", "precipitation", "snowfall"]
+    assert names[4:] == [*reanalysis.CARRA2_NEAR_SURFACE, *reanalysis.CARRA2_SURFACE_FLUXES]
+    found = {r.name: r for r in daily}
+    for name, variable in reanalysis.CARRA2_NEAR_SURFACE.items():
+        assert found[name].variables == [variable]
+        assert found[name].body == {**found["surface_temperature"].body, "variable": [variable]}
+    for name, variable in reanalysis.CARRA2_SURFACE_FLUXES.items():
+        assert found[name].variables == [variable]
+        assert found[name].body == {**found["precipitation"].body, "variable": [variable]}
+    assert found["wind_speed"].body["product_type"] == "analysis_based"
+    assert found["longwave_down"].body["product_type"] == "forecast_based"
+    assert found["longwave_down"].folder(Path("d")) == Path("d/thermal_surface_radiation_downwards")
+    assert len({r.path(Path("d"), 2000) for r in daily}) == len(daily)
+    assert [r.name for r in reanalysis.requests("carra2", "monthly")] == names[:4]
+
+
 def test_orography_is_one_static_file_shared_by_both_frequencies():
     """
     Reuse CARRA2's orography file in carra2/static, and request ERA5-Land's without a date.

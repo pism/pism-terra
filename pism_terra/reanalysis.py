@@ -25,6 +25,10 @@ Three data sets, each daily or monthly:
   pan-Arctic grid. The 2 m temperature and precipitation requests are the ones
   :mod:`pism_terra.glacier.s4f_carra2` (daily) and snow4flow (monthly) make, so
   the files already downloaded are reused; snowfall is a request of its own.
+  The daily data also has what a surface energy balance needs, a request per
+  variable (:data:`CARRA2_NEAR_SURFACE`, :data:`CARRA2_SURFACE_FLUXES`): the
+  state to compute the turbulent fluxes from, and CARRA2's own fluxes to
+  compare them with.
 * ``era5``: ERA5 daily statistics (2 m temperature as the daily mean,
   precipitation and snowfall as daily sums, a request each: the CDS caps a
   daily-statistics request at 400 variable-days) or monthly means, over
@@ -84,6 +88,28 @@ DAYS = [f"{d:02d}" for d in range(1, 32)]
 CARRA2_DATASET = "reanalysis-pan-carra-means"
 CARRA2_SNOWFALL = "time_integral_of_total_solid_precipitation_flux"
 CARRA2_ANALYSES = "reanalysis-pan-carra"
+
+#: Daily means of the analyses a surface energy balance is driven with, by
+#: request name: the state the turbulent fluxes are computed from (with the
+#: 2 m temperature). Both humidities: the daily mean of the relative humidity
+#: is not the relative humidity of the daily means.
+CARRA2_NEAR_SURFACE = {
+    "wind_speed": "10m_wind_speed",
+    "relative_humidity": "2m_relative_humidity",
+    "specific_humidity": "2m_specific_humidity",
+    "surface_pressure": "surface_pressure",
+    "skin_temperature": "skin_temperature",
+}
+
+#: Daily forecast fields, by request name: the incoming longwave radiation,
+#: and CARRA2's own turbulent fluxes to compare the computed ones with. The
+#: latent heat flux comes in two parts, over liquid water and over snow and ice.
+CARRA2_SURFACE_FLUXES = {
+    "longwave_down": "thermal_surface_radiation_downwards",
+    "sensible_heat_flux": "surface_sensible_heat_flux",
+    "latent_heat_evaporation": "time_integral_of_surface_latent_heat_evaporation_flux",
+    "latent_heat_sublimation": "time_integral_of_surface_latent_heat_sublimation_flux",
+}
 ERA5_DAILY = "derived-era5-single-levels-daily-statistics"
 ERA5_HOURLY = "reanalysis-era5-single-levels"
 ERA5_MONTHLY = "reanalysis-era5-single-levels-monthly-means"
@@ -244,8 +270,12 @@ def _carra2_requests(frequency: str) -> list[Request]:
     -------
     list of Request
         Orography, 2 m temperature, precipitation (with the solar radiation
-        it was always requested with) and snowfall.
+        it was always requested with) and snowfall; for the daily data also
+        one request for each of :data:`CARRA2_NEAR_SURFACE` and
+        :data:`CARRA2_SURFACE_FLUXES`, last, so that the fields a repository
+        already holds are copied before a missing file of these stops a run.
     """
+    energy_balance: list[Request] = []
     if frequency == "daily":
         # Unchanged from s4f_carra2, so the files pism-s4f-carra2 downloaded are reused.
         from pism_terra.glacier.s4f_carra2 import (  # pylint: disable=import-outside-toplevel
@@ -257,6 +287,15 @@ def _carra2_requests(frequency: str) -> list[Request]:
             body.pop("year", None)
         temperature, forecast = bodies["surface_temperature"], bodies["forecast"]
         dating = "day"
+        # One variable per request: a year of one of them can be fetched, or
+        # fail, without the others.
+        energy_balance = [
+            Request(name, CARRA2_DATASET, {**temperature, "variable": [variable]}, dating)
+            for name, variable in CARRA2_NEAR_SURFACE.items()
+        ] + [
+            Request(name, CARRA2_DATASET, {**forecast, "variable": [variable]}, dating)
+            for name, variable in CARRA2_SURFACE_FLUXES.items()
+        ]
     else:
         # Unchanged from snow4flow's ``carra2.request_sets``, for the same reason.
         base = {"time_aggregation": "monthly", "month": list(MONTHS), "data_format": "netcdf"}
@@ -283,6 +322,7 @@ def _carra2_requests(frequency: str) -> list[Request]:
         Request("surface_temperature", CARRA2_DATASET, temperature, dating, ("t2m",)),
         Request("precipitation", CARRA2_DATASET, forecast, dating, ("tp",)),
         Request("snowfall", CARRA2_DATASET, snowfall, dating),
+        *energy_balance,
     ]
 
 
@@ -399,7 +439,8 @@ def requests(data_set: str, frequency: str, levels: str = "single") -> list[Requ
     -------
     list of Request
         The orography first, then 2 m temperature, precipitation and
-        snowfall, in as many requests as the CDS needs.
+        snowfall, in as many requests as the CDS needs; daily CARRA2 also
+        has the fields of a surface energy balance.
     """
     if levels not in LEVELS:
         raise ValueError(f"levels {levels!r} is not supported; choose from {LEVELS}")
@@ -1444,8 +1485,10 @@ def download_cli(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
         prog="pism-download",
         description="Download single-level 2 m temperature, precipitation and snowfall from the CDS, one file per "
-        "request and year, and the orography, one file in a static folder beside DEST. Files already on disk are "
-        "not downloaded again.",
+        "request and year, and the orography, one file in a static folder beside DEST. Daily CARRA2 also has the "
+        "fields of a surface energy balance: 10 m wind speed, 2 m relative and specific humidity, surface pressure, "
+        "skin temperature, incoming longwave radiation, and the sensible and latent heat fluxes. Files already on "
+        "disk are not downloaded again.",
     )
     _common_arguments(parser)
     parser.add_argument("--max-workers", type=int, default=5, help="Years of one request downloaded at a time.")
