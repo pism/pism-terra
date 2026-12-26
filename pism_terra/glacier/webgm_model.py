@@ -1,0 +1,1134 @@
+# Copyright (C) 2026 Andy Aschwanden
+#
+# This file is part of pism-terra.
+#
+# PISM-TERRA is free software; you can redistribute it and/or modify it under the
+# terms of the GNU General Public License as published by the Free Software
+# Foundation; either version 3 of the License, or (at your option) any later
+# version.
+#
+# PISM-TERRA is distributed in the hope that it will be useful, but WITHOUT ANY
+# WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+# FOR A PARTICULAR PURPOSE.  See the GNU General Public License for more
+# details.
+#
+# You should have received a copy of the GNU General Public License
+# along with PISM; if not, write to the Free Software
+
+# pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-locals
+# pylint: disable=too-many-statements,too-many-branches,too-many-instance-attributes
+
+"""
+The WEB-GM column model: energy solve, layering and time stepping.
+
+One column of snow layers over a fixed depth of ice, at one point on a
+glacier, stepped through a forcing series (Ding et al., 2017,
+doi:10.1002/2016WR018865). The parameterizations are those of
+:mod:`pism_terra.glacier.webgm`; this module adds what the paper's section 2
+and Appendix B describe, and :func:`run` is the entry point.
+
+**State.** Each layer carries its enthalpy and total mass per area, and its
+thickness. Ice mass, liquid mass and temperature follow from those two
+(eqs. B11-B13), so melting and refreezing need no bookkeeping of their own.
+Layers are stored from the surface down, the reverse of the paper's
+numbering.
+
+**One step** follows the paper's Figure 2: precipitation is added to the
+surface layer or starts a new one; snow compacts; the albedo and the
+turbulent transfer coefficient are updated; the enthalpy of every layer is
+found from the implicit energy balance (eqs. B1-B3); liquid water above
+what a snow layer can hold infiltrates or runs off (eqs. A11, A13); and the
+layers are tidied up.
+
+**Where this departs from the paper.**
+
+- *The energy solve.* The paper iterates on temperature with the water
+  state lagged (its Steps 1-4), which converges slowly for thin layers at
+  the melting point. Here the same equations are solved for enthalpy by
+  Newton's method, with temperature the piecewise-linear function of
+  enthalpy of eq. B13. Thermal conductivities and the transfer coefficient
+  are held at their values from the start of the step.
+- *Sublimation.* The latent heat flux uses the latent heat of sublimation
+  over a frozen surface, as the paper has it. The mass it removes was ice
+  with an enthalpy of minus the latent heat of fusion, so that much is
+  credited back to the layer; without it fusion would be paid for twice.
+- *Latent heat at the melting point.* The paper switches from sublimation
+  to evaporation when the surface reaches the melting point, which makes
+  the latent heat flux jump there; a step whose balance falls in the jump
+  has no solution. Here the latent heat goes continuously from that of
+  sublimation to that of vaporization as the surface layer melts, in
+  proportion to the part of it that has melted: vapour is taken from its
+  ice and its water as they are present. Melting ice whose meltwater has
+  run off therefore sublimates. For a surface layer lighter than twice
+  what can evaporate in a step the change is spread over that mass.
+- *Warm water.* A layer that melts completely within a step is held at
+  the melting point, not warmed as water (the liquid branch of eq. B13):
+  its meltwater leaves it within the step, and a few grams of snow left
+  on the ice would otherwise be heated by thousands of kelvin, for which
+  the surface balance has no solution. The heat it takes in beyond its
+  melting is handed to the layer below with its water, so that liquid
+  water leaves every layer at the freezing point as the paper assumes.
+- *Percolation* runs from the top down within a step, each layer seeing
+  what the one above just sent it, not all layers at once.
+- *Precipitation* arrives at the wet-bulb temperature, but snow no warmer
+  and rain no colder than the freezing point.
+- *The ice column* keeps its depth: ice is added at the bottom at the
+  bottom layer's temperature as the surface melts, and reported as
+  ``ice_supply`` so the mass budget closes without it.
+
+**What the paper does not specify** and is chosen here: the thicknesses of
+the ice layers, when snow layers are merged, and when a snowfall event ends
+for the albedo (after :attr:`Parameters.event_gap` without snowfall). Snow
+never turns into glacier ice; the model is the paper's, for an ablation
+zone.
+
+Every step is checked against its own budgets: the change of the column's
+enthalpy and mass against the fluxes through its boundaries. The two
+residuals are returned and should be at rounding level.
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass, field
+
+import numpy as np
+import pandas as pd
+import pint
+import pint_xarray  # noqa: F401  # pylint: disable=unused-import
+import xarray as xr
+from scipy.linalg import solve_banded
+
+from pism_terra.glacier import webgm
+from pism_terra.glacier.webgm import ureg
+from pism_terra.glacier.webgm_forcing import (
+    FORCING_UNITS,
+    clear_sky_shortwave,
+    solar_elevation,
+)
+
+logger = logging.getLogger(__name__)
+
+_C_ICE = webgm.C_ICE.magnitude
+_C_WATER = webgm.C_WATER.magnitude
+_L_FUSION = webgm.L_FUSION.magnitude
+_L_SUBLIMATION = webgm.L_SUBLIMATION.magnitude
+_L_VAPORIZATION = webgm.L_VAPORIZATION.magnitude
+_T_FREEZE = webgm.T_FREEZE.magnitude
+_RHO_WATER = webgm.RHO_WATER.magnitude
+_RHO_ICE = webgm.RHO_ICE.magnitude
+_K_ICE = webgm.K_ICE.magnitude
+_CP_AIR = webgm.CP_AIR.magnitude
+_EMISSIVITY = webgm.EMISSIVITY.magnitude
+_SIGMA = webgm.STEFAN_BOLTZMANN.magnitude
+_GRAVITY = webgm.GRAVITY.magnitude
+#: Grain diameter of ice layers, m: eq. A9 at any density of 400 kg m^-3 or more.
+_ICE_GRAIN = 2.796e-3
+#: Mass below which a layer is treated as empty, kg m^-2.
+_EMPTY = 1e-9
+
+#: Units of what :func:`run` returns.
+OUTPUT_UNITS = {
+    "surface_temperature": "K",
+    "albedo": "1",
+    "snow_depth": "m",
+    "snow_mass": "kg m^-2",
+    "shortwave_net": "W m^-2",
+    "longwave_net": "W m^-2",
+    "sensible_heat_flux": "W m^-2",
+    "latent_heat_flux": "W m^-2",
+    "precipitation_heat_flux": "W m^-2",
+    "snowfall": "kg m^-2 s^-1",
+    "rainfall": "kg m^-2 s^-1",
+    "sublimation": "kg m^-2 s^-1",
+    "melt": "kg m^-2 s^-1",
+    "refreeze": "kg m^-2 s^-1",
+    "runoff": "kg m^-2 s^-1",
+    "surface_mass_balance": "kg m^-2 s^-1",
+    "ice_supply": "kg m^-2 s^-1",
+    "energy_residual": "J m^-2",
+    "mass_residual": "kg m^-2",
+    "iterations": "1",
+}
+
+_LONG_NAMES = {
+    "surface_temperature": "temperature of the surface layer at the end of the step",
+    "albedo": "surface albedo",
+    "snow_depth": "depth of snow over the ice at the end of the step",
+    "snow_mass": "mass of the snow layers, ice and liquid, at the end of the step",
+    "shortwave_net": "shortwave radiation absorbed by the column",
+    "longwave_net": "net longwave radiation, positive downward",
+    "sensible_heat_flux": "sensible heat flux, positive downward",
+    "latent_heat_flux": "latent heat flux, positive downward",
+    "precipitation_heat_flux": "enthalpy of precipitation relative to liquid water at the freezing point",
+    "snowfall": "solid precipitation",
+    "rainfall": "liquid precipitation",
+    "sublimation": "sublimation and evaporation, negative for deposition and condensation",
+    "melt": "ice turned to liquid water, summed over the layers that lost ice",
+    "refreeze": "liquid water turned to ice, summed over the layers that gained ice",
+    "runoff": "liquid water leaving the column",
+    "surface_mass_balance": "snowfall plus rainfall less sublimation and runoff",
+    "ice_supply": "ice added at the bottom to keep the ice column's depth; not part of the mass balance",
+    "energy_residual": "change of the column's enthalpy less the energy through its boundaries",
+    "mass_residual": "change of the column's mass less the mass through its boundaries",
+    "iterations": "Newton iterations of the energy solve",
+}
+
+
+def _default_ice_layers() -> pint.Quantity:
+    """
+    Return the thicknesses of the ice layers, from the surface down.
+
+    Returns
+    -------
+    pint.Quantity
+        Twelve layers, 2 cm at the surface growing to 3 m, 10 m in all:
+        the depth at which the paper sets the heat flux to zero.
+    """
+    return ureg.Quantity(np.array([0.02, 0.03, 0.05, 0.1, 0.2, 0.3, 0.5, 0.8, 1.0, 2.0, 2.0, 3.0]), "m")
+
+
+@dataclass(frozen=True)
+class Parameters:
+    """
+    Settings of the column model, with units.
+
+    Attributes
+    ----------
+    ice_albedo : pint.Quantity
+        Albedo of bare ice; constant, and a property of the glacier.
+    minimum_albedo : pint.Quantity or None
+        Lowest albedo ageing snow decays to (eq. 22); the ice albedo when None.
+    roughness_length : pint.Quantity
+        Aerodynamic roughness length.
+    wind_height : pint.Quantity
+        Height of the wind speed above the surface.
+    temperature_height : pint.Quantity
+        Height of the air temperature and humidity above the surface.
+    ice_layers : pint.Quantity
+        Thicknesses of the ice layers, from the surface down.
+    new_layer_thickness : pint.Quantity
+        Snowfall starts a new layer once the surface snow layer is thicker than this.
+    minimum_layer_mass : pint.Quantity
+        Snow layers lighter than this are merged with a neighbour, and
+        snowfall lighter than this joins the surface layer whatever its thickness.
+    maximum_snow_layers : int
+        Most snow layers kept; beyond it the thinnest neighbours are merged.
+    event_gap : pint.Quantity
+        Time without snowfall after which a snowfall event is over for the albedo.
+    enthalpy_tolerance : pint.Quantity
+        Largest residual of a layer's energy balance, per area, at convergence.
+    maximum_iterations : int
+        Most Newton iterations of the energy solve.
+    transfer_iterations : int
+        Iterations for the turbulent transfer coefficient.
+    initial_snow_depth : pint.Quantity
+        Depth of snow at the start.
+    initial_snow_density : pint.Quantity
+        Density of that snow.
+    initial_temperature : pint.Quantity or None
+        Temperature of every layer at the start; when None, the mean air
+        temperature of the forcing, but no warmer than the freezing point.
+    """
+
+    ice_albedo: pint.Quantity = ureg.Quantity(0.3, "dimensionless")
+    minimum_albedo: pint.Quantity | None = None
+    roughness_length: pint.Quantity = webgm.Z0M
+    wind_height: pint.Quantity = ureg.Quantity(10.0, "m")
+    temperature_height: pint.Quantity = ureg.Quantity(2.0, "m")
+    ice_layers: pint.Quantity = field(default_factory=_default_ice_layers)
+    new_layer_thickness: pint.Quantity = ureg.Quantity(0.02, "m")
+    minimum_layer_mass: pint.Quantity = ureg.Quantity(0.5, "kg m^-2")
+    maximum_snow_layers: int = 10
+    event_gap: pint.Quantity = ureg.Quantity(6.0, "hour")
+    enthalpy_tolerance: pint.Quantity = ureg.Quantity(1.0, "J m^-2")
+    maximum_iterations: int = 50
+    transfer_iterations: int = 10
+    initial_snow_depth: pint.Quantity = ureg.Quantity(0.0, "m")
+    initial_snow_density: pint.Quantity = ureg.Quantity(350.0, "kg m^-3")
+    initial_temperature: pint.Quantity | None = None
+
+
+@dataclass(frozen=True)
+class _Settings:
+    """
+    :class:`Parameters` as bare numbers in SI base units, for the time loop.
+
+    Attributes
+    ----------
+    ice_albedo, minimum_albedo : float
+        Albedos.
+    roughness_length, wind_height, temperature_height : float
+        Heights, m.
+    ice_thickness : numpy.ndarray
+        Thicknesses of the ice layers, m.
+    new_layer_thickness : float
+        Thickness, m.
+    minimum_layer_mass : float
+        Mass, kg m^-2.
+    maximum_snow_layers : int
+        Count.
+    event_gap : float
+        Time, s.
+    enthalpy_tolerance : float
+        Enthalpy, J m^-2.
+    maximum_iterations, transfer_iterations : int
+        Counts.
+    """
+
+    ice_albedo: float
+    minimum_albedo: float
+    roughness_length: float
+    wind_height: float
+    temperature_height: float
+    ice_thickness: np.ndarray
+    new_layer_thickness: float
+    minimum_layer_mass: float
+    maximum_snow_layers: int
+    event_gap: float
+    enthalpy_tolerance: float
+    maximum_iterations: int
+    transfer_iterations: int
+
+    @classmethod
+    def from_parameters(cls, parameters: Parameters) -> "_Settings":
+        """
+        Strip the units off a set of parameters.
+
+        Parameters
+        ----------
+        parameters : Parameters
+            The settings, with units.
+
+        Returns
+        -------
+        _Settings
+            The same, in SI base units.
+        """
+        ice_albedo = float(parameters.ice_albedo.to("dimensionless").magnitude)
+        minimum = parameters.minimum_albedo
+        return cls(
+            ice_albedo=ice_albedo,
+            minimum_albedo=ice_albedo if minimum is None else float(minimum.to("dimensionless").magnitude),
+            roughness_length=float(parameters.roughness_length.to("m").magnitude),
+            wind_height=float(parameters.wind_height.to("m").magnitude),
+            temperature_height=float(parameters.temperature_height.to("m").magnitude),
+            ice_thickness=np.asarray(parameters.ice_layers.to("m").magnitude, dtype="float64"),
+            new_layer_thickness=float(parameters.new_layer_thickness.to("m").magnitude),
+            minimum_layer_mass=float(parameters.minimum_layer_mass.to("kg m^-2").magnitude),
+            maximum_snow_layers=int(parameters.maximum_snow_layers),
+            event_gap=float(parameters.event_gap.to("s").magnitude),
+            enthalpy_tolerance=float(parameters.enthalpy_tolerance.to("J m^-2").magnitude),
+            maximum_iterations=int(parameters.maximum_iterations),
+            transfer_iterations=int(parameters.transfer_iterations),
+        )
+
+
+@dataclass
+class Column:
+    """
+    State of one column, in SI base units, layers from the surface down.
+
+    Attributes
+    ----------
+    enthalpy : numpy.ndarray
+        Enthalpy of each layer, J m^-2 (eq. 4).
+    mass : numpy.ndarray
+        Total mass of each layer, ice and liquid, kg m^-2.
+    thickness : numpy.ndarray
+        Thickness of each layer, m.
+    snow_layers : int
+        How many of the layers, counted from the surface, are snow.
+    albedo : float
+        Basic albedo of the surface, before the cloud and solar-elevation corrections.
+    surface_temperature : float
+        Temperature of the surface layer, K.
+    in_event : bool
+        Whether a snowfall event is under way.
+    event_albedo : float
+        Basic albedo when the event began.
+    event_mass : float
+        Snowfall since the event began, kg m^-2.
+    event_depth : float
+        Depth of that snowfall, m.
+    dry_time : float
+        Time since the last snowfall, s.
+    """
+
+    enthalpy: np.ndarray
+    mass: np.ndarray
+    thickness: np.ndarray
+    snow_layers: int
+    albedo: float
+    surface_temperature: float
+    in_event: bool = False
+    event_albedo: float = 0.0
+    event_mass: float = 0.0
+    event_depth: float = 0.0
+    dry_time: float = 0.0
+
+
+def _phases(enthalpy: np.ndarray, mass: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Ice, liquid, temperature and its slope from enthalpy (eqs. B11-B13).
+
+    The same relation as :func:`pism_terra.glacier.webgm.state_from_enthalpy`,
+    with the derivative the Newton iteration needs, except that a layer
+    melted through stays at the melting point: enthalpy above that of
+    water at the melting point is heat on its way to the layer below (see
+    the module docstring), not warmth of the water.
+
+    Parameters
+    ----------
+    enthalpy : numpy.ndarray
+        Enthalpy of each layer, J m^-2.
+    mass : numpy.ndarray
+        Total mass of each layer, kg m^-2; positive.
+
+    Returns
+    -------
+    tuple of numpy.ndarray
+        Ice mass and liquid mass, kg m^-2; temperature, K; and the
+        derivative of temperature with respect to enthalpy, K m^2 J^-1,
+        which is zero for a layer that is not frozen through.
+    """
+    frozen = enthalpy <= -mass * _L_FUSION
+    liquid = enthalpy >= 0.0
+    ice = np.where(liquid, 0.0, np.where(frozen, mass, -enthalpy / _L_FUSION))
+    temperature = np.where(frozen, _T_FREEZE + (enthalpy + mass * _L_FUSION) / (mass * _C_ICE), _T_FREEZE)
+    slope = np.where(frozen, 1.0 / (mass * _C_ICE), 0.0)
+    return ice, mass - ice, temperature, slope
+
+
+def initialize(parameters: Parameters, temperature: pint.Quantity) -> Column:
+    """
+    Set up a column of ice, and snow if asked for, at one temperature.
+
+    Parameters
+    ----------
+    parameters : Parameters
+        The settings; they give the ice layers and the initial snow.
+    temperature : pint.Quantity
+        Temperature of every layer; at most the freezing point.
+
+    Returns
+    -------
+    Column
+        The column, frozen throughout.
+
+    Raises
+    ------
+    ValueError
+        If the temperature is above the freezing point.
+    """
+    settings = _Settings.from_parameters(parameters)
+    kelvin = float(temperature.to("K").magnitude)
+    if kelvin > _T_FREEZE:
+        raise ValueError(f"the initial temperature must not exceed the freezing point, got {kelvin} K")
+    thickness = settings.ice_thickness.copy()
+    mass = _RHO_ICE * thickness
+    snow_layers = 0
+    depth = float(parameters.initial_snow_depth.to("m").magnitude)
+    if depth > 0.0:
+        density = float(parameters.initial_snow_density.to("kg m^-3").magnitude)
+        # Thin at the surface, thicker below, like the ice.
+        snow: list[float] = []
+        for layer in (0.02, 0.03, 0.05, 0.1, 0.2):
+            if depth - sum(snow) > 2.0 * layer:
+                snow.append(layer)
+        snow.append(depth - sum(snow))
+        thickness = np.concatenate([snow, thickness])
+        mass = np.concatenate([density * np.asarray(snow), mass])
+        snow_layers = len(snow)
+    enthalpy = mass * (_C_ICE * (kelvin - _T_FREEZE) - _L_FUSION)
+    albedo = settings.ice_albedo
+    if snow_layers:
+        with webgm.si_values():
+            grain = webgm.snow_grain_diameter(parameters.initial_snow_density)
+            albedo = max(float(webgm.fresh_snow_albedo(grain)), settings.ice_albedo)
+    return Column(enthalpy, mass, thickness, snow_layers, albedo, kelvin)
+
+
+def _regrid_ice(
+    enthalpy: np.ndarray, mass: np.ndarray, thickness: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, float, float]:
+    """
+    Put the ice back on its fixed layers, conserving mass and enthalpy.
+
+    The ice is taken to fill each layer evenly. Where melt has thinned the
+    column, ice with the bottom layer's enthalpy per mass is added below;
+    where refrozen water has thickened it, the surplus is cut off below.
+
+    Parameters
+    ----------
+    enthalpy : numpy.ndarray
+        Enthalpy of the ice layers, from the surface down, J m^-2.
+    mass : numpy.ndarray
+        Their mass, kg m^-2.
+    thickness : numpy.ndarray
+        The fixed layer thicknesses, m.
+
+    Returns
+    -------
+    tuple
+        Enthalpy and mass on the fixed layers, and the mass, kg m^-2, and
+        enthalpy, J m^-2, added at the bottom (negative when cut off).
+    """
+    keep = mass > _EMPTY
+    depth = np.concatenate([[0.0], np.cumsum(mass[keep] / _RHO_ICE)])
+    total = float(np.sum(thickness))
+    cumulative_mass = np.concatenate([[0.0], np.cumsum(mass[keep])])
+    cumulative_enthalpy = np.concatenate([[0.0], np.cumsum(enthalpy[keep])])
+    if depth[-1] < total:
+        added = (total - depth[-1]) * _RHO_ICE
+        specific = enthalpy[keep][-1] / mass[keep][-1]
+        depth = np.append(depth, total)
+        cumulative_mass = np.append(cumulative_mass, cumulative_mass[-1] + added)
+        cumulative_enthalpy = np.append(cumulative_enthalpy, cumulative_enthalpy[-1] + added * specific)
+    edges = np.concatenate([[0.0], np.cumsum(thickness)])
+    edges[-1] = total
+    new_mass = np.diff(np.interp(edges, depth, cumulative_mass))
+    new_enthalpy = np.diff(np.interp(edges, depth, cumulative_enthalpy))
+    return (
+        new_enthalpy,
+        new_mass,
+        float(new_mass.sum() - mass.sum()),
+        float(new_enthalpy.sum() - enthalpy.sum()),
+    )
+
+
+def _merge(column: Column, upper: int) -> None:
+    """
+    Merge a snow layer with the snow layer below it.
+
+    Parameters
+    ----------
+    column : Column
+        The column, changed in place.
+    upper : int
+        Index of the upper of the two layers.
+    """
+    for name in ("enthalpy", "mass", "thickness"):
+        values = getattr(column, name)
+        values[upper + 1] += values[upper]
+        setattr(column, name, np.delete(values, upper))
+    column.snow_layers -= 1
+
+
+def _tidy_snow(column: Column, settings: _Settings) -> None:
+    """
+    Remove empty snow layers and merge those too light or too many.
+
+    A lone snow layer is kept however light it is, until it is empty: the
+    albedo depends on whether there is snow. What is left of an emptied
+    layer goes to the layer below, snow or ice.
+
+    Parameters
+    ----------
+    column : Column
+        The column, changed in place.
+    settings : _Settings
+        The settings.
+    """
+    index = 0
+    while index < column.snow_layers:
+        if column.mass[index] <= _EMPTY:
+            for name in ("enthalpy", "mass"):
+                values = getattr(column, name)
+                values[index + 1] += values[index]
+            for name in ("enthalpy", "mass", "thickness"):
+                setattr(column, name, np.delete(getattr(column, name), index))
+            column.snow_layers -= 1
+        else:
+            index += 1
+    index = 0
+    while column.snow_layers > 1 and index < column.snow_layers:
+        if column.mass[index] < settings.minimum_layer_mass:
+            _merge(column, index if index < column.snow_layers - 1 else index - 1)
+        else:
+            index += 1
+    # The surface layer answers to the weather within a step, so it is kept
+    # thin: one grown past twice the new-layer thickness is split in two.
+    if (
+        column.snow_layers
+        and column.thickness[0] > 2.0 * settings.new_layer_thickness
+        and column.mass[0] > 2.0 * settings.minimum_layer_mass
+    ):
+        share = settings.new_layer_thickness / column.thickness[0]
+        for name in ("enthalpy", "mass", "thickness"):
+            values = getattr(column, name)
+            setattr(column, name, np.concatenate([[share * values[0]], values]))
+            getattr(column, name)[1] *= 1.0 - share
+        column.snow_layers += 1
+    while column.snow_layers > settings.maximum_snow_layers:
+        # Leave the surface layer alone; merge the thinnest pair below it.
+        pairs = column.thickness[1 : column.snow_layers - 1] + column.thickness[2 : column.snow_layers]
+        _merge(column, 1 + int(np.argmin(pairs)))
+
+
+def _solve_energy(
+    enthalpy: np.ndarray,
+    mass: np.ndarray,
+    absorbed: np.ndarray,
+    conductance: np.ndarray,
+    forcing: dict[str, float],
+    exchange: float,
+    step: float,
+    settings: _Settings,
+) -> tuple[np.ndarray, dict[str, float], int]:
+    """
+    Solve the implicit energy balance of the column for its enthalpy (eqs. B1-B3).
+
+    Newton's method on the enthalpy of every layer, with the step halved
+    while it does not reduce the largest residual.
+
+    Parameters
+    ----------
+    enthalpy : numpy.ndarray
+        Enthalpy of each layer at the start of the step, J m^-2.
+    mass : numpy.ndarray
+        Mass of each layer, kg m^-2.
+    absorbed : numpy.ndarray
+        Shortwave radiation each layer absorbs, W m^-2.
+    conductance : numpy.ndarray
+        Heat flux between each layer and the one below per kelvin of
+        difference, W m^-2 K^-1 (eq. 12).
+    forcing : dict
+        The step's forcing; ``air_temperature``, ``humidity``,
+        ``air_pressure`` and ``longwave_down`` are used.
+    exchange : float
+        Air density times wind speed times transfer coefficient, kg m^-2 s^-1.
+    step : float
+        Time step, s.
+    settings : _Settings
+        The settings.
+
+    Returns
+    -------
+    tuple
+        Enthalpy at the end of the step; the surface fluxes ``longwave``,
+        ``sensible`` and ``latent``, W m^-2, with the ``latent_heat`` used,
+        J kg^-1; and the iterations taken, negative if they did not converge.
+    """
+    pressure = forcing["air_pressure"]
+    # Mass over whose melting the latent heat changes: the surface layer, or
+    # twice what can evaporate from a melting surface in the step if that is
+    # more. A few grams of snow would otherwise gain more from the drop in
+    # latent heat as they melt than the melting costs, and the balance
+    # would have several solutions or none.
+    vapour = step * exchange * abs(forcing["humidity"] - float(webgm.saturation_specific_humidity(_T_FREEZE, pressure)))
+    window = max(float(mass[0]), 2.0 * vapour)
+
+    def evaluate(trial: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, float]]:
+        """
+        Residual of the energy balance for a trial enthalpy.
+
+        Parameters
+        ----------
+        trial : numpy.ndarray
+            Enthalpy of each layer, J m^-2.
+
+        Returns
+        -------
+        tuple
+            The residual, J m^-2; temperature, K; its slope; and the surface fluxes.
+        """
+        _, _, temperature, slope = _phases(trial, mass)
+        # Keep a wild trial step finite; the line search turns it down.
+        surface = float(np.clip(temperature[0], 100.0, 400.0))
+        # The latent heat goes from that of sublimation to that of
+        # vaporization as the surface layer melts, continuously in enthalpy;
+        # see the module docstring.
+        melted = float(np.clip((trial[0] + mass[0] * _L_FUSION) / (window * _L_FUSION), 0.0, 1.0))
+        latent_heat = _L_SUBLIMATION - (_L_SUBLIMATION - _L_VAPORIZATION) * melted
+        latent_heat_slope = -(_L_SUBLIMATION - _L_VAPORIZATION) / (window * _L_FUSION) if 0.0 < melted < 1.0 else 0.0
+        saturation = float(webgm.saturation_specific_humidity(surface, pressure))
+        fluxes = {
+            "longwave": _EMISSIVITY * (forcing["longwave_down"] - _SIGMA * surface**4),
+            "sensible": exchange * _CP_AIR * (forcing["air_temperature"] - surface),
+            "latent": exchange * latent_heat * (forcing["humidity"] - saturation),
+            "latent_heat": latent_heat,
+            "latent_slope": exchange * latent_heat_slope * (forcing["humidity"] - saturation),
+        }
+        flux = absorbed.copy()
+        flux[0] += fluxes["longwave"] + fluxes["sensible"] + fluxes["latent"]
+        conducted = conductance * (temperature[:-1] - temperature[1:])
+        flux[:-1] -= conducted
+        flux[1:] += conducted
+        return trial - enthalpy - step * flux, temperature, slope, fluxes
+
+    layers = len(enthalpy)
+    current = enthalpy.copy()
+    residual, temperature, slope, fluxes = evaluate(current)
+    for iteration in range(settings.maximum_iterations + 1):
+        worst = float(np.max(np.abs(residual)))
+        if worst < settings.enthalpy_tolerance:
+            return current, fluxes, iteration
+        if iteration == settings.maximum_iterations:
+            break
+        surface = float(temperature[0])
+        humidity_slope = (
+            float(webgm.saturation_specific_humidity(surface + 0.01, pressure))
+            - float(webgm.saturation_specific_humidity(surface - 0.01, pressure))
+        ) / 0.02
+        flux_slope = np.zeros(layers)
+        flux_slope[0] = -(
+            4.0 * _EMISSIVITY * _SIGMA * surface**3
+            + exchange * _CP_AIR
+            + exchange * fluxes["latent_heat"] * humidity_slope
+        )
+        flux_slope[:-1] -= conductance
+        flux_slope[1:] -= conductance
+        banded = np.zeros((3, layers))
+        banded[1] = 1.0 - step * flux_slope * slope
+        banded[1, 0] -= step * fluxes["latent_slope"]
+        banded[0, 1:] = -step * conductance * slope[1:]
+        banded[2, :-1] = -step * conductance * slope[:-1]
+        change = solve_banded((1, 1), banded, -residual)
+        # Temperature has a kink in enthalpy where a layer starts to melt, and
+        # for a thin layer the slope changes a thousandfold across it, so a
+        # full Newton step taken from one side can overshoot far on the other.
+        scale = 1.0
+        for _ in range(30):
+            trial = evaluate(current + scale * change)
+            if float(np.max(np.abs(trial[0]))) < worst:
+                break
+            scale *= 0.5
+        current = current + scale * change
+        residual, temperature, slope, fluxes = trial
+    return current, fluxes, -settings.maximum_iterations
+
+
+def step_column(column: Column, forcing: dict[str, float], step: float, settings: _Settings) -> dict[str, float]:
+    """
+    Advance a column by one time step, in place.
+
+    Must be called inside :func:`pism_terra.glacier.webgm.si_values`; every
+    number is in SI base units.
+
+    Parameters
+    ----------
+    column : Column
+        The column, changed in place.
+    forcing : dict
+        The step's forcing: ``air_temperature``, ``air_pressure``,
+        ``wind_speed``, ``humidity`` (specific), ``air_density``,
+        ``shortwave_down``, ``longwave_down``, ``snowfall``, ``rainfall``,
+        ``wet_bulb``, ``fresh_density``, and the albedo corrections
+        ``cloud_correction`` and ``sun_correction``.
+    step : float
+        Time step, s.
+    settings : _Settings
+        The settings.
+
+    Returns
+    -------
+    dict
+        The step's diagnostics, keyed as :data:`OUTPUT_UNITS`, rates as
+        means over the step.
+    """
+    enthalpy_start = float(column.enthalpy.sum())
+    mass_start = float(column.mass.sum())
+    had_snow = column.snow_layers > 0
+
+    # Precipitation joins the surface layer or starts a new one (eqs. 13, B10).
+    snow = forcing["snowfall"] * step
+    rain = forcing["rainfall"] * step
+    snow_enthalpy = snow * (_C_ICE * (min(forcing["wet_bulb"], _T_FREEZE) - _T_FREEZE) - _L_FUSION)
+    rain_enthalpy = rain * _C_WATER * (max(forcing["wet_bulb"], _T_FREEZE) - _T_FREEZE)
+    snow_depth = snow / forcing["fresh_density"] if snow > 0.0 else 0.0
+    # Ice in each layer before the rain is mixed in, to tell afterwards what froze and what melted.
+    ice_before = _phases(column.enthalpy, column.mass)[0]
+    if snow > 0.0:
+        thick = column.snow_layers > 0 and column.thickness[0] > settings.new_layer_thickness
+        if column.snow_layers == 0 or (thick and snow >= settings.minimum_layer_mass):
+            column.enthalpy = np.concatenate([[snow_enthalpy], column.enthalpy])
+            column.mass = np.concatenate([[snow], column.mass])
+            column.thickness = np.concatenate([[snow_depth], column.thickness])
+            column.snow_layers += 1
+            ice_before = np.concatenate([[snow], ice_before])
+        else:
+            column.enthalpy[0] += snow_enthalpy
+            column.mass[0] += snow
+            column.thickness[0] += snow_depth
+            ice_before[0] += snow
+    if rain > 0.0:
+        column.enthalpy[0] += rain_enthalpy
+        column.mass[0] += rain
+
+    snow_layers = column.snow_layers
+    is_snow = np.arange(len(column.mass)) < snow_layers
+    ice, liquid, temperature, _ = _phases(column.enthalpy, column.mass)
+
+    # Snow compacts under metamorphism and its own weight (eqs. A1-A5).
+    if snow_layers:
+        top = slice(0, snow_layers)
+        load = _GRAVITY * (np.cumsum(column.mass[top]) - 0.5 * column.mass[top])
+        rate = webgm.compaction_metamorphism(
+            temperature[top], ice[top] / column.thickness[top], liquid[top] / column.thickness[top]
+        ) + webgm.compaction_overburden(temperature[top], column.mass[top] / column.thickness[top], load)
+        solid = ice[top] / _RHO_ICE + liquid[top] / _RHO_WATER
+        column.thickness[top] = np.maximum(column.thickness[top] * np.exp(rate * step), solid)
+
+    # Albedo (section 3.1).
+    melting = bool(liquid[0] > 0.0 or temperature[0] >= _T_FREEZE)
+    if snow > 0.0:
+        if not column.in_event:
+            column.in_event = True
+            column.event_albedo = column.albedo if had_snow else settings.ice_albedo
+            column.event_mass = 0.0
+            column.event_depth = 0.0
+        column.event_mass += snow
+        column.event_depth += snow_depth
+        column.dry_time = 0.0
+        grain = webgm.snow_grain_diameter(forcing["fresh_density"])
+        new = webgm.new_snow_albedo(
+            webgm.fresh_snow_albedo(grain),
+            webgm.fresh_snow_optical_depth(grain, column.event_mass),
+            column.event_albedo,
+        )
+        covered = webgm.sleet_albedo(new, column.event_albedo, snow / (snow + rain))
+        cover = webgm.snow_cover_fraction(column.event_depth)
+        column.albedo = float(webgm.snowfall_basic_albedo(covered, column.event_albedo, cover))
+    else:
+        column.dry_time += step
+        if column.dry_time > settings.event_gap:
+            column.in_event = False
+        if snow_layers:
+            column.albedo = float(webgm.aged_albedo(column.albedo, step, melting, settings.minimum_albedo))
+    if not snow_layers:
+        column.albedo = settings.ice_albedo
+        column.in_event = False
+    albedo = float(webgm.surface_albedo(column.albedo, forcing["cloud_correction"], forcing["sun_correction"]))
+
+    # Turbulent exchange, with the surface temperature of the start of the step (section 3.3).
+    coefficient = float(
+        webgm.heat_transfer_coefficient(
+            forcing["wind_speed"],
+            forcing["air_temperature"],
+            temperature[0],
+            forcing["air_pressure"],
+            settings.wind_height,
+            settings.temperature_height,
+            settings.roughness_length,
+            settings.transfer_iterations,
+        )
+    )
+    exchange = forcing["air_density"] * max(forcing["wind_speed"], webgm.MIN_WIND_SPEED) * coefficient
+
+    # Shortwave radiation each layer absorbs (eqs. 7-8).
+    dry_density = np.where(is_snow, ice / column.thickness, _RHO_ICE)
+    grains = np.where(
+        is_snow & (dry_density > 0.0), webgm.snow_grain_diameter(np.maximum(dry_density, 1e-6)), _ICE_GRAIN
+    )
+    transmission = np.asarray(webgm.shortwave_transmission(column.mass, grains), dtype="float64").copy()
+    transmission[0] *= np.exp(-0.8)
+    shortwave_net = (1.0 - albedo) * forcing["shortwave_down"]
+    passing = shortwave_net * np.cumprod(transmission)
+    absorbed = -np.diff(np.concatenate([[shortwave_net], passing]))
+
+    # Heat conduction between neighbours (eq. 12, A14-A16).
+    conductivity = np.where(
+        is_snow,
+        webgm.snow_thermal_conductivity(column.mass / column.thickness, temperature, forcing["air_pressure"]),
+        _K_ICE,
+    )
+    conductance = (
+        2.0
+        * conductivity[:-1]
+        * conductivity[1:]
+        / (conductivity[:-1] * column.thickness[1:] + conductivity[1:] * column.thickness[:-1])
+    )
+
+    column.enthalpy, fluxes, iterations = _solve_energy(
+        column.enthalpy, column.mass, absorbed, conductance, forcing, exchange, step, settings
+    )
+
+    # Melt and refreezing, and the thinning of snow that melts (eq. A6).
+    ice_after, liquid_after, _, _ = _phases(column.enthalpy, column.mass)
+    melt = float(np.sum(np.maximum(ice_before - ice_after, 0.0)))
+    refreeze = float(np.sum(np.maximum(ice_after - ice_before, 0.0)))
+    if snow_layers:
+        top = slice(0, snow_layers)
+        thinning = (ice_after[top] < ice[top]) & (ice[top] / column.thickness[top] < 250.0)
+        ratio = np.where(thinning, ice_after[top] / np.maximum(ice[top], _EMPTY), 1.0)
+        # Never thinner than the ice and water in it: a layer that melts through keeps its water's depth.
+        solid = ice_after[top] / _RHO_ICE + liquid_after[top] / _RHO_WATER
+        column.thickness[top] = np.maximum(column.thickness[top] * ratio, solid)
+
+    # Sublimation and deposition (eq. 2). The mass carries off the enthalpy
+    # the latent heat flux has not already taken; see the module docstring.
+    sublimed = -fluxes["latent"] / fluxes["latent_heat"] * step
+    sublimed = min(sublimed, 0.9 * float(column.mass[0]))
+    column.mass[0] -= sublimed
+    sublimation_enthalpy = sublimed * (fluxes["latent_heat"] - _L_VAPORIZATION)
+    column.enthalpy[0] += sublimation_enthalpy
+
+    # Liquid water: infiltration and runoff, from the top down (eqs. A10-A13).
+    runoff = 0.0
+    heat_lost = 0.0
+    layers = len(column.mass)
+    for index in range(layers):
+        if column.enthalpy[index] > 0.0:
+            if index + 1 < layers:
+                column.enthalpy[index + 1] += column.enthalpy[index]
+            else:
+                heat_lost += float(column.enthalpy[index])
+            column.enthalpy[index] = 0.0
+        if column.mass[index] <= 0.0:
+            continue
+        layer_ice, layer_liquid, _, _ = _phases(column.enthalpy[index], column.mass[index])
+        if index >= snow_layers:
+            # Ice holds no liquid water.
+            runoff += float(layer_liquid)
+            column.mass[index] -= layer_liquid
+            continue
+        bulk = layer_ice / column.thickness[index]
+        excess = float(layer_liquid - webgm.holding_capacity(bulk) * layer_ice)
+        if excess <= 0.0:
+            continue
+        infiltration = 0.0
+        if index + 1 < snow_layers:
+            below_ice, below_liquid, _, _ = _phases(column.enthalpy[index + 1], column.mass[index + 1])
+            capacity = webgm.holding_capacity(below_ice / column.thickness[index + 1]) * below_ice
+            grain = webgm.snow_grain_diameter(bulk) if bulk > 0.0 else _ICE_GRAIN
+            potential = float(webgm.potential_infiltration(grain, bulk)) * _RHO_WATER * step
+            infiltration = max(min(excess, float(capacity - below_liquid), potential), 0.0)
+            column.mass[index + 1] += infiltration
+        column.mass[index] -= excess
+        runoff += excess - infiltration
+
+    # Tidy up: snow layers, snow thickness, and the ice back on its layers.
+    _tidy_snow(column, settings)
+    snow_layers = column.snow_layers
+    top = slice(0, snow_layers)
+    if snow_layers:
+        layer_ice, layer_liquid, _, _ = _phases(column.enthalpy[top], column.mass[top])
+        solid = layer_ice / _RHO_ICE + layer_liquid / _RHO_WATER
+        column.thickness[top] = np.maximum(column.thickness[top], solid)
+    ice_enthalpy, ice_mass, supply, supply_enthalpy = _regrid_ice(
+        column.enthalpy[snow_layers:], column.mass[snow_layers:], settings.ice_thickness
+    )
+    column.enthalpy = np.concatenate([column.enthalpy[top], ice_enthalpy])
+    column.mass = np.concatenate([column.mass[top], ice_mass])
+    column.thickness = np.concatenate([column.thickness[top], settings.ice_thickness])
+    column.surface_temperature = float(_phases(column.enthalpy[:1], column.mass[:1])[2][0])
+
+    absorbed_total = shortwave_net - float(passing[-1])
+    surface_flux = fluxes["longwave"] + fluxes["sensible"] + fluxes["latent"]
+    energy_in = (
+        step * (absorbed_total + surface_flux)
+        + snow_enthalpy
+        + rain_enthalpy
+        + sublimation_enthalpy
+        + supply_enthalpy
+        - heat_lost
+    )
+    mass_in = snow + rain - sublimed - runoff + supply
+    return {
+        "surface_temperature": column.surface_temperature,
+        "albedo": albedo,
+        "snow_depth": float(column.thickness[top].sum()),
+        "snow_mass": float(column.mass[top].sum()),
+        "shortwave_net": absorbed_total,
+        "longwave_net": fluxes["longwave"],
+        "sensible_heat_flux": fluxes["sensible"],
+        "latent_heat_flux": fluxes["latent"],
+        "precipitation_heat_flux": (snow_enthalpy + rain_enthalpy) / step,
+        "snowfall": snow / step,
+        "rainfall": rain / step,
+        "sublimation": sublimed / step,
+        "melt": melt / step,
+        "refreeze": refreeze / step,
+        "runoff": runoff / step,
+        "surface_mass_balance": (snow + rain - sublimed - runoff) / step,
+        "ice_supply": supply / step,
+        "energy_residual": float(column.enthalpy.sum()) - enthalpy_start - energy_in,
+        "mass_residual": float(column.mass.sum()) - mass_start - mass_in,
+        "iterations": float(iterations),
+    }
+
+
+def _daily_mean(series: xr.DataArray, units: str) -> xr.DataArray:
+    """
+    Replace each value of a series by the mean of its day.
+
+    Parameters
+    ----------
+    series : xarray.DataArray
+        A quantified series along ``time``.
+    units : str
+        Units to take the mean in.
+
+    Returns
+    -------
+    xarray.DataArray
+        The quantified daily means, at every time of the series.
+    """
+    values = pd.Series(series.pint.to(units).pint.dequantify().values, index=pd.DatetimeIndex(series["time"].values))
+    means = values.groupby(values.index.normalize()).transform("mean")
+    return xr.DataArray(means.values, dims="time", coords={"time": series["time"].values}).pint.quantify(units)
+
+
+def prepare_forcing(
+    forcing: xr.Dataset, latitude: pint.Quantity, longitude: pint.Quantity, elevation: pint.Quantity
+) -> tuple[dict[str, np.ndarray], float]:
+    """
+    Check a forcing and work out everything that depends on it alone.
+
+    The precipitation type and what follows from it, the humidity and
+    density of the air, and the cloud and solar-elevation corrections of
+    the albedo do not depend on the state of the glacier, so they are
+    computed here for the whole series at once, with units, before the
+    time loop.
+
+    Parameters
+    ----------
+    forcing : xarray.Dataset
+        The variables of :data:`pism_terra.glacier.webgm_forcing.FORCING_UNITS`
+        along a uniform ``time`` axis (the start of each step, UTC), either
+        quantified or with ``units`` attributes.
+    latitude, longitude : pint.Quantity
+        Position of the site, for the sun.
+    elevation : pint.Quantity
+        Surface elevation of the site, for the precipitation type and the
+        clear-sky radiation.
+
+    Returns
+    -------
+    tuple
+        The per-step series the time loop reads, in SI base units, and the
+        time step in seconds.
+
+    Raises
+    ------
+    ValueError
+        If a variable is missing or the time axis is not uniform.
+    """
+    missing = [name for name in FORCING_UNITS if name not in forcing]
+    if missing:
+        raise ValueError(f"the forcing lacks {missing}")
+    index = pd.DatetimeIndex(forcing["time"].values)
+    # Not index.asi8: its unit follows the index's resolution, which is not always nanoseconds.
+    steps = np.asarray((index[1:] - index[:-1]).total_seconds())
+    if len(steps) == 0 or not np.allclose(steps, steps[0]):
+        raise ValueError("the forcing needs at least two times, evenly spaced")
+    step = float(steps[0])
+    if step > 3 * 3600:
+        logger.warning("time step of %.0f s: the paper finds the model unreliable beyond 3 hours", step)
+
+    quantified = forcing[list(FORCING_UNITS)].pint.quantify()
+    fields = {name: quantified[name].pint.to(units) for name, units in FORCING_UNITS.items()}
+    air_temperature = fields["air_temperature"]
+    relative_humidity = fields["relative_humidity"]
+    pressure = fields["air_pressure"]
+
+    wet_bulb = webgm.wet_bulb_temperature(air_temperature, relative_humidity, pressure)
+    snowfall, rainfall = webgm.partition_precipitation(
+        fields["precipitation"],
+        _daily_mean(wet_bulb, "K"),
+        _daily_mean(relative_humidity, "dimensionless"),
+        elevation,
+    )
+    middle = index + pd.Timedelta(seconds=step / 2)
+    sun = solar_elevation(middle, latitude, longitude).assign_coords(time=index)
+    cloud = webgm.cloud_fraction(fields["shortwave_down"], clear_sky_shortwave(index, sun, elevation))
+    derived = {
+        "air_temperature": air_temperature,
+        "air_pressure": pressure,
+        "wind_speed": fields["wind_speed"],
+        "shortwave_down": fields["shortwave_down"],
+        "longwave_down": fields["longwave_down"],
+        "humidity": webgm.specific_humidity(air_temperature, relative_humidity, pressure),
+        "air_density": webgm.air_density(pressure, air_temperature),
+        "snowfall": snowfall,
+        "rainfall": rainfall,
+        "wet_bulb": wet_bulb,
+        "fresh_density": webgm.fresh_snow_density(wet_bulb),
+        "cloud_correction": webgm.cloud_albedo_correction(cloud),
+        "sun_correction": webgm.solar_elevation_albedo_correction(sun),
+    }
+    # The forcing was converted to FORCING_UNITS above and the parameterizations
+    # return SI base units, so the magnitudes are already what the loop expects.
+    series = {name: np.asarray(values.pint.dequantify().values, dtype="float64") for name, values in derived.items()}
+    for name, values in series.items():
+        if not np.all(np.isfinite(values)):
+            raise ValueError(f"the forcing gives non-finite {name}")
+    return series, step
+
+
+def run(
+    forcing: xr.Dataset,
+    latitude: pint.Quantity,
+    longitude: pint.Quantity,
+    elevation: pint.Quantity,
+    parameters: Parameters | None = None,
+    column: Column | None = None,
+) -> xr.Dataset:
+    """
+    Run the column model through a forcing series.
+
+    Parameters
+    ----------
+    forcing : xarray.Dataset
+        The variables of :data:`pism_terra.glacier.webgm_forcing.FORCING_UNITS`
+        along a uniform ``time`` axis (the start of each step, UTC), either
+        quantified or with ``units`` attributes. Three hours is the longest
+        step the paper finds reliable.
+    latitude, longitude : pint.Quantity
+        Position of the site.
+    elevation : pint.Quantity
+        Surface elevation of the site.
+    parameters : Parameters or None, optional
+        The settings; the defaults when None.
+    column : Column or None, optional
+        A column to continue from; it is changed in place. When None, one
+        is set up from the parameters.
+
+    Returns
+    -------
+    xarray.Dataset
+        The variables of :data:`OUTPUT_UNITS` along ``time``, with
+        ``units`` attributes (``ds.pint.quantify()`` restores the units).
+        Fluxes and rates are means over the step that starts at each time;
+        states are at its end.
+    """
+    parameters = Parameters() if parameters is None else parameters
+    settings = _Settings.from_parameters(parameters)
+    series, step = prepare_forcing(forcing, latitude, longitude, elevation)
+    if column is None:
+        start = parameters.initial_temperature
+        if start is None:
+            start = ureg.Quantity(min(float(series["air_temperature"].mean()), _T_FREEZE), "K")
+        column = initialize(parameters, start)
+
+    steps = len(series["air_temperature"])
+    output = {name: np.empty(steps) for name in OUTPUT_UNITS}
+    with webgm.si_values():
+        for index in range(steps):
+            current = {name: float(values[index]) for name, values in series.items()}
+            for name, value in step_column(column, current, step, settings).items():
+                output[name][index] = value
+
+    failed = int(np.sum(output["iterations"] < 0))
+    if failed:
+        logger.warning("the energy solve did not converge in %d of %d steps", failed, steps)
+    result = xr.Dataset(
+        {
+            name: ("time", values, {"units": OUTPUT_UNITS[name], "long_name": _LONG_NAMES[name]})
+            for name, values in output.items()
+        },
+        coords={"time": forcing["time"].values},
+    )
+    result.attrs.update(
+        {
+            "title": "WEB-GM column model",
+            "references": "Ding et al. (2017), doi:10.1002/2016WR018865",
+            "latitude": float(latitude.to("degree").magnitude),
+            "longitude": float(longitude.to("degree").magnitude),
+            "elevation_m": float(elevation.to("m").magnitude),
+            "time_step_s": step,
+            "steps_not_converged": failed,
+        }
+    )
+    return result

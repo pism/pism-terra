@@ -1,0 +1,784 @@
+# Copyright (C) 2026 Andy Aschwanden
+#
+# This file is part of pism-terra.
+#
+# PISM-TERRA is free software; you can redistribute it and/or modify it under the
+# terms of the GNU General Public License as published by the Free Software
+# Foundation; either version 3 of the License, or (at your option) any later
+# version.
+#
+# PISM-TERRA is distributed in the hope that it will be useful, but WITHOUT ANY
+# WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+# FOR A PARTICULAR PURPOSE.  See the GNU General Public License for more
+# details.
+#
+# You should have received a copy of the GNU General Public License
+# along with PISM; if not, write to the Free Software
+
+# pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-locals
+
+"""
+Forcing for the WEB-GM column model.
+
+WEB-GM is driven by seven series at a step of three hours or less: air
+temperature, relative humidity, air pressure, wind speed, precipitation and
+downward shortwave and longwave radiation (:data:`FORCING_UNITS`). This
+module supplies what the model needs around them:
+
+- the position of the sun and the clear-sky shortwave radiation, which the
+  albedo scheme needs for its solar-elevation and cloud corrections;
+- :func:`carra2_point`, which reads one cell of a monthly CARRA2 file;
+- :func:`carra2_bias`, the correction PISM's ``carra2_bias`` atmosphere
+  model adds to CARRA2's 2 m air temperature;
+- :func:`synthetic_forcing`, which turns that monthly series into a
+  complete sub-daily forcing;
+- :func:`read_usgs_station` and :func:`station_forcing`, which build the
+  forcing from the hourly records of a USGS glacier-adjacent weather
+  station (https://doi.org/10.5066/P9EUXIPE). No station measures all
+  seven series; what is missing is estimated and marked as such.
+
+**The synthetic forcing is a placeholder.** The monthly CARRA2 files hold
+air temperature and precipitation only. Everything else -- humidity, wind,
+pressure, both radiation streams, and all variability within a month -- is
+made up from simple rules so the model can be run and tested before the
+real fields are downloaded. Every variable it makes up carries
+``source = "synthetic"``; none of it should be read as a result.
+
+The clear-sky radiation is the FAO-56 form, top-of-atmosphere radiation
+times ``0.75 + 2e-5 z``. The paper uses the scheme of Yang et al. (2006),
+which is not reproduced here.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pint
+import pint_xarray  # noqa: F401  # pylint: disable=unused-import
+import xarray as xr
+from pyproj import CRS, Transformer
+
+from pism_terra.glacier import webgm
+from pism_terra.glacier.webgm import ureg
+
+#: The variables the model is forced with, and the units they are converted to.
+FORCING_UNITS = {
+    "air_temperature": "K",
+    "relative_humidity": "dimensionless",
+    "air_pressure": "Pa",
+    "wind_speed": "m s^-1",
+    "precipitation": "kg m^-2 s^-1",
+    "shortwave_down": "W m^-2",
+    "longwave_down": "W m^-2",
+}
+
+#: Solar constant, W m^-2.
+SOLAR_CONSTANT = 1361.0
+
+
+def _time_index(time: xr.DataArray | pd.DatetimeIndex) -> pd.DatetimeIndex:
+    """
+    Read times as a pandas index.
+
+    Parameters
+    ----------
+    time : xarray.DataArray or pandas.DatetimeIndex
+        Times, UTC.
+
+    Returns
+    -------
+    pandas.DatetimeIndex
+        The same times.
+    """
+    return pd.DatetimeIndex(time.values if isinstance(time, xr.DataArray) else time)
+
+
+def _time_array(values: np.ndarray, index: pd.DatetimeIndex, units: str) -> xr.DataArray:
+    """
+    Wrap a series as a quantified DataArray along ``time``.
+
+    Parameters
+    ----------
+    values : numpy.ndarray
+        One value per time.
+    index : pandas.DatetimeIndex
+        The times.
+    units : str
+        Units of the values.
+
+    Returns
+    -------
+    xarray.DataArray
+        The quantified series.
+    """
+    return xr.DataArray(values, dims="time", coords={"time": index}).pint.quantify(units)
+
+
+def _orbit(index: pd.DatetimeIndex) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Solar declination, equation of time and Earth-Sun distance factor (Spencer, 1971).
+
+    Parameters
+    ----------
+    index : pandas.DatetimeIndex
+        Times, UTC.
+
+    Returns
+    -------
+    tuple of numpy.ndarray
+        Declination in radians, equation of time in hours, and the factor
+        by which the solar constant varies over the year.
+    """
+    hours = index.hour + index.minute / 60.0 + index.second / 3600.0
+    angle = 2.0 * np.pi * (index.day_of_year - 1 + hours / 24.0) / 365.0
+    declination = (
+        0.006918
+        - 0.399912 * np.cos(angle)
+        + 0.070257 * np.sin(angle)
+        - 0.006758 * np.cos(2 * angle)
+        + 0.000907 * np.sin(2 * angle)
+        - 0.002697 * np.cos(3 * angle)
+        + 0.00148 * np.sin(3 * angle)
+    )
+    equation_of_time = (
+        229.18
+        * (
+            0.000075
+            + 0.001868 * np.cos(angle)
+            - 0.032077 * np.sin(angle)
+            - 0.014615 * np.cos(2 * angle)
+            - 0.040849 * np.sin(2 * angle)
+        )
+        / 60.0
+    )
+    distance = (
+        1.00011
+        + 0.034221 * np.cos(angle)
+        + 0.00128 * np.sin(angle)
+        + 0.000719 * np.cos(2 * angle)
+        + 0.000077 * np.sin(2 * angle)
+    )
+    return np.asarray(declination), np.asarray(equation_of_time), np.asarray(distance)
+
+
+def solar_elevation(
+    time: xr.DataArray | pd.DatetimeIndex, latitude: pint.Quantity, longitude: pint.Quantity
+) -> xr.DataArray:
+    """
+    Elevation of the sun above the horizon.
+
+    Parameters
+    ----------
+    time : xarray.DataArray or pandas.DatetimeIndex
+        Times, UTC.
+    latitude : pint.Quantity
+        Latitude, positive north.
+    longitude : pint.Quantity
+        Longitude, positive east.
+
+    Returns
+    -------
+    xarray.DataArray
+        Elevation along ``time``, degrees; negative below the horizon.
+    """
+    index = _time_index(time)
+    phi = latitude.to("radian").magnitude
+    declination, equation_of_time, _ = _orbit(index)
+    hours = index.hour + index.minute / 60.0 + index.second / 3600.0
+    solar_time = np.asarray(hours) + longitude.to("degree").magnitude / 15.0 + equation_of_time
+    hour_angle = np.deg2rad(15.0 * (solar_time - 12.0))
+    sine = np.sin(phi) * np.sin(declination) + np.cos(phi) * np.cos(declination) * np.cos(hour_angle)
+    return _time_array(np.rad2deg(np.arcsin(np.clip(sine, -1.0, 1.0))), index, "degree")
+
+
+def top_of_atmosphere_shortwave(time: xr.DataArray | pd.DatetimeIndex, elevation_angle: xr.DataArray) -> xr.DataArray:
+    """
+    Shortwave radiation on a horizontal surface at the top of the atmosphere.
+
+    Parameters
+    ----------
+    time : xarray.DataArray or pandas.DatetimeIndex
+        Times, UTC.
+    elevation_angle : xarray.DataArray
+        :func:`solar_elevation` at those times.
+
+    Returns
+    -------
+    xarray.DataArray
+        Radiation along ``time``, W m^-2; zero with the sun below the horizon.
+    """
+    index = _time_index(time)
+    _, _, distance = _orbit(index)
+    sine = np.sin(elevation_angle.pint.to("radian").pint.dequantify().values)
+    return _time_array(SOLAR_CONSTANT * distance * np.maximum(sine, 0.0), index, "W m^-2")
+
+
+def clear_sky_shortwave(
+    time: xr.DataArray | pd.DatetimeIndex, elevation_angle: xr.DataArray, elevation: pint.Quantity
+) -> xr.DataArray:
+    """
+    Downward shortwave radiation at the surface under a clear sky.
+
+    The FAO-56 form: the radiation at the top of the atmosphere times
+    ``0.75 + 2e-5 z``, with ``z`` the surface elevation in metres.
+
+    Parameters
+    ----------
+    time : xarray.DataArray or pandas.DatetimeIndex
+        Times, UTC.
+    elevation_angle : xarray.DataArray
+        :func:`solar_elevation` at those times.
+    elevation : pint.Quantity
+        Surface elevation.
+
+    Returns
+    -------
+    xarray.DataArray
+        Radiation along ``time``, W m^-2.
+    """
+    transmissivity = 0.75 + 2e-5 * elevation.to("m").magnitude
+    return top_of_atmosphere_shortwave(time, elevation_angle) * transmissivity
+
+
+def longwave_down_estimate(
+    air_temperature: xr.DataArray, relative_humidity: xr.DataArray, cloud_cover: xr.DataArray
+) -> xr.DataArray:
+    """
+    Downward longwave radiation from screen-level air and cloud cover.
+
+    Brutsaert's (1975) clear-sky emissivity, ``1.24 (e / T)^(1/7)`` with
+    the vapour pressure in hPa, blended toward 0.976 under cloud with the
+    square of the cloud cover (Konzelmann et al., 1994, in spirit).
+
+    Parameters
+    ----------
+    air_temperature : xarray.DataArray
+        Air temperature.
+    relative_humidity : xarray.DataArray
+        Relative humidity.
+    cloud_cover : xarray.DataArray
+        Cloud cover, 0 to 1.
+
+    Returns
+    -------
+    xarray.DataArray
+        Longwave radiation, W m^-2.
+    """
+    kelvin = air_temperature.pint.to("K").pint.dequantify()
+    vapor = (
+        relative_humidity.pint.to("dimensionless").pint.dequantify()
+        * webgm.saturation_vapor_pressure(air_temperature, "water").pint.to("hPa").pint.dequantify()
+    )
+    cloud = cloud_cover.pint.to("dimensionless").pint.dequantify()
+    clear = 1.24 * (vapor / kelvin) ** (1.0 / 7.0)
+    emissivity = clear * (1.0 - cloud**2) + 0.976 * cloud**2
+    result = emissivity * webgm.STEFAN_BOLTZMANN.magnitude * kelvin**4
+    result.attrs = {}
+    return result.pint.quantify("W m^-2")
+
+
+@dataclass(frozen=True)
+class Carra2Bias:  # pylint: disable=too-many-instance-attributes
+    """
+    Coefficients of the correction to CARRA2's 2 m air temperature.
+
+    The same numbers as PISM's ``atmosphere.carra2_bias.*`` options, which
+    ``pism-carra2-bias-correction`` fits; see :func:`carra2_bias`. The
+    defaults are the best S4F calibration of December 2026.
+
+    Attributes
+    ----------
+    background : pint.Quantity
+        Bias far above the lowest terrain.
+    excess : pint.Quantity
+        Bias in excess of the background at sea level.
+    scale_height : pint.Quantity
+        Elevation over which the excess falls by a factor of e.
+    cos, sin : pint.Quantity
+        Coefficients of the annual cosine and sine at sea level.
+    cos_gradient, sin_gradient : pint.Quantity
+        Their change with elevation.
+    z_min, z_max : pint.Quantity
+        Outside this range of elevation the bias is evaluated at the nearer end.
+    """
+
+    background: pint.Quantity = ureg.Quantity(2.22, "delta_degC")
+    excess: pint.Quantity = ureg.Quantity(3.09, "delta_degC")
+    scale_height: pint.Quantity = ureg.Quantity(1250.0, "m")
+    cos: pint.Quantity = ureg.Quantity(-1.45, "delta_degC")
+    sin: pint.Quantity = ureg.Quantity(-0.57, "delta_degC")
+    cos_gradient: pint.Quantity = ureg.Quantity(0.53, "delta_degC / km")
+    sin_gradient: pint.Quantity = ureg.Quantity(0.12, "delta_degC / km")
+    z_min: pint.Quantity = ureg.Quantity(625.0, "m")
+    z_max: pint.Quantity = ureg.Quantity(5125.0, "m")
+
+
+def carra2_bias(
+    time: pd.DatetimeIndex, elevation: pint.Quantity, coefficients: Carra2Bias | None = None
+) -> xr.DataArray:
+    """
+    Evaluate the correction to CARRA2's 2 m air temperature.
+
+    As PISM's ``carra2_bias`` atmosphere model does, with ``z`` the surface
+    elevation held within ``[z_min, z_max]`` and ``t`` the fraction of the
+    calendar year::
+
+        b = background + excess exp(-z / scale_height)
+            + (cos + cos_gradient z) cos(2 pi t) + (sin + sin_gradient z) sin(2 pi t)
+
+    The bias is added to the 2 m temperature.
+
+    Parameters
+    ----------
+    time : pandas.DatetimeIndex
+        Times at which to evaluate the bias.
+    elevation : pint.Quantity
+        Surface elevation.
+    coefficients : Carra2Bias or None, optional
+        The coefficients; the defaults of :class:`Carra2Bias` when None.
+
+    Returns
+    -------
+    xarray.DataArray
+        The bias along ``time``, a temperature difference.
+    """
+    c = coefficients or Carra2Bias()
+    index = pd.DatetimeIndex(time)
+    z = float(np.clip(elevation.to("m").magnitude, c.z_min.to("m").magnitude, c.z_max.to("m").magnitude))
+    year_start = pd.DatetimeIndex(index.year.astype(str) + "-01-01")
+    year_seconds = np.where(index.is_leap_year, 366.0, 365.0) * 86400.0
+    phase = 2.0 * np.pi * np.asarray((index - year_start).total_seconds()) / year_seconds
+    unit = "delta_degC"
+    bias = (
+        c.background.to(unit).magnitude
+        + c.excess.to(unit).magnitude * np.exp(-z / c.scale_height.to("m").magnitude)
+        + (c.cos.to(unit).magnitude + c.cos_gradient.to("delta_degC / m").magnitude * z) * np.cos(phase)
+        + (c.sin.to(unit).magnitude + c.sin_gradient.to("delta_degC / m").magnitude * z) * np.sin(phase)
+    )
+    return xr.DataArray(bias, dims="time", coords={"time": index}, name="carra2_bias").pint.quantify(unit)
+
+
+def carra2_point(
+    path: Path | str, x: float | None = None, y: float | None = None
+) -> tuple[xr.Dataset, pint.Quantity, pint.Quantity, pint.Quantity]:
+    """
+    Read one cell of a monthly CARRA2 file made by the staging step.
+
+    Parameters
+    ----------
+    path : Path or str
+        A ``carra2_<rgi id>.nc`` file with ``air_temp``, ``precipitation``
+        and ``orography`` on CARRA2's projected grid.
+    x, y : float or None, optional
+        Projected coordinates of the point, metres; the nearest cell is
+        taken. The cell at the centre of the file when None.
+
+    Returns
+    -------
+    tuple
+        The cell's monthly series as a quantified dataset, and its
+        latitude, longitude and elevation.
+    """
+    with xr.open_dataset(path, decode_coords="all") as ds:
+        x = float(ds["x"].values[ds.sizes["x"] // 2]) if x is None else x
+        y = float(ds["y"].values[ds.sizes["y"] // 2]) if y is None else y
+        point = ds.sel(x=x, y=y, method="nearest").load()
+        crs = CRS.from_wkt(ds["spatial_ref"].attrs["crs_wkt"])
+    longitude, latitude = Transformer.from_crs(crs, "EPSG:4326", always_xy=True).transform(
+        float(point["x"]), float(point["y"])
+    )
+    elevation = ureg.Quantity(float(point["orography"]), point["orography"].attrs.get("units", "m"))
+    variables = [name for name in ("air_temp", "precipitation", "snowfall", "surface_albedo") if name in point]
+    monthly = point[variables].drop_vars([c for c in point.coords if c != "time"], errors="ignore")
+    for name in variables:
+        monthly[name].attrs = {"units": point[name].attrs["units"]}
+    return monthly.pint.quantify(), ureg.Quantity(latitude, "degree"), ureg.Quantity(longitude, "degree"), elevation
+
+
+def synthetic_forcing(
+    monthly: xr.Dataset,
+    latitude: pint.Quantity,
+    longitude: pint.Quantity,
+    elevation: pint.Quantity,
+    start: str,
+    end: str,
+    step: str = "1h",
+    seed: int = 0,
+    wet_days: int = 12,
+    wind_speed: pint.Quantity = ureg.Quantity(4.0, "m s^-1"),
+    diurnal_amplitude: pint.Quantity = ureg.Quantity(3.0, "delta_degC"),
+    daily_spread: pint.Quantity = ureg.Quantity(3.0, "delta_degC"),
+    source_elevation: pint.Quantity | None = None,
+    lapse_rate: pint.Quantity = ureg.Quantity(6.5, "delta_degC / km"),
+    bias: Carra2Bias | None = None,
+) -> xr.Dataset:
+    """
+    Make up a complete sub-daily forcing from monthly temperature and precipitation.
+
+    A placeholder for testing; see the module docstring. The rules:
+
+    - **Air temperature**: the monthly means interpolated in time, plus a
+      daily anomaly (a first-order autoregressive series, lag-one
+      correlation 0.7) and a diurnal cycle that peaks at 15:00 local solar
+      time. Neither changes the long-term mean. With ``source_elevation``
+      the monthly means are first moved from there to the site with a
+      constant lapse rate, and with ``bias`` :func:`carra2_bias` at the
+      site's elevation is added, as PISM's ``elevation_change`` and
+      ``carra2_bias`` atmosphere models do.
+    - **Precipitation**: each month's total falls on ``wet_days`` days
+      drawn at random, at an even rate, so the monthly total is kept.
+    - **Relative humidity**: 90 % on wet days, 70 % on dry days.
+    - **Cloud cover**: 0.9 on wet days, 0.4 on dry days.
+    - **Air pressure**: the barometric formula at the site's elevation,
+      with a constant scale height of 8 km.
+    - **Wind speed**: constant.
+    - **Shortwave down**: clear-sky radiation, at the middle of each step,
+      reduced by ``1 - 0.75 C^3.4`` (Kasten and Czeplak, 1980).
+    - **Longwave down**: :func:`longwave_down_estimate`.
+
+    Parameters
+    ----------
+    monthly : xarray.Dataset
+        Quantified monthly ``air_temp`` and ``precipitation`` along
+        ``time``, as :func:`carra2_point` returns.
+    latitude, longitude : pint.Quantity
+        Position of the site.
+    elevation : pint.Quantity
+        Surface elevation of the site.
+    start, end : str
+        First time and the time after the last step, e.g. ``"1990-01-01"``.
+    step : str, optional
+        Time step, as a pandas frequency; three hours at most.
+    seed : int, optional
+        Seed of the random numbers, so a forcing can be made again.
+    wet_days : int, optional
+        Days with precipitation per month.
+    wind_speed : pint.Quantity, optional
+        The constant wind speed.
+    diurnal_amplitude : pint.Quantity, optional
+        Half the daily temperature range.
+    daily_spread : pint.Quantity, optional
+        Standard deviation of the daily temperature anomaly.
+    source_elevation : pint.Quantity or None, optional
+        Elevation the monthly temperature refers to, e.g. that of the CARRA2
+        cell; the site's elevation when None.
+    lapse_rate : pint.Quantity, optional
+        Decrease of air temperature with elevation, used with ``source_elevation``.
+    bias : Carra2Bias or None, optional
+        Coefficients of the correction to CARRA2's 2 m temperature; none is
+        applied when None.
+
+    Returns
+    -------
+    xarray.Dataset
+        The variables of :data:`FORCING_UNITS`, quantified, along ``time``
+        (the start of each step, UTC), each marked ``source = "synthetic"``
+        or ``"CARRA2 monthly, disaggregated"``.
+
+    Raises
+    ------
+    ValueError
+        If the monthly series does not cover the requested period.
+    """
+    index = pd.date_range(start, end, freq=step, inclusive="left")
+    step_seconds = pd.Timedelta(step).total_seconds()
+    rng = np.random.default_rng(seed)
+
+    monthly_time = pd.DatetimeIndex(monthly["time"].values)
+    monthly_period = monthly_time.to_period("M")
+    wanted = index.to_period("M")
+    missing = wanted.unique().difference(monthly_period)
+    if len(missing):
+        raise ValueError(f"the monthly series lacks {missing[0]} .. {missing[-1]}")
+    month_of_step = monthly_period.get_indexer(wanted)
+
+    # Air temperature: interpolate between the middles of the months.
+    monthly_kelvin = monthly["air_temp"].pint.to("K").pint.dequantify().values
+    middle = monthly_period.start_time + (monthly_period.end_time - monthly_period.start_time) / 2
+    origin = pd.Timestamp("1970-01-01")
+    kelvin = np.interp((index - origin).total_seconds(), (middle - origin).total_seconds(), monthly_kelvin)
+    if source_elevation is not None:
+        kelvin = kelvin + (lapse_rate * (source_elevation - elevation)).to("delta_degC").magnitude
+    if bias is not None:
+        kelvin = kelvin + carra2_bias(index, elevation, bias).pint.dequantify().values
+    days = index.normalize()
+    unique_days, day_of_step = np.unique(days, return_inverse=True)
+    anomaly = np.zeros(len(unique_days))
+    noise = rng.standard_normal(len(unique_days)) * daily_spread.to("delta_degC").magnitude
+    for i in range(1, len(unique_days)):
+        anomaly[i] = 0.7 * anomaly[i - 1] + np.sqrt(1.0 - 0.7**2) * noise[i]
+    middle_hour = index.hour + index.minute / 60.0 + step_seconds / 7200.0
+    local_hour = np.asarray(middle_hour) + longitude.to("degree").magnitude / 15.0
+    diurnal = diurnal_amplitude.to("delta_degC").magnitude * np.cos(2.0 * np.pi * (local_hour - 15.0) / 24.0)
+    kelvin = kelvin + anomaly[day_of_step] + diurnal
+
+    # Precipitation: the month's total on a few wet days.
+    monthly_rate = monthly["precipitation"].pint.to("kg m^-2 s^-1").pint.dequantify().values
+    wet = np.zeros(len(unique_days), dtype=bool)
+    weight = np.zeros(len(unique_days))
+    day_period = pd.DatetimeIndex(unique_days).to_period("M")
+    for period in day_period.unique():
+        members = np.flatnonzero(day_period == period)
+        chosen = rng.choice(members, size=min(wet_days, len(members)), replace=False)
+        wet[chosen] = True
+        # Whole months keep their total; a month cut by start or end keeps its rate.
+        weight[chosen] = len(members) / len(chosen)
+    precipitation = monthly_rate[month_of_step] * weight[day_of_step]
+
+    wet_step = wet[day_of_step]
+    humidity = np.where(wet_step, 0.9, 0.7)
+    cloud = np.where(wet_step, 0.9, 0.4)
+    pressure = np.full(len(index), 101325.0 * np.exp(-elevation.to("m").magnitude / 8000.0))
+
+    air_temperature = _time_array(kelvin, index, "K")
+    relative_humidity = _time_array(humidity, index, "dimensionless")
+    cloud_cover = _time_array(cloud, index, "dimensionless")
+    sun = solar_elevation(index + pd.Timedelta(step) / 2, latitude, longitude).assign_coords(time=index)
+    shortwave = clear_sky_shortwave(index, sun, elevation) * (1.0 - 0.75 * cloud_cover**3.4)
+
+    forcing = xr.Dataset(
+        {
+            "air_temperature": air_temperature,
+            "relative_humidity": relative_humidity,
+            "air_pressure": _time_array(pressure, index, "Pa"),
+            "wind_speed": _time_array(np.full(len(index), wind_speed.to("m s^-1").magnitude), index, "m s^-1"),
+            "precipitation": _time_array(precipitation, index, "kg m^-2 s^-1"),
+            "shortwave_down": shortwave,
+            "longwave_down": longwave_down_estimate(air_temperature, relative_humidity, cloud_cover),
+        }
+    )
+    for name in forcing.data_vars:
+        disaggregated = name in ("air_temperature", "precipitation")
+        forcing[name].attrs["source"] = "CARRA2 monthly, disaggregated" if disaggregated else "synthetic"
+    forcing.attrs["seed"] = seed
+    return forcing
+
+
+#: Columns of the hourly level-2 files of the USGS weather-station release,
+#: the names they get here, and the factor that turns them into the units of
+#: :data:`STATION_UNITS`.
+USGS_COLUMNS = {
+    "site_temp_USGS": ("air_temperature", 1.0),
+    "RelHum": ("relative_humidity", 0.01),
+    "Barom": ("air_pressure", 1000.0),
+    "WindSpeed": ("wind_speed", 1.0),
+    "ShortwaveIn": ("shortwave_down", 1.0),
+    "LongwaveIn": ("longwave_down", 1.0),
+    "Precip_Weighing_Incremental": ("precipitation_weighing", 1.0),
+    "Precip_Stage_Incremental": ("precipitation_stage", 1.0),
+    "Precip_Disdrometer_Incremental": ("precipitation_disdrometer", 1.0),
+}
+
+#: Units of what :func:`read_usgs_station` returns; precipitation is the amount in the hour.
+STATION_UNITS = {
+    "air_temperature": "degC",
+    "relative_humidity": "dimensionless",
+    "air_pressure": "Pa",
+    "wind_speed": "m s^-1",
+    "shortwave_down": "W m^-2",
+    "longwave_down": "W m^-2",
+    "precipitation": "kg m^-2",
+}
+
+
+def read_usgs_station(directory: Path | str, utc_offset: float | None = None, hour_ending: bool = True) -> pd.DataFrame:
+    """
+    Read the hourly level-2 files of one USGS glacier-adjacent weather station.
+
+    Parameters
+    ----------
+    directory : Path or str
+        A station's ``LVL2`` directory, with its ``*_hourly_LVL2_<year>.csv`` files.
+    utc_offset : float or None, optional
+        Hours to add to ``local_time`` to get UTC, for a station whose files
+        have no ``UTC_time`` column (Wolverine 1420 m: 9, Alaska Standard
+        Time all year). With None the ``UTC_time`` column is used.
+    hour_ending : bool, optional
+        Take a time stamp as the end of the hour it stands for, and move it
+        to the start. The release does not say which it is; the shortwave
+        radiation at Wolverine 1420 m follows the sun best as hour-ending.
+
+    Returns
+    -------
+    pandas.DataFrame
+        The columns of :data:`USGS_COLUMNS` the station has, renamed and in
+        the units of :data:`STATION_UNITS`, on an hourly UTC index of the
+        start of each hour, without gaps; hours the files lack are NaN.
+
+    Raises
+    ------
+    FileNotFoundError
+        If the directory holds no hourly file.
+    ValueError
+        If the files have no ``UTC_time`` and no offset is given.
+    """
+    files = sorted(Path(directory).glob("*_hourly_LVL2_*.csv"))
+    if not files:
+        raise FileNotFoundError(f"no *_hourly_LVL2_*.csv in {directory}")
+    raw = pd.concat([pd.read_csv(file, low_memory=False) for file in files], ignore_index=True)
+    if utc_offset is not None:
+        time = pd.to_datetime(raw["local_time"], format="mixed") + pd.Timedelta(hours=utc_offset)
+    elif "UTC_time" in raw:
+        time = pd.to_datetime(raw["UTC_time"], format="mixed")
+    else:
+        raise ValueError(f"the files in {directory} have no UTC_time; give utc_offset")
+    if hour_ending:
+        time = time - pd.Timedelta(hours=1)
+    keep = time.notna().to_numpy()
+    station = pd.DataFrame(
+        {
+            name: raw[column].to_numpy()[keep] * factor
+            for column, (name, factor) in USGS_COLUMNS.items()
+            if column in raw
+        },
+        index=pd.DatetimeIndex(time[keep], name="time"),
+    )
+    station = station[~station.index.duplicated()].sort_index()
+    return station.reindex(pd.date_range(station.index[0], station.index[-1], freq="1h", name="time"))
+
+
+def station_forcing(
+    station: pd.DataFrame,
+    latitude: pint.Quantity,
+    longitude: pint.Quantity,
+    elevation: pint.Quantity,
+    start: str,
+    end: str,
+    precipitation: str = "precipitation_weighing",
+    shortwave: pd.Series | None = None,
+    maximum_gap: int = 24,
+) -> xr.Dataset:
+    """
+    Build the model's hourly forcing from a weather-station record.
+
+    Measured series are taken as they are; gaps of up to ``maximum_gap``
+    hours are filled by interpolating in time, and hours without a
+    precipitation record count as dry. What the station does not measure is
+    estimated:
+
+    - **Air pressure**: the barometric formula at the site's elevation,
+      with a scale height of 8 km.
+    - **Longwave down**: :func:`longwave_down_estimate`, with the cloud
+      cover of each day from the measured shortwave radiation: one minus the
+      ratio of the day's sum to that under a clear sky, counting hours with
+      the sun more than 5 degrees up. Days without such hours take the cloud
+      cover of the nearest day that has them.
+
+    Each variable carries ``source`` (``"measured"`` or ``"estimated"``)
+    and ``filled``, the number of hours filled in.
+
+    Parameters
+    ----------
+    station : pandas.DataFrame
+        An hourly record, as :func:`read_usgs_station` returns.
+    latitude, longitude : pint.Quantity
+        Position of the station.
+    elevation : pint.Quantity
+        Its elevation.
+    start, end : str
+        First hour and the hour after the last, UTC.
+    precipitation : str, optional
+        The column to take precipitation from. The release's gauges catch
+        snow differently and are not to be merged.
+    shortwave : pandas.Series or None, optional
+        Downward shortwave radiation from elsewhere, W m^-2 on an hourly UTC
+        index, e.g. from a second station nearby; ``station`` has to have
+        ``shortwave_down`` when None.
+    maximum_gap : int, optional
+        Longest gap, in hours, that is filled by interpolation.
+
+    Returns
+    -------
+    xarray.Dataset
+        The variables of :data:`FORCING_UNITS`, quantified, along ``time``.
+
+    Raises
+    ------
+    ValueError
+        If a variable is not there at all or has a gap longer than ``maximum_gap``.
+    """
+    index = pd.date_range(start, end, freq="1h", inclusive="left", name="time")
+    record = station.reindex(index)
+    if shortwave is not None:
+        record["shortwave_down"] = shortwave.reindex(index)
+    filled: dict[str, int] = {}
+
+    def series(name: str) -> np.ndarray:
+        """
+        One measured series over the period, its short gaps filled.
+
+        Parameters
+        ----------
+        name : str
+            The column.
+
+        Returns
+        -------
+        numpy.ndarray
+            The values.
+        """
+        if name not in record or record[name].notna().sum() == 0:
+            raise ValueError(f"the station has no {name} between {start} and {end}")
+        values = record[name]
+        missing = values.isna()
+        run = missing.groupby((~missing).cumsum()).sum()
+        if run.max() > maximum_gap:
+            first = values.index[int(np.flatnonzero(missing.to_numpy())[0])]
+            raise ValueError(f"{name} has a gap of {int(run.max())} hours; the first hour missing is {first}")
+        filled[name] = int(missing.sum())
+        return values.interpolate(limit_direction="both").to_numpy()
+
+    kelvin = series("air_temperature") + 273.15
+    humidity = np.clip(series("relative_humidity"), 0.0, 1.0)
+    wind = np.maximum(series("wind_speed"), 0.0)
+    sun = solar_elevation(index + pd.Timedelta("30min"), latitude, longitude).assign_coords(time=index)
+    clear = clear_sky_shortwave(index, sun, elevation).pint.dequantify().to_series()
+    high_sun = sun.pint.to("degree").pint.dequantify().to_series() > 5.0
+    measured_shortwave = np.maximum(series("shortwave_down"), 0.0)
+    shortwave_down = np.where(clear.to_numpy() > 0.0, measured_shortwave, 0.0)
+
+    if precipitation not in record or record[precipitation].notna().sum() == 0:
+        raise ValueError(f"the station has no {precipitation} between {start} and {end}")
+    filled["precipitation"] = int(record[precipitation].isna().sum())
+    amount = np.maximum(record[precipitation].fillna(0.0).to_numpy(), 0.0)
+
+    if "air_pressure" in record and record["air_pressure"].notna().sum() > 0:
+        pressure, pressure_source = series("air_pressure"), "measured"
+    else:
+        pressure = np.full(len(index), 101325.0 * np.exp(-elevation.to("m").magnitude / 8000.0))
+        pressure_source = "estimated"
+
+    air_temperature = _time_array(kelvin, index, "K")
+    relative_humidity = _time_array(humidity, index, "dimensionless")
+    if "longwave_down" in record and record["longwave_down"].notna().sum() > 0:
+        longwave, longwave_source = _time_array(series("longwave_down"), index, "W m^-2"), "measured"
+    else:
+        day = index.normalize()
+        seen = pd.Series(np.where(high_sun, shortwave_down, 0.0), index=index).groupby(day).sum()
+        possible = pd.Series(np.where(high_sun, clear, 0.0), index=index).groupby(day).sum()
+        cloud = (1.0 - seen / possible.where(possible > 0.0)).clip(0.0, 1.0)
+        cloud = cloud.interpolate(method="nearest").bfill().ffill().fillna(0.5)
+        cloud_cover = _time_array(cloud.reindex(day).to_numpy(), index, "dimensionless")
+        longwave = longwave_down_estimate(air_temperature, relative_humidity, cloud_cover)
+        longwave_source = "estimated"
+
+    forcing = xr.Dataset(
+        {
+            "air_temperature": air_temperature,
+            "relative_humidity": relative_humidity,
+            "air_pressure": _time_array(pressure, index, "Pa"),
+            "wind_speed": _time_array(wind, index, "m s^-1"),
+            "precipitation": _time_array(amount / 3600.0, index, "kg m^-2 s^-1"),
+            "shortwave_down": _time_array(shortwave_down, index, "W m^-2"),
+            "longwave_down": longwave,
+        }
+    )
+    sources = {"air_pressure": pressure_source, "longwave_down": longwave_source}
+    for name in forcing.data_vars:
+        forcing[name].attrs["source"] = sources.get(name, "measured")
+        forcing[name].attrs["filled"] = filled.get(name, 0)
+    forcing["precipitation"].attrs["gauge"] = precipitation
+    return forcing
