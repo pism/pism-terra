@@ -1538,3 +1538,263 @@ def download_usgs_benchmark(data_dir: Path | str, force_overwrite: bool = False)
         extract_archive(archive, extract_to, force_overwrite=force_overwrite, verbose=False)
         result[key] = extract_to
     return result
+
+
+#: ScienceBase item of *Glacier-Adjacent Weather Station Data at USGS Benchmark
+#: Glaciers* (https://www.sciencebase.gov/catalog/item/5d7ad79fe4b0c4f70d02a4d0):
+#: one archive per glacier.
+SCIENCEBASE_WEATHER_ITEM = "5d7ad79fe4b0c4f70d02a4d0"
+USGS_WEATHER_LOCATIONS = "weatherStationLocations.csv"
+
+
+def download_usgs_weather(
+    data_dir: Path | str, glaciers: Sequence[str], force_overwrite: bool = False
+) -> dict[str, Path]:
+    """
+    Fetch the weather-station archives of USGS benchmark glaciers and unpack their hourly records.
+
+    Each glacier's archive holds every station at three processing levels
+    and three time steps. Only the hourly level-2 files are unpacked, to
+    ``<data_dir>/weather/<glacier>/<station elevation>/LVL2``, where
+    :func:`pism_terra.glacier.webgm_forcing.read_usgs_station` reads them.
+    The archives stay beside them, and a glacier whose hourly files are
+    already unpacked is left alone, so nothing is fetched twice.
+
+    Parameters
+    ----------
+    data_dir : Path or str
+        Directory of the benchmark data; the weather goes to ``weather`` in it.
+    glaciers : sequence of str
+        Glacier names, e.g. ``"wolverine"``; case does not matter.
+    force_overwrite : bool, default False
+        Re-download and re-extract even when the files already exist.
+
+    Returns
+    -------
+    dict of str to Path
+        Lower-case glacier name to the folder with its station folders, and
+        ``"locations"`` to the table of station positions.
+
+    Raises
+    ------
+    KeyError
+        If a glacier has no archive attached to the ScienceBase item.
+    ValueError
+        If an archive holds no hourly level-2 files.
+    """
+    weather = Path(data_dir).expanduser() / "weather"
+    weather.mkdir(parents=True, exist_ok=True)
+
+    urls: dict[str, str] | None = None
+
+    def fetch(name: str, dest: Path) -> None:
+        """
+        Download a file of the item unless it is there.
+
+        Parameters
+        ----------
+        name : str
+            File name, matched without regard to case.
+        dest : Path
+            Where it goes.
+        """
+        nonlocal urls
+        if dest.exists() and not force_overwrite:
+            _usgs_logger.info("Using cached %s", dest)
+            return
+        if urls is None:
+            urls = {key.lower(): url for key, url in sciencebase_file_urls(SCIENCEBASE_WEATHER_ITEM).items()}
+        if name.lower() not in urls:
+            raise KeyError(
+                f"{name} is not attached to ScienceBase item {SCIENCEBASE_WEATHER_ITEM}; it has {sorted(urls)}"
+            )
+        _usgs_logger.info("Downloading %s", name)
+        download_archive(urls[name.lower()], dest=dest, force_overwrite=force_overwrite, verbose=False)
+
+    result: dict[str, Path] = {}
+    for glacier in glaciers:
+        name = glacier.lower()
+        archive = weather / f"{name}.zip"
+        target = weather / name
+        if not force_overwrite and any(target.glob("*/LVL2/*_hourly_LVL2_*.csv")):
+            _usgs_logger.info("Using cached %s", target)
+            result[name] = target
+            continue
+        fetch(archive.name, archive)
+        with zipfile.ZipFile(archive) as zf:
+            members = [m for m in zf.infolist() if re.fullmatch(r"\d+/LVL2/[^/]*_hourly_LVL2_\d{4}\.csv", m.filename)]
+            if not members:
+                raise ValueError(f"{archive} holds no <station>/LVL2/*_hourly_LVL2_<year>.csv files")
+            for member in members:
+                if force_overwrite or not (target / member.filename).exists():
+                    zf.extract(member, target)
+        _usgs_logger.info("%s: %d hourly files in %s", name, len(members), target)
+        result[name] = target
+    locations = weather / USGS_WEATHER_LOCATIONS
+    fetch(locations.name, locations)
+    result["locations"] = locations
+    return result
+
+
+# --- Storglaciaren: Tarfala weather station and the WGMS database -------------
+
+#: *Meteorological data from Storglaciaren, Kebnekaise mountains, northern
+#: Sweden*, version 3 (https://doi.org/10.17043/tarfala-storglaciaren-meteorological-3).
+#: The address holds an upload identifier, so a later version needs a new one.
+TARFALA_WEATHER_URL = (
+    "https://bolin.su.se/data/s3/upload-next/next-s3-uploads/15d6d471-7673-4075-84d1-08b99879463b/"
+    "tarfala-storglaciaren-meteorology_update2026.zip"
+)
+#: Latest *Fluctuations of Glaciers* database (https://doi.org/10.5904/wgms-fog-2026-02-10).
+WGMS_VERSION = "2026-02-10"
+WGMS_URL = "https://wgms.ch/downloads/DOI-WGMS-FoG-{version}.zip"
+#: Tables unpacked by default; ``change`` alone is 800 MB and is left in the archive.
+WGMS_TABLES = ("glacier", "mass_balance", "mass_balance_point", "mass_balance_band")
+
+
+def download_resumable(url: str, dest: Path | str, force_overwrite: bool = False, attempts: int = 500) -> Path:
+    """
+    Download a file from a server that drops the connection, picking up where it broke off.
+
+    The Bolin Centre's server closes each connection after about 130 kB. The
+    file is collected in ``<dest>.part`` with HTTP range requests and renamed
+    once it is whole, so an interrupted download is never mistaken for the
+    file.
+
+    Parameters
+    ----------
+    url : str
+        The file's address.
+    dest : Path or str
+        Where it goes.
+    force_overwrite : bool, default False
+        Download even when ``dest`` exists.
+    attempts : int, optional
+        Connections to try at most.
+
+    Returns
+    -------
+    Path
+        ``dest``.
+
+    Raises
+    ------
+    RuntimeError
+        If the file is not whole after ``attempts`` connections, or the
+        server neither honours a range request nor sends the file in one go.
+    """
+    dest = Path(dest)
+    if dest.exists() and not force_overwrite:
+        return dest
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    part = dest.with_name(dest.name + ".part")
+    part.unlink(missing_ok=True)
+    total: int | None = None
+    for _ in range(attempts):
+        have = part.stat().st_size if part.exists() else 0
+        if total is not None and have >= total:
+            break
+        try:
+            with requests.get(url, headers={"Range": f"bytes={have}-"}, stream=True, timeout=60) as response:
+                response.raise_for_status()
+                if have and response.status_code != 206:
+                    raise RuntimeError(f"{url} broke off after {have} bytes and the server does not resume downloads")
+                if response.status_code == 206:
+                    total = int(response.headers["Content-Range"].rsplit("/", 1)[1])
+                elif "Content-Length" in response.headers:
+                    total = int(response.headers["Content-Length"])
+                with open(part, "ab") as file:
+                    for chunk in response.iter_content(chunk_size=65536):
+                        file.write(chunk)
+            if total is None:
+                break
+        except (requests.ConnectionError, requests.exceptions.ChunkedEncodingError, requests.Timeout):
+            continue
+    have = part.stat().st_size if part.exists() else 0
+    if have == 0 or (total is not None and have != total):
+        raise RuntimeError(f"{url}: got {have} of {total} bytes in {attempts} connections")
+    part.replace(dest)
+    return dest
+
+
+def download_tarfala_weather(data_dir: Path | str = "tarfala", force_overwrite: bool = False) -> Path:
+    """
+    Fetch and unpack the records of the weather station on Storglaciaren.
+
+    Parameters
+    ----------
+    data_dir : Path or str, optional
+        The archive goes to ``<data_dir>/weather`` and its files, one CSV
+        per field season, to ``<data_dir>/weather/storglaciaren``, where
+        :func:`pism_terra.glacier.webgm_forcing.read_tarfala_station` reads
+        them.
+    force_overwrite : bool, default False
+        Re-download and re-extract even when the files already exist.
+
+    Returns
+    -------
+    Path
+        The folder with the season files.
+    """
+    weather = Path(data_dir).expanduser() / "weather"
+    target = weather / "storglaciaren"
+    if not force_overwrite and any(target.glob("*.csv")):
+        _usgs_logger.info("Using cached %s", target)
+        return target
+    archive = weather / Path(urlparse(TARFALA_WEATHER_URL).path).name
+    _usgs_logger.info("Downloading %s", archive.name)
+    download_resumable(TARFALA_WEATHER_URL, archive, force_overwrite=force_overwrite)
+    target.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(archive) as zf:
+        members = [m for m in zf.infolist() if re.fullmatch(r"[^/]+\.csv", m.filename)]
+        for member in members:
+            zf.extract(member, target)
+    _usgs_logger.info("%d season files in %s", len(members), target)
+    return target
+
+
+def download_wgms(
+    data_dir: Path | str = "wgms",
+    version: str = WGMS_VERSION,
+    tables: Sequence[str] = WGMS_TABLES,
+    force_overwrite: bool = False,
+) -> Path:
+    """
+    Fetch the Fluctuations of Glaciers database of the WGMS and unpack some of its tables.
+
+    Parameters
+    ----------
+    data_dir : Path or str, optional
+        The archive goes here and its tables to ``DOI-WGMS-FoG-<version>/data`` in it.
+    version : str, optional
+        Database version, as in its DOI.
+    tables : sequence of str, optional
+        Tables to unpack, without ``.csv``. The description of the columns,
+        ``datapackage.json``, and ``readme.pdf`` are unpacked with them.
+    force_overwrite : bool, default False
+        Re-download and re-extract even when the files already exist.
+
+    Returns
+    -------
+    Path
+        The folder with the tables.
+    """
+    data_dir = Path(data_dir).expanduser()
+    url = WGMS_URL.format(version=version)
+    archive = data_dir / Path(urlparse(url).path).name
+    root = data_dir / archive.stem
+    wanted = [f"data/{table}.csv" for table in tables]
+    if not force_overwrite and all((root / name).exists() for name in wanted):
+        _usgs_logger.info("Using cached %s", root / "data")
+        return root / "data"
+    _usgs_logger.info("Downloading %s", archive.name)
+    download_resumable(url, archive, force_overwrite=force_overwrite)
+    with zipfile.ZipFile(archive) as zf:
+        names = set(zf.namelist())
+        missing = [name for name in wanted if name not in names]
+        if missing:
+            raise KeyError(f"{archive} has no {missing}; it has {sorted(names)}")
+        for name in wanted + [extra for extra in ("datapackage.json", "readme.pdf") if extra in names]:
+            zf.extract(name, root)
+    _usgs_logger.info("%d tables in %s", len(wanted), root / "data")
+    return root / "data"

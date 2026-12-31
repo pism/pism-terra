@@ -35,7 +35,10 @@ module supplies what the model needs around them:
 - :func:`read_usgs_station` and :func:`station_forcing`, which build the
   forcing from the hourly records of a USGS glacier-adjacent weather
   station (https://doi.org/10.5066/P9EUXIPE). No station measures all
-  seven series; what is missing is estimated and marked as such.
+  seven series; what is missing is estimated and marked as such;
+- :func:`read_tarfala_station`, which reads the records of the station on
+  Storglaciaren (https://doi.org/10.17043/tarfala-storglaciaren-meteorological-3)
+  into the same form.
 
 **The synthetic forcing is a placeholder.** The monthly CARRA2 files hold
 air temperature and precipitation only. Everything else -- humidity, wind,
@@ -782,3 +785,109 @@ def station_forcing(
         forcing[name].attrs["filled"] = filled.get(name, 0)
     forcing["precipitation"].attrs["gauge"] = precipitation
     return forcing
+
+
+#: Columns of the season files of the weather station on Storglaciaren, in
+#: lower case, and the names they get here.
+TARFALA_COLUMNS = {
+    "airt2_avg": "air_temperature",
+    "rh2": "relative_humidity",
+    "wspeed": "wind_speed",
+    "swin_avg": "shortwave_down",
+    "swout_avg": "shortwave_up",
+    "lwin_avg": "longwave_down",
+    "lwout_avg": "longwave_up",
+    "rain_tot": "precipitation",
+}
+
+
+def read_tarfala_station(
+    directory: Path | str, utc_offset: float = 1.0, maximum_rain: float = 10.0, calm_limit: int = 6
+) -> pd.DataFrame:
+    """
+    Read the records of the weather station on Storglaciaren.
+
+    The station stands on the ice near stake 15C and is run from spring to
+    autumn; each season is one file of 10 or 15 minute records, stamped in
+    UTC+1. They are averaged over each hour (the rain is summed), taking a
+    time stamp as the end of its interval; an hour with fewer than three
+    records is missing. What the files hold is not all measurement:
+
+    - **Longwave radiation** is absolute until 2020. From 2022 the files
+      hold the signal of the thermopile, the radiation less what the sensor
+      itself emits, with medians near -30 W m^-2. The sensor's emission at
+      the air temperature is added to those, which puts the upward stream
+      of the later seasons where that of the earlier ones is, near
+      315 W m^-2 over melting ice.
+    - **Relative humidity** under 5 percent is taken as missing: the sensor
+      reads about 0.3 from late August 2025 on.
+    - **Rain** over ``maximum_rain`` in one record is taken as missing; the
+      2022 file has hundreds of records of up to 357 mm in ten minutes.
+    - **Wind** that is exactly zero for more than ``calm_limit`` hours on
+      end is taken as missing; the sensor stood still for a third of 2022.
+
+    The gauge is a tipping bucket and records rain only, so snowfall is
+    missing from ``precipitation``.
+
+    Parameters
+    ----------
+    directory : Path or str
+        Folder with the season files, ``*.csv``.
+    utc_offset : float, optional
+        Hours the time stamps are ahead of UTC.
+    maximum_rain : float, optional
+        Largest rain in one record that is believed, mm.
+    calm_limit : int, optional
+        Longest run of hours without wind that is believed.
+
+    Returns
+    -------
+    pandas.DataFrame
+        The series of :data:`TARFALA_COLUMNS` in the units of
+        :data:`STATION_UNITS`, with the upward radiation streams in
+        W m^-2, on an hourly UTC index of the start of each hour, without
+        gaps; hours without records, the winters among them, are NaN.
+
+    Raises
+    ------
+    FileNotFoundError
+        If the directory holds no season file.
+    """
+    files = sorted(Path(directory).glob("*.csv"))
+    if not files:
+        raise FileNotFoundError(f"no *.csv in {directory}")
+    seasons = []
+    for file in files:
+        raw = pd.read_csv(file, na_values=["NaN", "NAN"], low_memory=False)
+        raw.columns = [column.strip().lower() for column in raw.columns]
+        time = pd.to_datetime(raw["timestamp"], errors="coerce") - pd.Timedelta(hours=utc_offset)
+        season = pd.DataFrame(
+            {
+                name: pd.to_numeric(raw[column], errors="coerce").to_numpy()
+                for column, name in TARFALA_COLUMNS.items()
+                if column in raw
+            },
+            index=pd.DatetimeIndex(time, name="time"),
+        )
+        season = season[season.index.notna()]
+        for name in ("longwave_down", "longwave_up"):
+            if name in season and season[name].median() < 100.0:
+                season[name] += webgm.STEFAN_BOLTZMANN.magnitude * (season["air_temperature"] + 273.15) ** 4
+        seasons.append(season)
+    records = pd.concat(seasons)
+    records = records[~records.index.duplicated()].sort_index()
+    records["relative_humidity"] = (
+        0.01 * records["relative_humidity"].where(records["relative_humidity"] >= 5.0)
+    ).clip(upper=1.0)
+    records["precipitation"] = records["precipitation"].where(records["precipitation"] <= maximum_rain)
+    for name in ("shortwave_down", "shortwave_up"):
+        records[name] = records[name].clip(lower=0.0)
+
+    hours = records.resample("1h", closed="right", label="left")
+    station = hours.mean().where(hours.count() >= 3)
+    station["precipitation"] = hours["precipitation"].sum(min_count=3)
+    station = station.reindex(pd.date_range(station.index[0], station.index[-1], freq="1h", name="time"))
+    calm = station["wind_speed"] == 0.0
+    run = calm.groupby((~calm).cumsum()).transform("sum")
+    station["wind_speed"] = station["wind_speed"].where(~(calm & (run > calm_limit)))
+    return station

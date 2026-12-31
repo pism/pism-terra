@@ -530,6 +530,27 @@ def test_the_paper_compaction_can_be_chosen():
     np.testing.assert_allclose(float(boone["snow_mass"][-1]), float(ding["snow_mass"][-1]), rtol=1e-2)
 
 
+def test_a_given_albedo_replaces_the_modelled_one():
+    """
+    Use the albedo of the forcing where it has one, and the model's where it is NaN.
+    """
+    forcing = constant_forcing(steps=24)
+    own = run(forcing)
+    given = np.full(24, 0.8)
+    given[12:] = np.nan
+    forcing["albedo"] = ("time", given, {"units": "1"})
+    out = run(forcing)
+    np.testing.assert_allclose(out["albedo"][:12], 0.8)
+    np.testing.assert_allclose(out["albedo"][12:], own["albedo"][12:])
+    shortwave = forcing["shortwave_down"].pint.dequantify().to_numpy()
+    np.testing.assert_allclose(out["shortwave_net"][:12], 0.2 * shortwave[:12], atol=1e-9)
+    assert np.abs(out["energy_residual"]).max() < 1.0
+
+    forcing["albedo"] = ("time", np.full(24, 1.2), {"units": "1"})
+    with pytest.raises(ValueError, match="between 0 and 1"):
+        run(forcing)
+
+
 def test_output_carries_units(year):
     """
     Quantify the output, and convert its mass balance to metres of water a year.

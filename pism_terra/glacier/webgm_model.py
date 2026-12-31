@@ -1022,6 +1022,10 @@ def step_column(column: Column, forcing: dict[str, float], step: float, settings
         column.albedo = underlying
         column.in_event = False
     albedo = float(webgm.surface_albedo(column.albedo, forcing["cloud_correction"], forcing["sun_correction"]))
+    # A measured albedo replaces the modelled one in the energy balance; the
+    # scheme's own state goes on ageing underneath, for steps without one.
+    if np.isfinite(forcing.get("albedo", np.nan)):
+        albedo = forcing["albedo"]
 
     # Turbulent exchange, with the surface temperature of the start of the step (section 3.3).
     coefficient = float(
@@ -1229,7 +1233,9 @@ def prepare_forcing(
     forcing : xarray.Dataset
         The variables of :data:`pism_terra.glacier.webgm_forcing.FORCING_UNITS`
         along a uniform ``time`` axis (the start of each step, UTC), either
-        quantified or with ``units`` attributes.
+        quantified or with ``units`` attributes. An ``albedo`` between 0 and
+        1, if it is there, is used in place of the modelled albedo at every
+        step where it is not NaN.
     latitude, longitude : pint.Quantity
         Position of the site, for the sun.
     elevation : pint.Quantity
@@ -1245,7 +1251,8 @@ def prepare_forcing(
     Raises
     ------
     ValueError
-        If a variable is missing or the time axis is not uniform.
+        If a variable is missing, the time axis is not uniform, or a given
+        albedo is not between 0 and 1.
     """
     missing = [name for name in FORCING_UNITS if name not in forcing]
     if missing:
@@ -1296,6 +1303,11 @@ def prepare_forcing(
     for name, values in series.items():
         if not np.all(np.isfinite(values)):
             raise ValueError(f"the forcing gives non-finite {name}")
+    if "albedo" in forcing:
+        given = np.asarray(forcing["albedo"].pint.dequantify().values, dtype="float64")
+        if np.any((given < 0.0) | (given > 1.0)):
+            raise ValueError("the albedo of the forcing has to be between 0 and 1, or NaN to leave it to the model")
+        series["albedo"] = given
     series["day_of_year"] = np.asarray(index.day_of_year, dtype="float64")
     series["year"] = np.asarray(index.year, dtype="float64")
     return series, step
