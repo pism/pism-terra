@@ -47,6 +47,10 @@ temperature, which is moved to the stake's elevation with a fixed lapse
 rate. Air pressure is estimated from the elevation. The gauge records rain
 only, so no snow falls in these runs.
 
+The stakes of a run share one output and one forcing file, along
+``stake_id``, the number of the stake's point in the database, with the
+names in ``stake_name``.
+
 :func:`main` is what ``scripts/webgm_storglaciaren_stakes.py`` runs.
 """
 
@@ -62,7 +66,7 @@ import pandas as pd
 
 from pism_terra.glacier import webgm_forcing, webgm_model
 from pism_terra.glacier.webgm import ureg
-from pism_terra.glacier.webgm_stakes import WATER_DENSITY, balance_at
+from pism_terra.glacier.webgm_stakes import WATER_DENSITY, balance_at, combine_stakes
 
 
 @dataclass(frozen=True)
@@ -157,6 +161,26 @@ def read_seasons(wgms: Path | str, glacier_id: int) -> pd.DataFrame:
     return seasons
 
 
+def stakes_of(points: pd.DataFrame, year: int) -> list[str]:
+    """
+    Return the stakes with an annual balance in a year, from the lowest up.
+
+    Parameters
+    ----------
+    points : pandas.DataFrame
+        The glacier's point balances, from :func:`read_points`.
+    year : int
+        Balance year.
+
+    Returns
+    -------
+    list of str
+        The names that have exactly one annual balance that year.
+    """
+    annual = points[(points["year"] == year) & (points["balance_code"] == "annual")].sort_values("elevation")
+    return [str(name) for name in annual["original_id"].drop_duplicates(keep=False)]
+
+
 def stake_season(
     points: pd.DataFrame,
     seasons: pd.DataFrame,
@@ -187,7 +211,8 @@ def stake_season(
     Returns
     -------
     dict
-        ``latitude``, ``longitude``, ``elevation``, ``annual`` and
+        ``id`` (the point's number in the database), ``latitude``,
+        ``longitude``, ``elevation``, ``annual`` and
         ``winter`` (m w.e.), ``density`` (of the winter snow, kg m^-3, NaN
         if not given), ``spring`` and ``fall`` (dates), and ``notes``, a
         list of what was not taken from the stake's own records.
@@ -241,6 +266,7 @@ def stake_season(
             + ("" if pd.isna(given) else f"; the stake has {given:%Y-%m-%d}")
         )
     return {
+        "id": int(row["id"]),
         "latitude": float(row["latitude"]),
         "longitude": float(row["longitude"]),
         "elevation": float(row["elevation"]),
@@ -323,7 +349,12 @@ def main(site: Site, argv: Sequence[str] | None = None) -> None:
         description=f"Run WEB-GM over the summer at mass-balance stakes of {site.name} with the weather of the "
         "station on the glacier, starting from the measured winter snow, and save the forcing and the output."
     )
-    parser.add_argument("--stakes", nargs="+", required=True, help="Stake names, original_id in the WGMS database.")
+    parser.add_argument(
+        "--stakes",
+        nargs="+",
+        help="Stake names, original_id in the WGMS database. By default every stake with one annual balance in "
+        "the year; those that cannot be run are then skipped, with the reason.",
+    )
     parser.add_argument("--year", type=int, default=2020, help="Balance year.")
     parser.add_argument("--start", help="First day, UTC; the spring date of the winter balance by default.")
     parser.add_argument("--end", help="Last day, UTC; the fall date of the stake by default.")
@@ -331,6 +362,10 @@ def main(site: Site, argv: Sequence[str] | None = None) -> None:
     parser.add_argument(
         "--snow-density", type=float, help="Density of the winter snow, kg m^-3; the observers' by default, else 400."
     )
+    parser.add_argument(
+        "--initial-firn-depth", type=float, default=0.0, help="Metres of firn under the stake at the start."
+    )
+    parser.add_argument("--initial-firn-density", type=float, default=700.0, help="Density of that firn, kg m^-3.")
     parser.add_argument("--lapse-rate", type=float, default=6.5, help="K per km, from the station to the stake.")
     parser.add_argument("--precipitation-factor", type=float, default=1.0, help="Multiplier of the rain gauge.")
     parser.add_argument("--maximum-gap", type=int, default=24, help="Longest gap filled by interpolation, hours.")
@@ -354,106 +389,140 @@ def main(site: Site, argv: Sequence[str] | None = None) -> None:
     args.output_dir.mkdir(parents=True, exist_ok=True)
     station_elevation = site.station[0]
 
-    rows = []
-    for stake in args.stakes:
-        measured = stake_season(points, seasons, stake, args.year, winter_balance=args.winter_balance)
-        notes = measured["notes"]
-        spring = pd.Timestamp(args.start) if args.start else measured["spring"]
-        fall = pd.Timestamp(args.end) if args.end else measured["fall"]
-        last = fall + pd.Timedelta(days=1)
-        recorded = station["air_temperature"].loc[spring:last].dropna().index
-        if recorded.empty:
-            raise SystemExit(
-                f"stake {stake}: the station has no air temperature from {spring:%Y-%m-%d} to {fall:%Y-%m-%d}"
-            )
-        first = recorded[0]
-        if first > spring:
-            notes.append(
-                f"the station's record starts {first:%Y-%m-%d %H:%M}, {(first - spring).days} days after the spring date"
-            )
-        if recorded[-1] + pd.Timedelta(hours=1) < last:
-            last = recorded[-1] + pd.Timedelta(hours=1)
-            notes.append(f"the station's record ends {last:%Y-%m-%d %H:%M}, before the end of the fall date")
-        start, end = first.strftime("%Y-%m-%d %H:%M"), last.strftime("%Y-%m-%d %H:%M")
-
-        elevation = measured["elevation"]
-        record = station.copy()
-        record["air_temperature"] += 1e-3 * args.lapse_rate * (station_elevation - elevation)
-        record["precipitation"] *= args.precipitation_factor
-        position = (
-            ureg.Quantity(measured["latitude"], "degree"),
-            ureg.Quantity(measured["longitude"], "degree"),
-            ureg.Quantity(elevation, "m"),
-        )
+    rows, described, outputs, forcings = [], [], [], []
+    stakes = args.stakes or stakes_of(points, args.year)
+    if not stakes:
+        raise SystemExit(f"{site.name} has no annual point balance in {args.year} in {args.wgms}")
+    skipped: list[str] = []
+    for stake in stakes:
         try:
-            forcing = webgm_forcing.station_forcing(
-                record, *position, start, end, precipitation="precipitation", maximum_gap=args.maximum_gap
+            measured = stake_season(points, seasons, stake, args.year, winter_balance=args.winter_balance)
+            notes = measured["notes"]
+            spring = pd.Timestamp(args.start) if args.start else measured["spring"]
+            fall = pd.Timestamp(args.end) if args.end else measured["fall"]
+            last = fall + pd.Timedelta(days=1)
+            recorded = station["air_temperature"].loc[spring:last].dropna().index
+            if recorded.empty:
+                raise SystemExit(
+                    f"stake {stake}: the station has no air temperature from {spring:%Y-%m-%d} to {fall:%Y-%m-%d}"
+                )
+            first = recorded[0]
+            if first > spring:
+                notes.append(
+                    f"the station's record starts {first:%Y-%m-%d %H:%M}, {(first - spring).days} days after the spring date"
+                )
+            if recorded[-1] + pd.Timedelta(hours=1) < last:
+                last = recorded[-1] + pd.Timedelta(hours=1)
+                notes.append(f"the station's record ends {last:%Y-%m-%d %H:%M}, before the end of the fall date")
+            start, end = first.strftime("%Y-%m-%d %H:%M"), last.strftime("%Y-%m-%d %H:%M")
+
+            elevation = measured["elevation"]
+            record = station.copy()
+            record["air_temperature"] += 1e-3 * args.lapse_rate * (station_elevation - elevation)
+            record["precipitation"] *= args.precipitation_factor
+            position = (
+                ureg.Quantity(measured["latitude"], "degree"),
+                ureg.Quantity(measured["longitude"], "degree"),
+                ureg.Quantity(elevation, "m"),
             )
-        except ValueError as error:
-            raise SystemExit(f"stake {stake}, {start} to {end}: {error}") from error
+            try:
+                forcing = webgm_forcing.station_forcing(
+                    record, *position, start, end, precipitation="precipitation", maximum_gap=args.maximum_gap
+                )
+            except ValueError as error:
+                raise SystemExit(f"stake {stake}, {start} to {end}: {error}") from error
 
-        if args.measured_albedo:
-            given = daily_albedo(station).reindex(forcing.indexes["time"])
-            forcing["albedo"] = ("time", given.to_numpy(), {"units": "1", "source": "measured, by day"})
-            notes.append(f"albedo of the station on {int(given.notna().sum())} of {len(given)} h")
+            if args.measured_albedo:
+                given = daily_albedo(station).reindex(forcing.indexes["time"])
+                forcing["albedo"] = ("time", given.to_numpy(), {"units": "1", "source": "measured, by day"})
+                notes.append(f"albedo of the station on {int(given.notna().sum())} of {len(given)} h")
 
-        density = args.snow_density or (measured["density"] if np.isfinite(measured["density"]) else 400.0)
-        depth = max(measured["winter"], 0.0) * WATER_DENSITY / density
-        height = ureg.Quantity(args.sensor_height, "m")
-        parameters = webgm_model.Parameters(
-            initial_snow_depth=ureg.Quantity(depth, "m"),
-            initial_snow_density=ureg.Quantity(density, "kg m^-3"),
-            wind_height=height,
-            temperature_height=height,
-        )
-        output = webgm_model.run(forcing, *position, parameters)
-        output.attrs.update(
-            glacier=site.name,
-            stake=stake,
-            balance_year=args.year,
-            elevation_m=elevation,
-            winter_balance_m_we=measured["winter"],
-            initial_snow_depth_m=depth,
-            initial_snow_density_kg_m3=density,
-            lapse_rate_K_per_km=args.lapse_rate,
-            precipitation_factor=args.precipitation_factor,
-            measured_albedo=int(args.measured_albedo),
-            notes="; ".join(notes),
-            **{f"source_{variable}": forcing[variable].attrs["source"] for variable in webgm_forcing.FORCING_UNITS},
-        )
-        stem = f"webgm_{name}_{stake}_{args.year}" + ("_measured_albedo" if args.measured_albedo else "")
-        forcing.pint.dequantify().to_netcdf(args.output_dir / f"{stem}_forcing.nc")
-        output.to_netcdf(args.output_dir / f"{stem}.nc")
+            density = args.snow_density or (measured["density"] if np.isfinite(measured["density"]) else 400.0)
+            depth = max(measured["winter"], 0.0) * WATER_DENSITY / density
+            height = ureg.Quantity(args.sensor_height, "m")
+            parameters = webgm_model.Parameters(
+                initial_snow_depth=ureg.Quantity(depth, "m"),
+                initial_snow_density=ureg.Quantity(density, "kg m^-3"),
+                initial_firn_depth=ureg.Quantity(args.initial_firn_depth, "m"),
+                initial_firn_density=ureg.Quantity(args.initial_firn_density, "kg m^-3"),
+                wind_height=height,
+                temperature_height=height,
+            )
+            output = webgm_model.run(forcing, *position, parameters)
+            output.attrs.update(
+                glacier=site.name,
+                balance_year=args.year,
+                initial_firn_depth_m=args.initial_firn_depth,
+                initial_firn_density_kg_m3=args.initial_firn_density,
+                lapse_rate_K_per_km=args.lapse_rate,
+                precipitation_factor=args.precipitation_factor,
+                measured_albedo=int(args.measured_albedo),
+            )
+            outputs.append(output)
+            forcings.append(forcing.pint.dequantify())
+            described.append(
+                {
+                    "stake_id": measured["id"],
+                    "latitude": measured["latitude"],
+                    "longitude": measured["longitude"],
+                    "initial_snow_depth": depth,
+                    "initial_snow_density": density,
+                    "notes": "; ".join(notes),
+                    **{
+                        f"source_{variable}": forcing[variable].attrs["source"]
+                        for variable in webgm_forcing.FORCING_UNITS
+                    },
+                }
+            )
 
-        print(f"stake {stake}, {elevation:.0f} m, {start} to {end}, {depth:.2f} m of snow at {density:.0f} kg m^-3")
-        for variable in webgm_forcing.FORCING_UNITS:
-            attrs = forcing[variable].attrs
-            print(f"  {variable:18s} {attrs['source']}, {attrs['filled']} of {forcing.sizes['time']} h filled")
-        for note in notes:
-            print(f"  note: {note}")
-        summer = balance_at(output, fall.strftime("%Y-%m-%d"))
-        shortwave = forcing["shortwave_down"].pint.dequantify().to_numpy()
-        seen = station["shortwave_up"].reindex(forcing.indexes["time"]).to_numpy()
-        bare = output["snow_depth"].to_series()
-        bare = bare[bare <= 0.0]
-        rows.append(
-            {
-                "stake": stake,
-                "elevation": elevation,
-                "from": first.strftime("%Y-%m-%d"),
-                "to": fall.strftime("%Y-%m-%d"),
-                "bw stake": measured["winter"],
-                "bs model": summer,
-                "bs stake": measured["annual"] - measured["winter"],
-                "ba model": measured["winter"] + summer,
-                "ba stake": measured["annual"],
-                "snow gone": bare.index[0].strftime("%m-%d") if len(bare) else "never",
-                "albedo model": mean_albedo(shortwave, output["albedo"].to_numpy() * shortwave),
-                "albedo station": mean_albedo(shortwave, seen),
-                "not converged": output.attrs["steps_not_converged"],
-            }
-        )
+            print(f"stake {stake}, {elevation:.0f} m, {start} to {end}, {depth:.2f} m of snow at {density:.0f} kg m^-3")
+            for variable in webgm_forcing.FORCING_UNITS:
+                attrs = forcing[variable].attrs
+                print(f"  {variable:18s} {attrs['source']}, {attrs['filled']} of {forcing.sizes['time']} h filled")
+            for note in notes:
+                print(f"  note: {note}")
+            summer = balance_at(output, fall.strftime("%Y-%m-%d"))
+            shortwave = forcing["shortwave_down"].pint.dequantify().to_numpy()
+            seen = station["shortwave_up"].reindex(forcing.indexes["time"]).to_numpy()
+            bare = output["snow_depth"].to_series()
+            bare = bare[bare <= 0.0]
+            rows.append(
+                {
+                    "stake": stake,
+                    "elevation": elevation,
+                    "from": first.strftime("%Y-%m-%d"),
+                    "to": fall.strftime("%Y-%m-%d"),
+                    "bw stake": measured["winter"],
+                    "bs model": summer,
+                    "bs stake": measured["annual"] - measured["winter"],
+                    "ba model": measured["winter"] + summer,
+                    "ba stake": measured["annual"],
+                    "snow gone": bare.index[0].strftime("%m-%d") if len(bare) else "never",
+                    "albedo model": mean_albedo(shortwave, output["albedo"].to_numpy() * shortwave),
+                    "albedo station": mean_albedo(shortwave, seen),
+                    "not converged": output.attrs["steps_not_converged"],
+                }
+            )
+        except SystemExit as error:
+            if args.stakes:
+                raise
+            skipped.append(f"{stake}: {error}")
+            print(f"stake {stake} skipped: {error}")
+    if not rows:
+        raise SystemExit(f"none of the {len(stakes)} stakes of {args.year} could be run")
+
     print("m w.e.; summer from the spring to the fall date; the annual model balance is the measured winter plus it")
     print("the station's albedo is that at the station, whatever the stake")
-    print(pd.DataFrame(rows).set_index("stake").round(2).to_string())
-    print(f"files in {args.output_dir}/")
+    table = pd.DataFrame(rows)
+    extra = pd.DataFrame(described)
+    stake_ids = extra.pop("stake_id")
+    stem = f"webgm_{name}_{args.year}" + ("_measured_albedo" if args.measured_albedo else "")
+    position = table[["stake", "elevation"]].join(extra[["latitude", "longitude"]])
+    combine_stakes(forcings, stake_ids, position).to_netcdf(args.output_dir / f"{stem}_forcing.nc")
+    combined = combine_stakes(outputs, stake_ids, table.join(extra))
+    combined.attrs["stakes_skipped"] = "; ".join(skipped)
+    combined.to_netcdf(args.output_dir / f"{stem}.nc")
+    print(table.set_index("stake").round(2).to_string())
+    if skipped:
+        print(f"skipped {len(skipped)} of {len(stakes)} stakes: " + ", ".join(entry.split(":")[0] for entry in skipped))
+    print(f"{stem}.nc and {stem}_forcing.nc in {args.output_dir}/, the stakes along stake_id")

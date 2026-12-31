@@ -38,10 +38,11 @@ elevation:
   temperature, humidity and cloud cover.
 
 :func:`main` is what ``scripts/webgm_wolverine_stakes.py`` and
-``scripts/webgm_gulkana_stakes.py`` run. For each stake it writes two NetCDF
-files, the forcing and the model's output, and prints which station each
+``scripts/webgm_gulkana_stakes.py`` run. It writes two NetCDF files, the
+forcing and the model's output, and prints which station each
 variable came from and the modelled balances at the stake's spring and fall
-dates beside the measured ones.
+dates beside the measured ones. The stakes of a run share the two files,
+along ``stake_id``, with their names in ``stake_name``.
 """
 
 from __future__ import annotations
@@ -296,6 +297,27 @@ def stake_record(glaciology: Path, stake: str, year: int) -> pd.Series | None:
     return rows.iloc[0] if len(rows) == 1 else None
 
 
+def stakes_of(glaciology: Path, year: int) -> list[str]:
+    """
+    Return the stakes measured in a year, from the lowest up.
+
+    Parameters
+    ----------
+    glaciology : pathlib.Path
+        ``Input_<glacier>_Glaciological_Data.csv``.
+    year : int
+        Balance year.
+
+    Returns
+    -------
+    list of str
+        The site names that have exactly one record that year.
+    """
+    table = pd.read_csv(Path(glaciology).expanduser())
+    table = table[table["Year"] == year].sort_values("elevation")
+    return [str(name) for name in table["site_name"].drop_duplicates(keep=False)]
+
+
 def balance_at(output: xr.Dataset, date: object) -> float:
     """
     Return the modelled balance from the start of the run to a date.
@@ -318,6 +340,52 @@ def balance_at(output: xr.Dataset, date: object) -> float:
     return float(rate.sum()) * output.attrs["time_step_s"] / WATER_DENSITY
 
 
+def combine_stakes(runs: Sequence[xr.Dataset], stake_ids: Sequence[int], table: pd.DataFrame) -> xr.Dataset:
+    """
+    Put the runs of several stakes into one dataset along ``stake_id``.
+
+    The layout is that of the basin-wise output of the postprocessing,
+    where ``glacier_id`` is the axis and ``glacier_id_name`` labels it:
+    here ``stake_id`` is the axis and ``stake_name`` the label. Stakes run
+    over different periods share the union of their times, and are NaN
+    outside their own.
+
+    Parameters
+    ----------
+    runs : sequence of xarray.Dataset
+        One dataset per stake, without units attached.
+    stake_ids : sequence of int
+        The identifier of each stake.
+    table : pandas.DataFrame
+        One row per stake, in the same order: ``stake``, its name, and what
+        else is known of each stake. ``elevation``, ``latitude`` and
+        ``longitude`` become coordinates, the other columns variables; a
+        space in a column's name becomes an underscore.
+
+    Returns
+    -------
+    xarray.Dataset
+        The runs along ``stake_id``, with ``stake_name`` and the table's
+        columns. Attributes that differ between the runs are dropped; the
+        table is where they belong.
+    """
+    combined = xr.concat(
+        [run.expand_dims(stake_id=[int(stake_id)]) for run, stake_id in zip(runs, stake_ids)],
+        dim="stake_id",
+        join="outer",
+        combine_attrs="drop_conflicts",
+    )
+    combined = combined.assign_coords(stake_name=("stake_id", table["stake"].astype(str).to_numpy()))
+    for column in table.columns.drop("stake"):
+        combined[column.replace(" ", "_")] = ("stake_id", table[column].to_numpy())
+    combined = combined.set_coords([name for name in ("elevation", "latitude", "longitude") if name in combined])
+    # Counted per stake in the table; one number for the file would be read as the total.
+    combined.attrs.pop("steps_not_converged", None)
+    combined["stake_id"].attrs["long_name"] = "identifier of the stake"
+    combined["stake_name"].attrs["long_name"] = "name of the stake"
+    return combined
+
+
 def main(glacier: Glacier, argv: Sequence[str] | None = None) -> None:
     """
     Run the stakes of a glacier.
@@ -334,7 +402,12 @@ def main(glacier: Glacier, argv: Sequence[str] | None = None) -> None:
         description=f"Run WEB-GM at mass-balance stakes of {glacier.name} Glacier with the USGS station weather, "
         "and save the forcing and the output of each stake as NetCDF."
     )
-    parser.add_argument("--stakes", nargs="+", required=True, help="Site names of the glaciological data.")
+    parser.add_argument(
+        "--stakes",
+        nargs="+",
+        help="Site names of the glaciological data. By default every site with one record in the year; "
+        "those that cannot be run are then skipped, with the reason.",
+    )
     parser.add_argument("--year", type=int, default=2018, help="Balance year.")
     parser.add_argument(
         "--start", help="First hour, UTC. By default the stake's fall date of the year before, or 1 October of it."
@@ -364,72 +437,95 @@ def main(glacier: Glacier, argv: Sequence[str] | None = None) -> None:
         initial_firn_density=ureg.Quantity(args.initial_firn_density, "kg m^-3"),
     )
 
-    rows = []
-    for stake in args.stakes:
-        site = stake_record(args.glaciology, stake, args.year)
-        if site is None:
-            raise SystemExit(f"stake {stake!r} has no single record in {args.year} in {args.glaciology}")
-        elevation = float(site["elevation"])
-        # The stakes' coordinates are not in the table; the position only
-        # enters through the sun's path, so the nearest station's will do.
-        offsets = [abs(station[0] - elevation) for station in glacier.stations]
-        _, latitude, longitude = glacier.stations[int(np.argmin(offsets))]
-        position = (
-            ureg.Quantity(latitude, "degree"),
-            ureg.Quantity(longitude, "degree"),
-            ureg.Quantity(elevation, "m"),
-        )
+    rows, origins, outputs, forcings = [], [], [], []
+    stakes = args.stakes or stakes_of(args.glaciology, args.year)
+    if not stakes:
+        raise SystemExit(f"{args.glaciology} has no stake in {args.year}")
+    skipped: list[str] = []
+    for stake in stakes:
+        try:
+            site = stake_record(args.glaciology, stake, args.year)
+            if site is None:
+                raise SystemExit(f"stake {stake!r} has no single record in {args.year} in {args.glaciology}")
+            elevation = float(site["elevation"])
+            # The stakes' coordinates are not in the table; the position only
+            # enters through the sun's path, so the nearest station's will do.
+            offsets = [abs(station[0] - elevation) for station in glacier.stations]
+            _, latitude, longitude = glacier.stations[int(np.argmin(offsets))]
+            position = (
+                ureg.Quantity(latitude, "degree"),
+                ureg.Quantity(longitude, "degree"),
+                ureg.Quantity(elevation, "m"),
+            )
 
-        # From the end of the stake's last balance year, if the weather is there.
-        before = stake_record(args.glaciology, stake, args.year - 1)
-        starts = [args.start] if args.start else [f"{args.year - 1}-10-01"]
-        if not args.start and before is not None and isinstance(before["fall_date"], str):
-            starts.insert(0, pd.Timestamp(before["fall_date"]).strftime("%Y-%m-%d"))
-        for attempt, start in enumerate(starts):
-            try:
-                record, sources = weather_at(records, elevation, start, end, args)
-                forcing = webgm_forcing.station_forcing(
-                    record, *position, start, end, precipitation="precipitation", maximum_gap=args.maximum_gap
-                )
-                break
-            except (SystemExit, ValueError) as error:
-                if attempt == len(starts) - 1:
-                    raise SystemExit(f"stake {stake}, {start} to {end}: {error}") from error
-                print(f"stake {stake}: not from {start} ({error}); trying {starts[attempt + 1]}")
+            # From the end of the stake's last balance year, if the weather is there.
+            before = stake_record(args.glaciology, stake, args.year - 1)
+            starts = [args.start] if args.start else [f"{args.year - 1}-10-01"]
+            if not args.start and before is not None and isinstance(before["fall_date"], str):
+                starts.insert(0, pd.Timestamp(before["fall_date"]).strftime("%Y-%m-%d"))
+            for attempt, start in enumerate(starts):
+                try:
+                    record, sources = weather_at(records, elevation, start, end, args)
+                    forcing = webgm_forcing.station_forcing(
+                        record, *position, start, end, precipitation="precipitation", maximum_gap=args.maximum_gap
+                    )
+                    break
+                except (SystemExit, ValueError) as error:
+                    if attempt == len(starts) - 1:
+                        raise SystemExit(f"stake {stake}, {start} to {end}: {error}") from error
+                    print(f"stake {stake}: not from {start} ({error}); trying {starts[attempt + 1]}")
 
-        output = webgm_model.run(forcing, *position, parameters)
-        output.attrs.update(
-            glacier=glacier.name,
-            stake=stake,
-            balance_year=args.year,
-            elevation_m=elevation,
-            precipitation_factor=args.precipitation_factor,
-            initial_firn_depth_m=args.initial_firn_depth,
-            initial_firn_density_kg_m3=args.initial_firn_density,
-            **{f"source_{variable}": source for variable, source in sources.items()},
-        )
-        stem = f"webgm_{name}_{stake}_{args.year}"
-        forcing.pint.dequantify().to_netcdf(args.output_dir / f"{stem}_forcing.nc")
-        output.to_netcdf(args.output_dir / f"{stem}.nc")
+            output = webgm_model.run(forcing, *position, parameters)
+            output.attrs.update(
+                glacier=glacier.name,
+                balance_year=args.year,
+                precipitation_factor=args.precipitation_factor,
+                initial_firn_depth_m=args.initial_firn_depth,
+                initial_firn_density_kg_m3=args.initial_firn_density,
+            )
+            outputs.append(output)
+            forcings.append(forcing.pint.dequantify())
+            origins.append({f"source_{variable}": source for variable, source in sources.items()})
 
-        print(f"stake {stake}, {elevation:.0f} m, {start} to {end}")
-        for variable, source in sources.items():
-            print(f"  {variable:18s} {source}")
-        winter, annual = balance_at(output, site["spring_date"]), balance_at(output, site["fall_date"])
-        rows.append(
-            {
-                "stake": stake,
-                "elevation": elevation,
-                "from": start,
-                "bw model": winter,
-                "bw stake": site["bw"],
-                "bs model": annual - winter,
-                "bs stake": site["ba"] - site["bw"],
-                "ba model": annual,
-                "ba stake": site["ba"],
-                "not converged": output.attrs["steps_not_converged"],
-            }
-        )
+            print(f"stake {stake}, {elevation:.0f} m, {start} to {end}")
+            for variable, source in sources.items():
+                print(f"  {variable:18s} {source}")
+            winter, annual = balance_at(output, site["spring_date"]), balance_at(output, site["fall_date"])
+            rows.append(
+                {
+                    "stake": stake,
+                    "elevation": elevation,
+                    "from": start,
+                    "bw model": winter,
+                    "bw stake": site["bw"],
+                    "bs model": annual - winter,
+                    "bs stake": site["ba"] - site["bw"],
+                    "ba model": annual,
+                    "ba stake": site["ba"],
+                    "not converged": output.attrs["steps_not_converged"],
+                }
+            )
+        except SystemExit as error:
+            if args.stakes:
+                raise
+            skipped.append(f"{stake}: {error}")
+            print(f"stake {stake} skipped: {error}")
+    if not rows:
+        raise SystemExit(f"none of the {len(stakes)} stakes of {args.year} could be run")
+
+    table = pd.DataFrame(rows)
+    # The glaciological data have no number for a site, so the stakes are counted in the order asked for.
+    stake_ids = range(len(rows))
+    described = table.join(pd.DataFrame(origins))
+    stem = f"webgm_{name}_{args.year}"
+    combine_stakes(forcings, stake_ids, described[["stake", "elevation"]]).to_netcdf(
+        args.output_dir / f"{stem}_forcing.nc"
+    )
+    combined = combine_stakes(outputs, stake_ids, described)
+    combined.attrs["stakes_skipped"] = "; ".join(skipped)
+    combined.to_netcdf(args.output_dir / f"{stem}.nc")
     print("m w.e.; winter to the spring date, annual to the fall date of each stake")
-    print(pd.DataFrame(rows).set_index("stake").round(2).to_string())
-    print(f"files in {args.output_dir}/")
+    print(table.set_index("stake").round(2).to_string())
+    if skipped:
+        print(f"skipped {len(skipped)} of {len(stakes)} stakes: " + ", ".join(entry.split(":")[0] for entry in skipped))
+    print(f"{stem}.nc and {stem}_forcing.nc in {args.output_dir}/, the stakes along stake_id")

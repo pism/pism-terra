@@ -24,6 +24,7 @@ import argparse
 import numpy as np
 import pandas as pd
 import pytest
+import xarray as xr
 
 from pism_terra.glacier import webgm_stakes
 
@@ -144,3 +145,41 @@ def test_balance_at_and_stake_record(tmp_path):
     assert webgm_stakes.stake_record(path, "B", 2017) is None
     assert np.isnan(webgm_stakes.balance_at(None, row["fall_date"]))
     assert webgm_stakes.GULKANA.glaciology.name == "Input_Gulkana_Glaciological_Data.csv"
+
+    path.write_text(
+        "Year,site_name,spring_date,fall_date,elevation,bw,ba\n"
+        "2018,D,2018/04/22,2018/09/01,1844,1.27,0.33\n"
+        "2018,B,2018/04/22,2018/09/01,1682,0.95,-0.72\n"
+        "2018,T,2018/04/22,2018/09/01,1870,,0.96\n"
+        "2018,T,2018/04/23,2018/09/02,1871,,0.90\n"
+        "2017,AU,2017/04/22,2017/09/01,1445,0.5,-2.0\n"
+    )
+    assert webgm_stakes.stakes_of(path, 2018) == ["B", "D"]
+    assert not webgm_stakes.stakes_of(path, 2016)
+
+
+def test_combine_stakes():
+    """
+    Put stakes run over different periods along ``stake_id``, named by ``stake_name``.
+    """
+    first = xr.Dataset(
+        {"melt": ("time", [1.0, 2.0, 3.0], {"units": "kg m^-2 s^-1"})},
+        coords={"time": pd.date_range("2018-01-01", periods=3, freq="1h")},
+        attrs={"glacier": "Wolverine", "steps_not_converged": 0},
+    )
+    second = xr.Dataset(
+        {"melt": ("time", [5.0, 6.0], {"units": "kg m^-2 s^-1"})},
+        coords={"time": pd.date_range("2018-01-01 02:00", periods=2, freq="1h")},
+        attrs={"glacier": "Wolverine", "steps_not_converged": 2},
+    )
+    table = pd.DataFrame({"stake": ["N", "C"], "elevation": [1001.0, 1294.0], "ba model": [-3.4, -2.1]})
+    combined = webgm_stakes.combine_stakes([first, second], [7, 3], table)
+    assert combined["melt"].dims == ("stake_id", "time") and combined.sizes == {"stake_id": 2, "time": 4}
+    assert list(combined["stake_id"].values) == [7, 3]
+    assert list(combined["stake_name"].values) == ["N", "C"]
+    assert "elevation" in combined.coords and combined["ba_model"].dims == ("stake_id",)
+    assert combined.attrs == {"glacier": "Wolverine"}
+    assert combined["melt"].attrs["units"] == "kg m^-2 s^-1"
+    by_name = combined.set_index(stake_id="stake_name")
+    np.testing.assert_array_equal(by_name["melt"].sel(stake_id="C"), [np.nan, np.nan, 5.0, 6.0])
+    np.testing.assert_array_equal(by_name["melt"].sel(stake_id="N"), [1.0, 2.0, 3.0, np.nan])

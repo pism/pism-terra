@@ -62,7 +62,8 @@ def write_tables(folder):
         "density",
         "balance_code",
     ]
-    pd.DataFrame(rows, columns=columns).to_csv(folder / "mass_balance_point.csv", index=False)
+    points = pd.DataFrame(rows, columns=columns)
+    points.assign(id=4700 + points.index).to_csv(folder / "mass_balance_point.csv", index=False)
     pd.DataFrame(
         {
             "glacier_id": [332, 332, 332],
@@ -85,11 +86,14 @@ def test_stake_season(tmp_path):
     write_tables(tmp_path)
     points, seasons = stakes.read_points(tmp_path, 332), stakes.read_seasons(tmp_path, 332)
     assert set(points["glacier_id"]) == {332}
+    assert stakes.stakes_of(points, 2020) == ["15S1", "16C", "29C"]
+    assert not stakes.stakes_of(points, 2019)
 
     own = stakes.stake_season(points, seasons, "15S1", 2020)
     assert (own["annual"], own["winter"], own["density"], own["elevation"]) == (-1.4, 0.85, 416.0, 1356.0)
     assert (own["spring"], own["fall"]) == (pd.Timestamp("2020-05-09"), pd.Timestamp("2020-09-10"))
     assert not own["notes"]
+    assert own["id"] == 4700
 
     near = stakes.stake_season(points, seasons, "16C", 2020)
     assert near["winter"] == 0.97
