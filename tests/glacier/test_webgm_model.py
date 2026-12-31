@@ -376,7 +376,10 @@ def test_a_year_stays_physical(year):
     assert 0.0 <= float(out["albedo"].min()) and float(out["albedo"].max()) <= 1.0
     for name in ("snow_depth", "snow_mass", "melt", "refreeze", "runoff", "snowfall", "rainfall", "shortwave_net"):
         assert float(out[name].min()) >= -1e-12, name
-    assert np.all(np.isfinite(out[list(webgm_model.OUTPUT_UNITS)].to_dataarray().values))
+    # There is no water table without a firn aquifer.
+    names = [name for name in webgm_model.OUTPUT_UNITS if name != "water_table_depth"]
+    assert np.all(np.isfinite(out[names].to_dataarray().values))
+    assert np.all(np.isnan(out["water_table_depth"].values))
 
 
 def test_layers_are_saved_by_time_and_depth(year):
@@ -915,3 +918,111 @@ def test_station_forcing(tmp_path):
     station.loc[station.index[40:70], "air_temperature"] = np.nan
     with pytest.raises(ValueError, match="air_temperature has a gap of 30 hours"):
         webgm_forcing.station_forcing(station, *args)
+
+
+# -- spin-up and the firn aquifer ---------------------------------------------
+
+
+def test_spin_up_repeats_the_forcing_until_the_column_is_steady():
+    """Loop a forcing until the ice stops warming, and hand the column on to a run."""
+    forcing = constant_forcing(steps=16, step="3h", air_temperature=263.15)
+    parameters = webgm_model.Parameters(initial_temperature=Q(250.0, "K"))
+    site = (LATITUDE, LONGITUDE, ELEVATION)
+
+    column, summary = webgm_model.spin_up(forcing, *site, parameters, maximum_loops=3)
+    assert summary.attrs["loops"] == 3 and summary.attrs["converged"] == 0
+    assert set(summary.data_vars) == set(webgm_model.SPIN_UP_UNITS) and summary.sizes["loop"] == 3
+    # The cold ice warms toward the air from loop to loop.
+    assert np.all(np.diff(summary["ice_temperature"].values) > 0)
+    np.testing.assert_allclose(summary.attrs["years_per_loop"], 2.0 / 365.25)
+    # Three loops are one run three times as long.
+    long = xr.concat([forcing] * 3, dim="time").assign_coords(time=pd.date_range("2000-01-01", periods=48, freq="3h"))
+    out = webgm_model.run(long, *site, parameters)
+    np.testing.assert_allclose(column.surface_temperature, float(out["surface_temperature"][-1]), rtol=1e-12)
+    # The column carries on where the spin-up left it.
+    after = webgm_model.run(forcing, *site, parameters, column=column)
+    assert abs(float(after["surface_temperature"][0]) - float(out["surface_temperature"][-1])) < 1.0
+
+    _, loose = webgm_model.spin_up(forcing, *site, parameters, temperature_tolerance=Q(50.0, "K"))
+    assert loose.attrs["loops"] == 1 and loose.attrs["converged"] == 1
+    with pytest.raises(ValueError, match="maximum_loops"):
+        webgm_model.spin_up(forcing, *site, parameters, maximum_loops=0)
+
+
+def test_set_snow_replaces_the_snow_and_keeps_the_firn():
+    """Put a measured snowpack on a column and take it off again."""
+    parameters = webgm_model.Parameters(initial_firn_depth=Q(3.0, "m"), initial_snow_depth=Q(0.5, "m"))
+    column = webgm_model.initialize(parameters, Q(265.0, "K"))
+    firn = column.mass[column.snow_layers : column.porous].copy()
+
+    webgm_model.set_snow(column, Q(2.0, "m"), Q(400.0, "kg m^-3"))
+    snow = column.snow_layers
+    assert snow > 1 and column.firn_layers == 3 and len(column.age) == column.porous
+    np.testing.assert_allclose(column.thickness[:snow].sum(), 2.0)
+    np.testing.assert_allclose(column.mass[:snow].sum(), 800.0)
+    np.testing.assert_allclose(column.mass[snow : column.porous], firn)
+    np.testing.assert_allclose(column.surface_temperature, 265.0)
+    assert len(column.mass) == len(column.enthalpy) == len(column.thickness)
+
+    webgm_model.set_snow(column, Q(0.0, "m"), Q(400.0, "kg m^-3"))
+    assert column.snow_layers == 0 and column.firn_layers == 3
+    np.testing.assert_allclose(column.mass[:3], firn)
+
+
+def test_the_aquifer_fills_from_the_ice_up_and_drains_sideways():
+    """Fill four metres of firn with water from the bottom, drain it, and flood it."""
+    parameters = webgm_model.Parameters(
+        initial_firn_depth=Q(4.0, "m"), initial_firn_density=Q(800.0, "kg m^-3"), firn_aquifer=True
+    )
+    settings = webgm_model._Settings.from_parameters(parameters)  # pylint: disable=protected-access
+    column = webgm_model.initialize(parameters, Q(T_FREEZE, "K"))
+    pores = 1000.0 * (1.0 - 800.0 / 917.0)
+    held = 0.03 * 800.0
+    # More than the lowest layer has room for.
+    column.mass[3] += 200.0
+    before = float(column.mass.sum())
+    with webgm.si_values():
+        overflow, drainage, storage, water_table = webgm_model._aquifer(  # pylint: disable=protected-access
+            column, settings, 3600.0
+        )
+    saturated = 1.0 + (200.0 - pores - held) / (pores - held)
+    expected = 1000.0 * 4.9e-5 * 0.1 / 300.0 * saturated * 3600.0
+    assert overflow == 0.0
+    np.testing.assert_allclose(drainage, expected, rtol=1e-3)
+    np.testing.assert_allclose(storage, 200.0 - 2.0 * held - drainage, rtol=1e-3)
+    np.testing.assert_allclose(water_table, 4.0 - saturated, rtol=1e-3)
+    np.testing.assert_allclose(float(column.mass.sum()), before - drainage)
+    # The lowest layer is still full: the water table falls from the top.
+    np.testing.assert_allclose(column.mass[3], 800.0 + pores, rtol=1e-3)
+
+    column.mass[3] += 1000.0
+    before = float(column.mass.sum())
+    with webgm.si_values():
+        overflow, drainage, _, water_table = webgm_model._aquifer(  # pylint: disable=protected-access
+            column, settings, 3600.0
+        )
+    assert overflow > 0.0 and water_table < 1e-9
+    np.testing.assert_allclose(float(column.mass.sum()), before - drainage - overflow)
+
+
+def test_firn_with_an_aquifer_keeps_the_meltwater_the_ice_stops():
+    """Melt temperate firn with and without an aquifer; the budgets close either way."""
+    forcing = constant_forcing(steps=24 * 10, air_temperature=278.15, shortwave_down=300.0, longwave_down=320.0)
+    start = {"initial_firn_depth": Q(5.0, "m"), "initial_temperature": Q(T_FREEZE, "K")}
+    shed = run(forcing, **start)
+    kept = run(forcing, firn_aquifer=True, **start)
+    step = 3600.0
+    assert np.all(np.isnan(shed["water_table_depth"].values)) and float(shed["aquifer_drainage"].max()) == 0.0
+    # Water stands on the ice and the water table rises through the firn.
+    table = kept["water_table_depth"].dropna("time").values
+    assert len(table) > 100 and table[-1] < table[0] < 5.0
+    assert float(kept["aquifer_storage"][-1]) > 10.0
+    drained = float(kept["aquifer_drainage"].sum()) * step
+    assert 0.0 < drained <= float(kept["runoff"].sum()) * step
+    assert float(kept["runoff"].sum()) < float(shed["runoff"].sum())
+    for out in (shed, kept):
+        np.testing.assert_allclose(out["mass_residual"].values, 0.0, atol=1e-9)
+        np.testing.assert_allclose(out["energy_residual"].values, 0.0, atol=50.0)
+    # Snow on bare ice sheds its water along the ice, aquifer or not.
+    snow = {"initial_snow_depth": Q(1.0, "m"), "initial_temperature": Q(T_FREEZE, "K")}
+    np.testing.assert_allclose(run(forcing, firn_aquifer=True, **snow)["runoff"], run(forcing, **snow)["runoff"])

@@ -25,7 +25,10 @@ One column of snow layers, and firn layers where snow outlasts the summer,
 over a fixed depth of ice, at one point on a glacier, stepped through a forcing series (Ding et al., 2017,
 doi:10.1002/2016WR018865). The parameterizations are those of
 :mod:`pism_terra.glacier.webgm`; this module adds what the paper's section 2
-and Appendix B describe, and :func:`run` is the entry point.
+and Appendix B describe, and :func:`run` is the entry point. :func:`spin_up` repeats a reference
+forcing until the firn and the temperature of the ice are steady, and
+returns the column for :func:`run` to start from; :func:`set_snow` puts a
+measured snowpack on it.
 
 **State.** Each layer carries its enthalpy and total mass per area, and its
 thickness. Ice mass, liquid mass and temperature follow from those two
@@ -89,6 +92,18 @@ layers are tidied up.
   constant when it is at the surface. The lowest firn layers that reach
   :attr:`Parameters.firn_ice_density` join the ice, and the water they hold
   runs off. PEBSI turns any such firn layer into ice, not only the lowest.
+- *A firn aquifer* is not in the paper either, and is off unless
+  :attr:`Parameters.firn_aquifer` is set. In the paper water a layer cannot
+  hold, and the layer below has no room for, runs off from that layer.
+  With the aquifer, under firn, it moves on down to the ice, which is
+  watertight, and fills the pores from there up; the water table is the
+  top of the filled firn. The aquifer drains sideways as Darcy flow
+  (:func:`_aquifer`). Snow and firn compact as if that water were not
+  there, which presses it out. Its water freezes like any other when the
+  winter's cold reaches it. The defaults are the conductivity Schneider
+  (1999) measured on Storglaciaren and a guessed slope and length; water
+  crosses the firn within a step, so the days it takes in nature to reach
+  the water table are not there. Snow on bare ice sheds its water as before.
 
 **What the paper does not specify** and is chosen here: the thicknesses of
 the ice layers, when snow layers are merged, and when a snowfall event ends
@@ -110,6 +125,7 @@ import pint
 import pint_xarray  # noqa: F401  # pylint: disable=unused-import
 import xarray as xr
 from scipy.linalg import solve_banded
+from tqdm.auto import tqdm
 
 from pism_terra.glacier import webgm
 from pism_terra.glacier.webgm import ureg
@@ -160,6 +176,9 @@ OUTPUT_UNITS = {
     "runoff": "kg m^-2 s^-1",
     "surface_mass_balance": "kg m^-2 s^-1",
     "ice_supply": "kg m^-2 s^-1",
+    "aquifer_storage": "kg m^-2",
+    "aquifer_drainage": "kg m^-2 s^-1",
+    "water_table_depth": "m",
     "energy_residual": "J m^-2",
     "mass_residual": "kg m^-2",
     "iterations": "1",
@@ -202,6 +221,9 @@ _LONG_NAMES = {
     "runoff": "liquid water leaving the column",
     "surface_mass_balance": "snowfall plus rainfall less sublimation and runoff",
     "ice_supply": "ice added at the bottom to keep the ice column's depth; not part of the mass balance",
+    "aquifer_storage": "liquid water of the firn aquifer beyond what the firn holds by itself, at the end of the step",
+    "aquifer_drainage": "liquid water leaving the firn aquifer sideways; part of the runoff",
+    "water_table_depth": "depth of the water table of the firn aquifer below the surface; NaN without one",
     "energy_residual": "change of the column's enthalpy less the energy through its boundaries",
     "mass_residual": "change of the column's mass less the mass through its boundaries",
     "iterations": "Newton iterations of the energy solve",
@@ -284,6 +306,16 @@ class Parameters:
     initial_temperature : pint.Quantity or None
         Temperature of every layer at the start; when None, the mean air
         temperature of the forcing, but no warmer than the freezing point.
+    firn_aquifer : bool
+        Whether water that reaches the ice under firn collects there, as an
+        aquifer that drains sideways, in place of running off at once.
+    aquifer_conductivity : pint.Quantity
+        Hydraulic conductivity of the saturated firn.
+    aquifer_slope : pint.Quantity
+        Slope of the water table, as the sine of its angle.
+    aquifer_length : pint.Quantity
+        Distance along the slope over which the aquifer drains, to the
+        crevasses or the edge of the firn.
     """
 
     ice_albedo: pint.Quantity = ureg.Quantity(0.3, "dimensionless")
@@ -313,6 +345,10 @@ class Parameters:
     initial_firn_depth: pint.Quantity = ureg.Quantity(0.0, "m")
     initial_firn_density: pint.Quantity = ureg.Quantity(700.0, "kg m^-3")
     initial_temperature: pint.Quantity | None = None
+    firn_aquifer: bool = False
+    aquifer_conductivity: pint.Quantity = ureg.Quantity(4.9e-5, "m s^-1")
+    aquifer_slope: pint.Quantity = ureg.Quantity(0.1, "dimensionless")
+    aquifer_length: pint.Quantity = ureg.Quantity(300.0, "m")
 
 
 @dataclass(frozen=True)
@@ -350,6 +386,11 @@ class _Settings:
         Enthalpy, J m^-2.
     maximum_iterations, transfer_iterations : int
         Counts.
+    firn_aquifer : bool
+        Whether water collects on the ice under firn.
+    aquifer_rate : float
+        Part of the saturated thickness that drains per time, s^-1: the
+        conductivity times the slope over the length.
     """
 
     ice_albedo: float
@@ -374,6 +415,8 @@ class _Settings:
     enthalpy_tolerance: float
     maximum_iterations: int
     transfer_iterations: int
+    firn_aquifer: bool = False
+    aquifer_rate: float = 0.0
 
     @classmethod
     def from_parameters(cls, parameters: Parameters) -> "_Settings":
@@ -415,6 +458,12 @@ class _Settings:
             enthalpy_tolerance=float(parameters.enthalpy_tolerance.to("J m^-2").magnitude),
             maximum_iterations=int(parameters.maximum_iterations),
             transfer_iterations=int(parameters.transfer_iterations),
+            firn_aquifer=bool(parameters.firn_aquifer),
+            aquifer_rate=float(
+                (parameters.aquifer_conductivity * parameters.aquifer_slope / parameters.aquifer_length)
+                .to("s^-1")
+                .magnitude
+            ),
         )
 
 
@@ -527,6 +576,68 @@ def _phases(enthalpy: np.ndarray, mass: np.ndarray) -> tuple[np.ndarray, np.ndar
     return ice, mass - ice, temperature, slope
 
 
+def _snow_stack(depth: float) -> list[float]:
+    """
+    Split a depth of snow into layers, thin at the surface and thicker below.
+
+    Parameters
+    ----------
+    depth : float
+        Depth of the snow, m; positive.
+
+    Returns
+    -------
+    list of float
+        Thicknesses of the layers, from the surface down, m.
+    """
+    snow: list[float] = []
+    for layer in (0.02, 0.03, 0.05, 0.1, 0.2):
+        if depth - sum(snow) > 2.0 * layer:
+            snow.append(layer)
+    snow.append(depth - sum(snow))
+    return snow
+
+
+def set_snow(column: Column, depth: pint.Quantity, density: pint.Quantity) -> None:
+    """
+    Replace the snow of a column by a snowpack of a given depth and density.
+
+    For a run that starts from a measured snowpack on a column that was
+    spun up: the firn and the ice are kept as they are. The new snow is dry
+    and has the mean temperature of the snow it replaces, or that of the
+    surface where there was none.
+
+    Parameters
+    ----------
+    column : Column
+        The column, changed in place.
+    depth : pint.Quantity
+        Depth of the snow; none is left when it is zero.
+    density : pint.Quantity
+        Density of the snow.
+    """
+    old = column.snow_layers
+    kelvin = column.surface_temperature
+    if old:
+        temperature = _phases(column.enthalpy[:old], column.mass[:old])[2]
+        kelvin = float(np.average(temperature, weights=column.mass[:old]))
+    kelvin = min(kelvin, _T_FREEZE)
+    metres = float(depth.to("m").magnitude)
+    snow = np.asarray(_snow_stack(metres)) if metres > 0.0 else np.zeros(0)
+    mass = float(density.to("kg m^-3").magnitude) * snow
+    column.thickness = np.concatenate([snow, column.thickness[old:]])
+    column.mass = np.concatenate([mass, column.mass[old:]])
+    column.enthalpy = np.concatenate([mass * (_C_ICE * (kelvin - _T_FREEZE) - _L_FUSION), column.enthalpy[old:]])
+    column.age = np.concatenate([np.zeros(len(snow)), column.age[old:]])
+    column.snow_layers = len(snow)
+    column.in_event = False
+    column.dry_time = 0.0
+    if len(snow):
+        with webgm.si_values():
+            column.albedo = max(float(webgm.fresh_snow_albedo(webgm.snow_grain_diameter(density))), column.albedo)
+    column.surface_temperature = float(_phases(column.enthalpy[:1], column.mass[:1])[2][0])
+
+
 def initialize(parameters: Parameters, temperature: pint.Quantity) -> Column:
     """
     Set up a column of ice, and snow if asked for, at one temperature.
@@ -567,12 +678,7 @@ def initialize(parameters: Parameters, temperature: pint.Quantity) -> Column:
     depth = float(parameters.initial_snow_depth.to("m").magnitude)
     if depth > 0.0:
         density = float(parameters.initial_snow_density.to("kg m^-3").magnitude)
-        # Thin at the surface, thicker below, like the ice.
-        snow: list[float] = []
-        for layer in (0.02, 0.03, 0.05, 0.1, 0.2):
-            if depth - sum(snow) > 2.0 * layer:
-                snow.append(layer)
-        snow.append(depth - sum(snow))
+        snow = _snow_stack(depth)
         thickness = np.concatenate([snow, thickness])
         mass = np.concatenate([density * np.asarray(snow), mass])
         snow_layers = len(snow)
@@ -911,6 +1017,86 @@ def _solve_energy(
     return current, fluxes, -settings.maximum_iterations
 
 
+def _aquifer(
+    column: Column, settings: _Settings, step: float, squeeze: np.ndarray | None = None
+) -> tuple[float, float, float, float]:
+    """
+    Let water collect in the firn on the ice, and drain sideways.
+
+    The ice is taken to be watertight. Water beyond what the pores of a
+    layer have room for is passed to the layer above, from the bottom up,
+    so the snow and firn fill from the ice surface; what the top layer
+    cannot take runs off. The saturated thickness is counted from the ice
+    up to the first layer that is not full, of which the filled part
+    counts. The aquifer loses water as Darcy flow down the slope of the
+    water table does over the length it drains across,
+    ``conductivity * slope * saturated thickness / length``, taken from the
+    water table down.
+
+    Parameters
+    ----------
+    column : Column
+        The column, with at least one firn layer; changed in place.
+    settings : _Settings
+        The settings.
+    step : float
+        Time step, s.
+    squeeze : numpy.ndarray or None, optional
+        For the layers from the surface down, the part of its thickness
+        each is left with once the water that compaction presses out of it
+        has gone; none is pressed out when None.
+
+    Returns
+    -------
+    tuple of float
+        The water that ran off at the surface and the water drained
+        sideways, kg m^-2; the water left in the aquifer beyond what the
+        firn holds by itself, kg m^-2; and the depth of the water table
+        below the surface, m, NaN without an aquifer.
+    """
+    porous = column.porous
+    thickness = column.thickness[:porous]
+    ice, liquid, _, _ = _phases(column.enthalpy[:porous], column.mass[:porous])
+    if squeeze is not None and len(squeeze):
+        count = min(len(squeeze), porous)
+        kept = np.minimum(liquid, np.asarray(webgm.holding_capacity(ice / thickness)) * ice)[:count]
+        thickness[:count] = np.maximum(thickness[:count] * squeeze[:count], ice[:count] / _RHO_ICE + kept / _RHO_WATER)
+    pores = np.maximum(_RHO_WATER * (thickness - ice / _RHO_ICE), 0.0)
+    surplus = 0.0
+    for index in range(porous - 1, -1, -1):
+        liquid[index] += surplus
+        surplus = max(float(liquid[index] - pores[index]), 0.0)
+        liquid[index] -= surplus
+    overflow = surplus
+
+    held = np.minimum(np.asarray(webgm.holding_capacity(ice / thickness)) * ice, pores)
+    free = np.maximum(liquid - held, 0.0)
+    room = pores - held
+    # A layer without room for free water is as good as full.
+    filled = np.where(room > _EMPTY, free / np.maximum(room, _EMPTY), 1.0)
+    saturated = 0.0
+    top = porous
+    for index in range(porous - 1, -1, -1):
+        if filled[index] <= 0.0:
+            break
+        saturated += float(filled[index] * thickness[index])
+        top = index
+        if filled[index] < 1.0 - 1e-9:
+            break
+    storage = float(free[top:].sum())
+    drainage = min(_RHO_WATER * settings.aquifer_rate * saturated * step, storage)
+    left = drainage
+    for index in range(top, porous):
+        taken = min(left, float(free[index]))
+        liquid[index] -= taken
+        left -= taken
+        if left <= 0.0:
+            break
+    column.mass[:porous] = ice + liquid
+    water_table = max(float(thickness.sum()) - saturated, 0.0) if saturated > 0.0 else np.nan
+    return overflow, drainage, storage - drainage, water_table
+
+
 def step_column(column: Column, forcing: dict[str, float], step: float, settings: _Settings) -> dict[str, float]:
     """
     Advance a column by one time step, in place.
@@ -978,19 +1164,27 @@ def step_column(column: Column, forcing: dict[str, float], step: float, settings
     underlying = settings.firn_albedo if column.firn_layers else settings.ice_albedo
 
     # Snow and firn compact under metamorphism and their own weight (eqs. A1-A5).
+    squeeze = np.ones(0)
     if porous:
         top = slice(0, porous)
         load = _GRAVITY * (np.cumsum(column.mass[top]) - 0.5 * column.mass[top])
+        # The water of an aquifer does not stiffen the firn: it is pressed out
+        # of the pores as they close. The layers keep room for it until
+        # _aquifer has moved it on, and shrink there by what is noted here.
+        water = liquid[top]
+        if settings.firn_aquifer and column.firn_layers:
+            water = np.minimum(water, np.asarray(webgm.holding_capacity(ice[top] / column.thickness[top])) * ice[top])
         rate = webgm.compaction_metamorphism(
             temperature[top],
             ice[top] / column.thickness[top],
             liquid[top] / column.thickness[top],
             settings.compaction,
         ) + webgm.compaction_overburden(
-            temperature[top], column.mass[top] / column.thickness[top], load, settings.compaction
+            temperature[top], (ice[top] + water) / column.thickness[top], load, settings.compaction
         )
-        solid = ice[top] / _RHO_ICE + liquid[top] / _RHO_WATER
-        column.thickness[top] = np.maximum(column.thickness[top] * np.exp(rate * step), solid)
+        compacted = np.maximum(column.thickness[top] * np.exp(rate * step), ice[top] / _RHO_ICE + water / _RHO_WATER)
+        column.thickness[top] = np.maximum(compacted, ice[top] / _RHO_ICE + liquid[top] / _RHO_WATER)
+        squeeze = compacted / column.thickness[top]
 
     # Albedo (section 3.1).
     melting = bool(liquid[0] > 0.0 or temperature[0] >= _T_FREEZE)
@@ -1097,6 +1291,10 @@ def step_column(column: Column, forcing: dict[str, float], step: float, settings
     # Liquid water: infiltration and runoff, from the top down (eqs. A10-A13).
     runoff = 0.0
     heat_lost = 0.0
+    # Under firn the water can collect on the ice (see _aquifer); snow on bare
+    # ice sheds it along the ice surface, as in the paper.
+    aquifer = settings.firn_aquifer and column.firn_layers > 0
+    drainage, storage, water_table = 0.0, 0.0, np.nan
     layers = len(column.mass)
     for index in range(layers):
         if column.enthalpy[index] > 0.0:
@@ -1109,13 +1307,25 @@ def step_column(column: Column, forcing: dict[str, float], step: float, settings
             continue
         layer_ice, layer_liquid, _, _ = _phases(column.enthalpy[index], column.mass[index])
         if index >= porous:
-            # Ice holds no liquid water.
-            runoff += float(layer_liquid)
+            # Ice holds no liquid water: it goes to the aquifer on top of it, or runs off.
+            if aquifer:
+                column.mass[porous - 1] += layer_liquid
+            else:
+                runoff += float(layer_liquid)
             column.mass[index] -= layer_liquid
             continue
         bulk = layer_ice / column.thickness[index]
         excess = float(layer_liquid - webgm.holding_capacity(bulk) * layer_ice)
         if excess <= 0.0:
+            continue
+        if aquifer:
+            # All of it moves on, into wet layers too; what the layers below
+            # have no room for comes back up in _aquifer.
+            if index + 1 < porous:
+                grain = webgm.snow_grain_diameter(bulk) if bulk > 0.0 else _ICE_GRAIN
+                flow = min(excess, float(webgm.potential_infiltration(grain, bulk)) * _RHO_WATER * step)
+                column.mass[index] -= flow
+                column.mass[index + 1] += flow
             continue
         infiltration = 0.0
         if index + 1 < porous:
@@ -1127,6 +1337,9 @@ def step_column(column: Column, forcing: dict[str, float], step: float, settings
             column.mass[index + 1] += infiltration
         column.mass[index] -= excess
         runoff += excess - infiltration
+    if aquifer:
+        overflow, drainage, storage, water_table = _aquifer(column, settings, step, squeeze)
+        runoff += overflow + drainage
 
     # The accumulation season starts once enough snow has fallen within a few
     # days late in the year: the snow of the season before becomes firn.
@@ -1189,6 +1402,9 @@ def step_column(column: Column, forcing: dict[str, float], step: float, settings
         "runoff": runoff / step,
         "surface_mass_balance": (snow + rain - sublimed - runoff) / step,
         "ice_supply": supply / step,
+        "aquifer_storage": storage,
+        "aquifer_drainage": drainage / step,
+        "water_table_depth": water_table,
         "energy_residual": float(column.enthalpy.sum()) - enthalpy_start - energy_in,
         "mass_residual": float(column.mass.sum()) - mass_start - mass_in,
         "iterations": float(iterations),
@@ -1320,6 +1536,7 @@ def run(
     elevation: pint.Quantity,
     parameters: Parameters | None = None,
     column: Column | None = None,
+    progress: bool | str = False,
 ) -> xr.Dataset:
     """
     Run the column model through a forcing series.
@@ -1340,6 +1557,8 @@ def run(
     column : Column or None, optional
         A column to continue from; it is changed in place. When None, one
         is set up from the parameters.
+    progress : bool or str, optional
+        Show a progress bar over the steps; a string is its label.
 
     Returns
     -------
@@ -1373,7 +1592,8 @@ def run(
     slots = snow_slots + len(settings.ice_thickness)
     layers = {name: np.full((steps, slots), np.nan) for name in LAYER_UNITS}
     with webgm.si_values():
-        for index in range(steps):
+        label = progress if isinstance(progress, str) else "WEB-GM"
+        for index in tqdm(range(steps), desc=label, unit="step", disable=not progress):
             current = {name: float(values[index]) for name, values in series.items()}
             for name, value in step_column(column, current, step, settings).items():
                 output[name][index] = value
@@ -1423,3 +1643,168 @@ def run(
         }
     )
     return result
+
+
+#: What :func:`spin_up` records of each loop, and its units.
+SPIN_UP_UNITS = {
+    "firn_depth": "m",
+    "firn_mass": "kg m^-2",
+    "firn_layers": "1",
+    "snow_mass": "kg m^-2",
+    "ice_temperature": "K",
+    "surface_mass_balance": "kg m^-2 s^-1",
+    "melt": "kg m^-2 s^-1",
+    "refreeze": "kg m^-2 s^-1",
+    "runoff": "kg m^-2 s^-1",
+    "steps_not_converged": "1",
+}
+
+_SPIN_UP_LONG_NAMES = {
+    "firn_depth": "depth of the firn at the end of the loop",
+    "firn_mass": "mass of the firn layers, ice and liquid, at the end of the loop",
+    "firn_layers": "firn layers at the end of the loop",
+    "snow_mass": "mass of the snow layers, ice and liquid, at the end of the loop",
+    "ice_temperature": "mean temperature of the ice layers at the end of the loop",
+    "surface_mass_balance": "snowfall plus rainfall less sublimation and runoff, mean of the loop",
+    "melt": "ice turned to liquid water, mean of the loop",
+    "refreeze": "liquid water turned to ice, mean of the loop",
+    "runoff": "liquid water leaving the column, mean of the loop",
+    "steps_not_converged": "steps of the loop in which the energy solve did not converge",
+}
+
+
+def spin_up(
+    forcing: xr.Dataset,
+    latitude: pint.Quantity,
+    longitude: pint.Quantity,
+    elevation: pint.Quantity,
+    parameters: Parameters | None = None,
+    column: Column | None = None,
+    *,
+    maximum_loops: int = 30,
+    firn_tolerance: float = 0.01,
+    temperature_tolerance: pint.Quantity = ureg.Quantity(0.05, "K"),
+    progress: bool | str = False,
+) -> tuple[Column, xr.Dataset]:
+    """
+    Run a reference forcing over and over until the column no longer changes.
+
+    This is how firn models are started (IMAU-FDM, the Community Firn
+    Model, GEMB): the forcing of a reference period is repeated until the
+    firn has been replaced by what the model itself makes of that climate.
+    Here the loops stop when, from the end of one loop to the end of the
+    next, the mass of the firn and the temperature of every ice layer have
+    stopped changing. Where no firn forms that leaves the temperature of
+    the ice to settle.
+
+    The forcing should span several whole years, so that one year's weather
+    does not set the firn, and end at the time of year the run that follows
+    starts.
+
+    Parameters
+    ----------
+    forcing : xarray.Dataset
+        The reference forcing, as for :func:`run`.
+    latitude, longitude : pint.Quantity
+        Position of the site.
+    elevation : pint.Quantity
+        Surface elevation of the site.
+    parameters : Parameters or None, optional
+        The settings; the defaults when None.
+    column : Column or None, optional
+        A column to start from; it is changed in place. When None, one is
+        set up from the parameters.
+    maximum_loops : int, optional
+        Most loops run.
+    firn_tolerance : float, optional
+        Largest change of the firn mass from one loop to the next, as a
+        fraction of the firn mass, at which the firn counts as steady.
+    temperature_tolerance : pint.Quantity, optional
+        Largest change of the temperature of an ice layer from one loop to
+        the next at which the ice counts as steady.
+    progress : bool or str, optional
+        Show a progress bar over the steps of each loop; a string is its label.
+
+    Returns
+    -------
+    tuple
+        The column at the end of the last loop, and the variables of
+        :data:`SPIN_UP_UNITS` along ``loop``, with the attributes ``loops``,
+        ``converged`` (0 or 1) and ``years_per_loop``.
+
+    Raises
+    ------
+    ValueError
+        If ``maximum_loops`` is less than one.
+    """
+    if maximum_loops < 1:
+        raise ValueError(f"maximum_loops has to be at least 1, got {maximum_loops}")
+    parameters = Parameters() if parameters is None else parameters
+    settings = _Settings.from_parameters(parameters)
+    series, step = prepare_forcing(forcing, latitude, longitude, elevation)
+    if column is None:
+        start = parameters.initial_temperature
+        if start is None:
+            start = ureg.Quantity(min(float(series["air_temperature"].mean()), _T_FREEZE), "K")
+        column = initialize(parameters, start)
+    tolerance = float(temperature_tolerance.to("delta_degC").magnitude)
+
+    steps = len(series["air_temperature"])
+    ice_layers = len(settings.ice_thickness)
+    records: dict[str, list[float]] = {name: [] for name in SPIN_UP_UNITS}
+    converged = False
+    with webgm.si_values():
+        label = progress if isinstance(progress, str) else "spin-up"
+        for loop in range(1, maximum_loops + 1):
+            firn_before = float(column.mass[column.snow_layers : column.porous].sum())
+            ice_before = _phases(column.enthalpy[-ice_layers:], column.mass[-ice_layers:])[2]
+            # The years come round again: let this loop's autumns make firn.
+            column.firn_year = -1
+            totals = {name: 0.0 for name in ("surface_mass_balance", "melt", "refreeze", "runoff")}
+            failed = 0
+            steps_bar = tqdm(
+                range(steps),
+                desc=f"{label}, loop {loop} of at most {maximum_loops}",
+                unit="step",
+                leave=False,
+                disable=not progress,
+            )
+            for index in steps_bar:
+                current = {name: float(values[index]) for name, values in series.items()}
+                result = step_column(column, current, step, settings)
+                for name in totals:
+                    totals[name] += result[name]
+                failed += result["iterations"] < 0
+            firn = float(column.mass[column.snow_layers : column.porous].sum())
+            ice = _phases(column.enthalpy[-ice_layers:], column.mass[-ice_layers:])[2]
+            records["firn_depth"].append(float(column.thickness[column.snow_layers : column.porous].sum()))
+            records["firn_mass"].append(firn)
+            records["firn_layers"].append(float(column.firn_layers))
+            records["snow_mass"].append(float(column.mass[: column.snow_layers].sum()))
+            records["ice_temperature"].append(float(np.average(ice, weights=settings.ice_thickness)))
+            for name, total in totals.items():
+                records[name].append(total / steps)
+            records["steps_not_converged"].append(float(failed))
+            steady_firn = abs(firn - firn_before) <= firn_tolerance * max(firn, firn_before)
+            if steady_firn and float(np.max(np.abs(ice - ice_before))) <= tolerance:
+                converged = True
+                break
+
+    loops = len(records["firn_mass"])
+    if not converged:
+        logger.warning("the spin-up was not steady after %d loops", loops)
+    summary = xr.Dataset(
+        {
+            name: ("loop", np.asarray(values), {"units": SPIN_UP_UNITS[name], "long_name": _SPIN_UP_LONG_NAMES[name]})
+            for name, values in records.items()
+        },
+        coords={"loop": np.arange(1, loops + 1)},
+        attrs={
+            "title": "WEB-GM spin-up",
+            "loops": loops,
+            "converged": int(converged),
+            "years_per_loop": steps * step / (365.25 * 86400.0),
+            "time_step_s": step,
+        },
+    )
+    return column, summary

@@ -25,8 +25,10 @@ import numpy as np
 import pandas as pd
 import pytest
 import xarray as xr
+from pyproj import CRS, Transformer
 
-from pism_terra.glacier import webgm_stakes
+from pism_terra.glacier import webgm_model, webgm_stakes
+from pism_terra.glacier.webgm import ureg
 
 START, END = "2018-01-01", "2018-01-11"
 
@@ -183,3 +185,56 @@ def test_combine_stakes():
     by_name = combined.set_index(stake_id="stake_name")
     np.testing.assert_array_equal(by_name["melt"].sel(stake_id="C"), [np.nan, np.nan, 5.0, 6.0])
     np.testing.assert_array_equal(by_name["melt"].sel(stake_id="N"), [1.0, 2.0, 3.0, np.nan])
+
+
+def test_spin_up_and_aquifer_options(tmp_path):
+    """
+    Spin a stake up from a monthly CARRA2 file, with the options a stake script takes.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Folder for the CARRA2 file.
+    """
+    crs = CRS.from_epsg(3413)
+    longitude, latitude = 18.5, 67.9
+    x, y = Transformer.from_crs("EPSG:4326", crs, always_xy=True).transform(longitude, latitude)
+    time = pd.date_range("2000-01-15", periods=36, freq="MS") + pd.Timedelta(days=14)
+    shape = (len(time), 2, 2)
+    season = 263.15 - 10.0 * np.cos(2.0 * np.pi * (time.month.to_numpy() - 1) / 12.0)
+    monthly = xr.Dataset(
+        {
+            "air_temp": (("time", "y", "x"), np.broadcast_to(season[:, None, None], shape).copy(), {"units": "K"}),
+            "precipitation": (("time", "y", "x"), np.full(shape, 3.0), {"units": "kg m^-2 day^-1"}),
+            "orography": (("y", "x"), np.full((2, 2), 1400.0), {"units": "m"}),
+            "spatial_ref": ((), 0, {"crs_wkt": crs.to_wkt()}),
+        },
+        coords={"time": time, "y": [y - 1000.0, y + 1000.0], "x": [x - 1000.0, x + 1000.0]},
+    )
+    path = tmp_path / "carra2_test.nc"
+    monthly.to_netcdf(path)
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--lapse-rate", type=float, default=6.5)
+    webgm_stakes.add_spin_up_arguments(parser)
+    webgm_stakes.add_aquifer_arguments(parser)
+    args = parser.parse_args(
+        ["--spin-up", str(path), "--spin-up-years", "1", "--spin-up-loops", "2", "--firn-aquifer"]
+        + ["--aquifer-length", "100"]
+    )
+    settings = webgm_stakes.aquifer_parameters(args)
+    assert settings["firn_aquifer"] is True and settings["aquifer_length"].to("m").magnitude == 100.0
+    parameters = webgm_model.Parameters(**settings)
+
+    position = (ureg.Quantity(latitude, "degree"), ureg.Quantity(longitude, "degree"), ureg.Quantity(1500.0, "m"))
+    # The file ends in 2002: the year before the same day of the last year it reaches is repeated.
+    column, summary = webgm_stakes.spin_up_at(args, position, "2020-05-10 11:00", parameters)
+    assert summary.attrs["spin_up_start"] == "2001-05-10" and summary.attrs["spin_up_end"] == "2002-05-10"
+    assert summary.attrs["carra2_cell_elevation_m"] == 1400.0 and summary.attrs["time_step_s"] == 3 * 3600.0
+    assert 1 <= summary.attrs["loops"] <= 2 and column.snow_layers > 0
+    row = webgm_stakes.spin_up_row(summary)
+    assert row["spin up loops"] == summary.attrs["loops"] and row["firn depth"] >= 0.0
+
+    args.spin_up_years = 5
+    with pytest.raises(SystemExit, match="spin-up from 1997-05-10"):
+        webgm_stakes.spin_up_at(args, position, "2020-05-10", parameters)

@@ -47,6 +47,14 @@ temperature, which is moved to the stake's elevation with a fixed lapse
 rate. Air pressure is estimated from the elevation. The gauge records rain
 only, so no snow falls in these runs.
 
+With ``--spin-up`` and a monthly CARRA2 file of the staging step each stake
+starts from a column that was spun up: a forcing made from the ten years of
+CARRA2 before the run is repeated until the firn and the temperature of the
+ice are steady. The snow the spin-up leaves is replaced by the measured
+winter balance. Of that forcing only the monthly air temperature and
+precipitation are CARRA2's, the rest is synthetic, so the firn it leaves is
+a first guess. ``--firn-aquifer`` lets water collect in the firn on the ice.
+
 The stakes of a run share one output and one forcing file, along
 ``stake_id``, the number of the stake's point in the database, with the
 names in ``stake_name``.
@@ -66,7 +74,16 @@ import pandas as pd
 
 from pism_terra.glacier import webgm_forcing, webgm_model
 from pism_terra.glacier.webgm import ureg
-from pism_terra.glacier.webgm_stakes import WATER_DENSITY, balance_at, combine_stakes
+from pism_terra.glacier.webgm_stakes import (
+    WATER_DENSITY,
+    add_aquifer_arguments,
+    add_spin_up_arguments,
+    aquifer_parameters,
+    balance_at,
+    combine_stakes,
+    spin_up_at,
+    spin_up_row,
+)
 
 
 @dataclass(frozen=True)
@@ -376,9 +393,12 @@ def main(site: Site, argv: Sequence[str] | None = None) -> None:
         help="Use the albedo the station measured each day in place of the model's. It is that of the station's "
         "own surface, so it only suits stakes beside it.",
     )
+    add_spin_up_arguments(parser)
+    add_aquifer_arguments(parser)
     parser.add_argument("--weather", type=Path, default=Path(site.weather), help="Folder of the station files.")
     parser.add_argument("--wgms", type=Path, default=Path(site.wgms), help="Folder of the WGMS tables.")
     parser.add_argument("--output-dir", type=Path, default=Path(f"webgm_{name}"))
+    parser.add_argument("--no-progress", action="store_true", help="Show no progress bars.")
     args = parser.parse_args(argv)
 
     try:
@@ -389,7 +409,7 @@ def main(site: Site, argv: Sequence[str] | None = None) -> None:
     args.output_dir.mkdir(parents=True, exist_ok=True)
     station_elevation = site.station[0]
 
-    rows, described, outputs, forcings = [], [], [], []
+    rows, described, outputs, forcings, spin_ups = [], [], [], [], []
     stakes = args.stakes or stakes_of(points, args.year)
     if not stakes:
         raise SystemExit(f"{site.name} has no annual point balance in {args.year} in {args.wgms}")
@@ -447,13 +467,26 @@ def main(site: Site, argv: Sequence[str] | None = None) -> None:
                 initial_firn_density=ureg.Quantity(args.initial_firn_density, "kg m^-3"),
                 wind_height=height,
                 temperature_height=height,
+                **aquifer_parameters(args),
             )
-            output = webgm_model.run(forcing, *position, parameters)
+            column, spun = None, {}
+            if args.spin_up:
+                # The firn and the ice are the spin-up's; the snow is the measured winter balance.
+                column, summary = spin_up_at(
+                    args, position, first, parameters, not args.no_progress and f"stake {stake} spin-up"
+                )
+                webgm_model.set_snow(column, parameters.initial_snow_depth, parameters.initial_snow_density)
+                spin_ups.append(summary)
+                spun = spin_up_row(summary)
+            output = webgm_model.run(
+                forcing, *position, parameters, column=column, progress=not args.no_progress and f"stake {stake}"
+            )
             output.attrs.update(
                 glacier=site.name,
                 balance_year=args.year,
                 initial_firn_depth_m=args.initial_firn_depth,
                 initial_firn_density_kg_m3=args.initial_firn_density,
+                firn_aquifer=int(args.firn_aquifer),
                 lapse_rate_K_per_km=args.lapse_rate,
                 precipitation_factor=args.precipitation_factor,
                 measured_albedo=int(args.measured_albedo),
@@ -501,6 +534,7 @@ def main(site: Site, argv: Sequence[str] | None = None) -> None:
                     "albedo model": mean_albedo(shortwave, output["albedo"].to_numpy() * shortwave),
                     "albedo station": mean_albedo(shortwave, seen),
                     "not converged": output.attrs["steps_not_converged"],
+                    **spun,
                 }
             )
         except SystemExit as error:
@@ -522,7 +556,10 @@ def main(site: Site, argv: Sequence[str] | None = None) -> None:
     combined = combine_stakes(outputs, stake_ids, table.join(extra))
     combined.attrs["stakes_skipped"] = "; ".join(skipped)
     combined.to_netcdf(args.output_dir / f"{stem}.nc")
+    if spin_ups:
+        combine_stakes(spin_ups, stake_ids, position).to_netcdf(args.output_dir / f"{stem}_spin_up.nc")
     print(table.set_index("stake").round(2).to_string())
     if skipped:
         print(f"skipped {len(skipped)} of {len(stakes)} stakes: " + ", ".join(entry.split(":")[0] for entry in skipped))
-    print(f"{stem}.nc and {stem}_forcing.nc in {args.output_dir}/, the stakes along stake_id")
+    files = f"{stem}.nc, {stem}_forcing.nc" + (f", {stem}_spin_up.nc" if spin_ups else "")
+    print(f"{files} in {args.output_dir}/, the stakes along stake_id")

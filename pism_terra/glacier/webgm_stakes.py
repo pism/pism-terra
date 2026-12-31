@@ -43,6 +43,11 @@ forcing and the model's output, and prints which station each
 variable came from and the modelled balances at the stake's spring and fall
 dates beside the measured ones. The stakes of a run share the two files,
 along ``stake_id``, with their names in ``stake_name``.
+
+:func:`add_spin_up_arguments` and :func:`spin_up_at` give a stake script
+``--spin-up``: each stake then starts from a column spun up with a forcing
+made from monthly CARRA2, and the record of the loops goes to a third file.
+:func:`add_aquifer_arguments` gives it ``--firn-aquifer``.
 """
 
 from __future__ import annotations
@@ -51,10 +56,13 @@ import argparse
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pandas as pd
+import pint
 import xarray as xr
+from pyproj import CRS, Transformer
 
 from pism_terra.glacier import webgm_forcing, webgm_model
 from pism_terra.glacier.webgm import ureg
@@ -386,6 +394,195 @@ def combine_stakes(runs: Sequence[xr.Dataset], stake_ids: Sequence[int], table: 
     return combined
 
 
+def add_spin_up_arguments(parser: argparse.ArgumentParser) -> None:
+    """
+    Add the options of the spin-up to a parser.
+
+    Parameters
+    ----------
+    parser : argparse.ArgumentParser
+        The parser of a stake script.
+    """
+    group = parser.add_argument_group(
+        "spin-up",
+        "Start each stake from a column spun up with a forcing made from monthly CARRA2, repeated until the firn "
+        "and the temperature of the ice are steady. Only the monthly air temperature and precipitation are "
+        "CARRA2's; everything else of that forcing is synthetic.",
+    )
+    group.add_argument("--spin-up", type=Path, metavar="FILE", help="A carra2_<rgi id>.nc file of the staging step.")
+    group.add_argument("--spin-up-years", type=int, default=10, help="Years repeated, those up to the start.")
+    group.add_argument("--spin-up-loops", type=int, default=30, help="Most repetitions.")
+    group.add_argument("--spin-up-step", default="3h", help="Time step of the spin-up, a pandas frequency.")
+    group.add_argument(
+        "--spin-up-precipitation-factor", type=float, default=1.0, help="Multiplier of CARRA2's precipitation."
+    )
+    group.add_argument(
+        "--spin-up-carra2-bias",
+        action="store_true",
+        help="Add the correction of CARRA2's 2 m temperature that was fitted for Alaska.",
+    )
+
+
+def add_aquifer_arguments(parser: argparse.ArgumentParser) -> None:
+    """
+    Add the options of the firn aquifer to a parser.
+
+    Parameters
+    ----------
+    parser : argparse.ArgumentParser
+        The parser of a stake script.
+    """
+    defaults = webgm_model.Parameters()
+    group = parser.add_argument_group(
+        "firn aquifer", "Let water collect in the firn on the ice and drain sideways, where a stake has firn."
+    )
+    group.add_argument("--firn-aquifer", action="store_true", help="Turn the aquifer on.")
+    group.add_argument(
+        "--aquifer-conductivity",
+        type=float,
+        default=float(defaults.aquifer_conductivity.to("m s^-1").magnitude),
+        help="Hydraulic conductivity of the saturated firn, m s^-1.",
+    )
+    group.add_argument(
+        "--aquifer-slope",
+        type=float,
+        default=float(defaults.aquifer_slope.to("dimensionless").magnitude),
+        help="Slope of the water table, as the sine of its angle.",
+    )
+    group.add_argument(
+        "--aquifer-length",
+        type=float,
+        default=float(defaults.aquifer_length.to("m").magnitude),
+        help="Distance over which the aquifer drains, m.",
+    )
+
+
+def aquifer_parameters(args: argparse.Namespace) -> dict[str, Any]:
+    """
+    Turn the options of :func:`add_aquifer_arguments` into model settings.
+
+    Parameters
+    ----------
+    args : argparse.Namespace
+        The parsed arguments.
+
+    Returns
+    -------
+    dict
+        Keyword arguments of :class:`pism_terra.glacier.webgm_model.Parameters`.
+    """
+    return {
+        "firn_aquifer": args.firn_aquifer,
+        "aquifer_conductivity": ureg.Quantity(args.aquifer_conductivity, "m s^-1"),
+        "aquifer_slope": ureg.Quantity(args.aquifer_slope, "dimensionless"),
+        "aquifer_length": ureg.Quantity(args.aquifer_length, "m"),
+    }
+
+
+def spin_up_at(
+    args: argparse.Namespace,
+    position: tuple[pint.Quantity, pint.Quantity, pint.Quantity],
+    start: object,
+    parameters: webgm_model.Parameters,
+    progress: bool | str = False,
+) -> tuple[webgm_model.Column, xr.Dataset]:
+    """
+    Spin a column up at a stake with the options of :func:`add_spin_up_arguments`.
+
+    The forcing is :func:`pism_terra.glacier.webgm_forcing.synthetic_forcing`
+    of the CARRA2 cell nearest the stake, with the air temperature moved
+    from the cell's elevation to the stake's with ``args.lapse_rate``. It
+    covers the ``args.spin_up_years`` years that end on the day the run
+    starts, or on that day of the last year the file reaches.
+
+    Parameters
+    ----------
+    args : argparse.Namespace
+        The parsed arguments, with ``lapse_rate`` and those of the spin-up.
+    position : tuple of pint.Quantity
+        Latitude, longitude and elevation of the stake.
+    start : object
+        The time the run starts, anything ``pandas.Timestamp`` reads.
+    parameters : pism_terra.glacier.webgm_model.Parameters
+        The settings of the model.
+    progress : bool or str, optional
+        Show a progress bar over the steps of each loop; a string is its label.
+
+    Returns
+    -------
+    tuple
+        The column, and the record of the loops as
+        :func:`pism_terra.glacier.webgm_model.spin_up` returns it, with the
+        period in its attributes.
+
+    Raises
+    ------
+    SystemExit
+        If the file does not hold the years asked for.
+    """
+    latitude, longitude, elevation = position
+    with xr.open_dataset(args.spin_up, decode_coords="all") as ds:
+        crs = CRS.from_wkt(ds["spatial_ref"].attrs["crs_wkt"])
+        last = pd.Timestamp(ds["time"].values[-1]).to_period("M").end_time
+    x, y = Transformer.from_crs("EPSG:4326", crs, always_xy=True).transform(
+        float(longitude.to("degree").magnitude), float(latitude.to("degree").magnitude)
+    )
+    monthly, _, _, cell = webgm_forcing.carra2_point(args.spin_up, x, y)
+    monthly["precipitation"] = monthly["precipitation"] * args.spin_up_precipitation_factor
+    end = pd.Timestamp(start).normalize()
+    while end > last:
+        end -= pd.DateOffset(years=1)
+    begin = end - pd.DateOffset(years=args.spin_up_years)
+    try:
+        forcing = webgm_forcing.synthetic_forcing(
+            monthly,
+            latitude,
+            longitude,
+            elevation,
+            begin.strftime("%Y-%m-%d"),
+            end.strftime("%Y-%m-%d"),
+            step=args.spin_up_step,
+            source_elevation=cell,
+            lapse_rate=ureg.Quantity(args.lapse_rate, "delta_degC / km"),
+            bias=webgm_forcing.Carra2Bias() if args.spin_up_carra2_bias else None,
+        )
+    except ValueError as error:
+        raise SystemExit(f"spin-up from {begin:%Y-%m-%d} to {end:%Y-%m-%d}: {error}") from error
+    column, summary = webgm_model.spin_up(
+        forcing, latitude, longitude, elevation, parameters, maximum_loops=args.spin_up_loops, progress=progress
+    )
+    summary.attrs.update(
+        spin_up_start=begin.strftime("%Y-%m-%d"),
+        spin_up_end=end.strftime("%Y-%m-%d"),
+        carra2_cell_elevation_m=float(cell.to("m").magnitude),
+        spin_up_precipitation_factor=args.spin_up_precipitation_factor,
+    )
+    return column, summary
+
+
+def spin_up_row(summary: xr.Dataset) -> dict[str, Any]:
+    """
+    Sum a spin-up up for the table of a stake script.
+
+    Parameters
+    ----------
+    summary : xarray.Dataset
+        The record of the loops.
+
+    Returns
+    -------
+    dict
+        The loops run, whether they ended steady, and the firn they left.
+    """
+    final = summary.isel(loop=-1)
+    return {
+        "spin up loops": int(summary.attrs["loops"]),
+        "spin up steady": int(summary.attrs["converged"]),
+        "firn depth": float(final["firn_depth"]),
+        "firn density": float(final["firn_mass"] / final["firn_depth"]) if float(final["firn_depth"]) > 0 else np.nan,
+    }
+
+
 def main(glacier: Glacier, argv: Sequence[str] | None = None) -> None:
     """
     Run the stakes of a glacier.
@@ -424,9 +621,12 @@ def main(glacier: Glacier, argv: Sequence[str] | None = None) -> None:
         "--initial-firn-depth", type=float, default=0.0, help="Metres of firn under the stake at the start."
     )
     parser.add_argument("--initial-firn-density", type=float, default=700.0, help="Density of that firn, kg m^-3.")
+    add_spin_up_arguments(parser)
+    add_aquifer_arguments(parser)
     parser.add_argument("--weather", type=Path, default=Path(glacier.weather), help="Folder of the station files.")
     parser.add_argument("--glaciology", type=Path, default=glacier.glaciology, help="The glaciological data.")
     parser.add_argument("--output-dir", type=Path, default=Path(f"webgm_{name}"))
+    parser.add_argument("--no-progress", action="store_true", help="Show no progress bars.")
     args = parser.parse_args(argv)
     end = args.end or f"{args.year}-10-01"
 
@@ -435,9 +635,10 @@ def main(glacier: Glacier, argv: Sequence[str] | None = None) -> None:
     parameters = webgm_model.Parameters(
         initial_firn_depth=ureg.Quantity(args.initial_firn_depth, "m"),
         initial_firn_density=ureg.Quantity(args.initial_firn_density, "kg m^-3"),
+        **aquifer_parameters(args),
     )
 
-    rows, origins, outputs, forcings = [], [], [], []
+    rows, origins, outputs, forcings, spin_ups = [], [], [], [], []
     stakes = args.stakes or stakes_of(args.glaciology, args.year)
     if not stakes:
         raise SystemExit(f"{args.glaciology} has no stake in {args.year}")
@@ -475,13 +676,23 @@ def main(glacier: Glacier, argv: Sequence[str] | None = None) -> None:
                         raise SystemExit(f"stake {stake}, {start} to {end}: {error}") from error
                     print(f"stake {stake}: not from {start} ({error}); trying {starts[attempt + 1]}")
 
-            output = webgm_model.run(forcing, *position, parameters)
+            column, spun = None, {}
+            if args.spin_up:
+                column, summary = spin_up_at(
+                    args, position, start, parameters, not args.no_progress and f"stake {stake} spin-up"
+                )
+                spin_ups.append(summary)
+                spun = spin_up_row(summary)
+            output = webgm_model.run(
+                forcing, *position, parameters, column=column, progress=not args.no_progress and f"stake {stake}"
+            )
             output.attrs.update(
                 glacier=glacier.name,
                 balance_year=args.year,
                 precipitation_factor=args.precipitation_factor,
                 initial_firn_depth_m=args.initial_firn_depth,
                 initial_firn_density_kg_m3=args.initial_firn_density,
+                firn_aquifer=int(args.firn_aquifer),
             )
             outputs.append(output)
             forcings.append(forcing.pint.dequantify())
@@ -503,6 +714,7 @@ def main(glacier: Glacier, argv: Sequence[str] | None = None) -> None:
                     "ba model": annual,
                     "ba stake": site["ba"],
                     "not converged": output.attrs["steps_not_converged"],
+                    **spun,
                 }
             )
         except SystemExit as error:
@@ -524,8 +736,13 @@ def main(glacier: Glacier, argv: Sequence[str] | None = None) -> None:
     combined = combine_stakes(outputs, stake_ids, described)
     combined.attrs["stakes_skipped"] = "; ".join(skipped)
     combined.to_netcdf(args.output_dir / f"{stem}.nc")
+    if spin_ups:
+        combine_stakes(spin_ups, stake_ids, described[["stake", "elevation"]]).to_netcdf(
+            args.output_dir / f"{stem}_spin_up.nc"
+        )
     print("m w.e.; winter to the spring date, annual to the fall date of each stake")
     print(table.set_index("stake").round(2).to_string())
     if skipped:
         print(f"skipped {len(skipped)} of {len(stakes)} stakes: " + ", ".join(entry.split(":")[0] for entry in skipped))
-    print(f"{stem}.nc and {stem}_forcing.nc in {args.output_dir}/, the stakes along stake_id")
+    files = f"{stem}.nc, {stem}_forcing.nc" + (f", {stem}_spin_up.nc" if spin_ups else "")
+    print(f"{files} in {args.output_dir}/, the stakes along stake_id")
