@@ -518,15 +518,23 @@ def spin_up_at(
     Raises
     ------
     SystemExit
-        If the file does not hold the years asked for.
+        If the file does not cover the stake or does not hold the years asked for.
     """
     latitude, longitude, elevation = position
     with xr.open_dataset(args.spin_up, decode_coords="all") as ds:
         crs = CRS.from_wkt(ds["spatial_ref"].attrs["crs_wkt"])
         last = pd.Timestamp(ds["time"].values[-1]).to_period("M").end_time
+        grid_x, grid_y = ds["x"].values, ds["y"].values
     x, y = Transformer.from_crs("EPSG:4326", crs, always_xy=True).transform(
         float(longitude.to("degree").magnitude), float(latitude.to("degree").magnitude)
     )
+    # The nearest cell of a file of another glacier would be taken without a word.
+    half = 0.5 * abs(float(grid_x[1] - grid_x[0])) if len(grid_x) > 1 else 0.0
+    if not (grid_x.min() - half <= x <= grid_x.max() + half and grid_y.min() - half <= y <= grid_y.max() + half):
+        raise SystemExit(
+            f"{args.spin_up} does not cover {float(latitude.to('degree').magnitude):.3f} N, "
+            f"{float(longitude.to('degree').magnitude):.3f} E"
+        )
     monthly, _, _, cell = webgm_forcing.carra2_point(args.spin_up, x, y)
     monthly["precipitation"] = monthly["precipitation"] * args.spin_up_precipitation_factor
     end = pd.Timestamp(start).normalize()
@@ -621,6 +629,9 @@ def main(glacier: Glacier, argv: Sequence[str] | None = None) -> None:
         "--initial-firn-depth", type=float, default=0.0, help="Metres of firn under the stake at the start."
     )
     parser.add_argument("--initial-firn-density", type=float, default=700.0, help="Density of that firn, kg m^-3.")
+    parser.add_argument(
+        "--minimum-albedo", type=float, default=0.5, help="Lowest albedo ageing snow decays to; the ice's if below it."
+    )
     add_spin_up_arguments(parser)
     add_aquifer_arguments(parser)
     parser.add_argument("--weather", type=Path, default=Path(glacier.weather), help="Folder of the station files.")
@@ -635,6 +646,7 @@ def main(glacier: Glacier, argv: Sequence[str] | None = None) -> None:
     parameters = webgm_model.Parameters(
         initial_firn_depth=ureg.Quantity(args.initial_firn_depth, "m"),
         initial_firn_density=ureg.Quantity(args.initial_firn_density, "kg m^-3"),
+        minimum_albedo=ureg.Quantity(args.minimum_albedo, "dimensionless"),
         **aquifer_parameters(args),
     )
 

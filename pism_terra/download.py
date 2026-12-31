@@ -1753,6 +1753,46 @@ def download_tarfala_weather(data_dir: Path | str = "tarfala", force_overwrite: 
     return target
 
 
+#: The field data of the 2024 melt season on Gulkana Glacier that go with Wilson et al. (2026).
+GULKANA_2024_URL = "https://zenodo.org/api/records/17912539/files/gulkana_2024_data.zip/content"
+
+
+def download_gulkana_2024(data_dir: Path | str = "gulkana_2024", force_overwrite: bool = False) -> Path:
+    """
+    Fetch the field data of the 2024 melt season on Gulkana Glacier.
+
+    The on-ice weather station, surface height, snow temperature and albedo
+    that Wilson et al. (2026, doi:10.1017/jog.2026.10154) validate PEBSI
+    with (doi:10.5281/zenodo.17912539, CC BY 4.0, 11 MB).
+
+    Parameters
+    ----------
+    data_dir : Path or str, optional
+        Folder for the archive, which is unpacked to ``<data_dir>/data``.
+    force_overwrite : bool, optional
+        Download and unpack again what is already there.
+
+    Returns
+    -------
+    Path
+        The folder ``gulkana_2024_data`` of the archive, with ``1_meteo`` and the others.
+    """
+    root = Path(data_dir).expanduser()
+    target = root / "data" / "gulkana_2024_data"
+    if not force_overwrite and (target / "1_meteo").is_dir():
+        _usgs_logger.info("Using cached %s", target)
+        return target
+    archive = root / "gulkana_2024_data.zip"
+    _usgs_logger.info("Downloading %s", archive.name)
+    download_resumable(GULKANA_2024_URL, archive, force_overwrite=force_overwrite)
+    with zipfile.ZipFile(archive) as zf:
+        members = [m for m in zf.infolist() if m.filename.startswith("gulkana_2024_data/")]
+        for member in members:
+            zf.extract(member, root / "data")
+    _usgs_logger.info("%d files in %s", len(members), target)
+    return target
+
+
 def download_wgms(
     data_dir: Path | str = "wgms",
     version: str = WGMS_VERSION,

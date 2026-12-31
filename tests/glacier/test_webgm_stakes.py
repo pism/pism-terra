@@ -235,6 +235,10 @@ def test_spin_up_and_aquifer_options(tmp_path):
     row = webgm_stakes.spin_up_row(summary)
     assert row["spin up loops"] == summary.attrs["loops"] and row["firn depth"] >= 0.0
 
+    elsewhere = (ureg.Quantity(60.4, "degree"), ureg.Quantity(-148.9, "degree"), ureg.Quantity(1000.0, "m"))
+    with pytest.raises(SystemExit, match="does not cover 60.400 N, -148.900 E"):
+        webgm_stakes.spin_up_at(args, elsewhere, "2020-05-10", parameters)
+
     args.spin_up_years = 5
     with pytest.raises(SystemExit, match="spin-up from 1997-05-10"):
         webgm_stakes.spin_up_at(args, position, "2020-05-10", parameters)

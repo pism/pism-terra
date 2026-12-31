@@ -729,3 +729,51 @@ def test_an_archive_left_by_another_request_is_not_used(tmp_path):
         dl._cds_download_years(Client(), *daily, [year], tmp_path, verbose=False)  # pylint: disable=protected-access
     assert asked.value.args == (daily[0], [year])
     assert not mine.exists()
+
+
+def test_gulkana_2024_is_unpacked_once(tmp_path, monkeypatch):
+    """
+    Unpack the field data of 2024 and do not fetch them twice.
+
+    Parameters
+    ----------
+    tmp_path : Path
+        Pytest's temporary directory.
+    monkeypatch : pytest.MonkeyPatch
+        Replaces the network calls.
+    """
+    fetched = []
+
+    def fake_download(url, dest, force_overwrite=False, attempts=500):  # pylint: disable=unused-argument
+        """
+        Record the URL and write an archive like the one behind it.
+
+        Parameters
+        ----------
+        url : str
+            Source URL.
+        dest : Path
+            Destination.
+        force_overwrite : bool
+            Ignored.
+        attempts : int
+            Ignored.
+
+        Returns
+        -------
+        Path
+            The destination.
+        """
+        fetched.append(url)
+        Path(dest).parent.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(dest, "w") as zf:
+            for name in ("gulkana_2024_data/1_meteo/a.csv", "gulkana_2024_data/README.pdf", "__MACOSX/junk"):
+                zf.writestr(name, "x\n")
+        return Path(dest)
+
+    monkeypatch.setattr(dl, "download_resumable", fake_download)
+    folder = dl.download_gulkana_2024(tmp_path / "gulkana")
+    assert folder == tmp_path / "gulkana" / "data" / "gulkana_2024_data"
+    assert (folder / "1_meteo" / "a.csv").exists() and not (tmp_path / "gulkana" / "data" / "__MACOSX").exists()
+    dl.download_gulkana_2024(tmp_path / "gulkana")
+    assert fetched == [dl.GULKANA_2024_URL]

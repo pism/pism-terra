@@ -393,6 +393,9 @@ def main(site: Site, argv: Sequence[str] | None = None) -> None:
         help="Use the albedo the station measured each day in place of the model's. It is that of the station's "
         "own surface, so it only suits stakes beside it.",
     )
+    parser.add_argument(
+        "--minimum-albedo", type=float, default=0.5, help="Lowest albedo ageing snow decays to; the ice's if below it."
+    )
     add_spin_up_arguments(parser)
     add_aquifer_arguments(parser)
     parser.add_argument("--weather", type=Path, default=Path(site.weather), help="Folder of the station files.")
@@ -467,6 +470,7 @@ def main(site: Site, argv: Sequence[str] | None = None) -> None:
                 initial_firn_density=ureg.Quantity(args.initial_firn_density, "kg m^-3"),
                 wind_height=height,
                 temperature_height=height,
+                minimum_albedo=ureg.Quantity(args.minimum_albedo, "dimensionless"),
                 **aquifer_parameters(args),
             )
             column, spun = None, {}

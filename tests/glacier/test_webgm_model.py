@@ -964,6 +964,8 @@ def test_set_snow_replaces_the_snow_and_keeps_the_firn():
     np.testing.assert_allclose(column.surface_temperature, 265.0)
     assert len(column.mass) == len(column.enthalpy) == len(column.thickness)
 
+    webgm_model.set_snow(column, Q(1.0, "m"), Q(400.0, "kg m^-3"), Q(-6.0, "degC"))
+    np.testing.assert_allclose(column.surface_temperature, 267.15)
     webgm_model.set_snow(column, Q(0.0, "m"), Q(400.0, "kg m^-3"))
     assert column.snow_layers == 0 and column.firn_layers == 3
     np.testing.assert_allclose(column.mass[:3], firn)
@@ -1026,3 +1028,42 @@ def test_firn_with_an_aquifer_keeps_the_meltwater_the_ice_stops():
     # Snow on bare ice sheds its water along the ice, aquifer or not.
     snow = {"initial_snow_depth": Q(1.0, "m"), "initial_temperature": Q(T_FREEZE, "K")}
     np.testing.assert_allclose(run(forcing, firn_aquifer=True, **snow)["runoff"], run(forcing, **snow)["runoff"])
+
+
+def test_the_surface_height_follows_snow_and_ice():
+    """Lower the surface by the ice that melts, and raise it by the snow that falls."""
+    warm = constant_forcing(steps=48, air_temperature=278.15, shortwave_down=300.0, longwave_down=320.0)
+    melting = run(warm, initial_temperature=Q(T_FREEZE, "K"))
+    step = 3600.0
+    # Bare ice keeps no water: the surface falls by the ice that ran off and sublimated.
+    gone = float(melting["runoff"].sum() + melting["sublimation"].sum()) * step
+    assert gone > 10.0
+    np.testing.assert_allclose(float(melting["surface_height"][-1]), -gone / 917.0, rtol=1e-6)
+    assert np.all(np.diff(melting["surface_height"].values) <= 1e-12)
+
+    snowing = run(constant_forcing(steps=48, air_temperature=263.15, precipitation=1e-3))
+    np.testing.assert_allclose(
+        snowing["surface_height"].values, snowing["snow_depth"].values, atol=float(snowing["sublimation"].sum()) * step
+    )
+    assert float(snowing["surface_height"][-1]) > 0.1
+
+
+def test_melting_snow_darkens_to_the_albedo_of_old_snow_not_of_ice():
+    """Age a deep melting snowpack for three weeks: its albedo stops at the snow's minimum."""
+    forcing = constant_forcing(steps=24 * 21, air_temperature=281.15, longwave_down=350.0)
+    start = {
+        "initial_snow_depth": Q(4.0, "m"),
+        "initial_temperature": Q(T_FREEZE, "K"),
+        "initial_albedo": Q(0.7, "dimensionless"),
+    }
+    old = run(forcing, **start)
+    paper = run(forcing, minimum_albedo=None, **start)
+    assert float(old["snow_depth"][-1]) > 1.0 and float(paper["snow_depth"][-1]) > 1.0
+    # The corrections for cloud and sun are the same in both, and so is the start.
+    np.testing.assert_allclose(float(old["albedo"][0]), float(paper["albedo"][0]), atol=2e-3)
+    # exp(-0.24 * 21) of the way is left: the two end at their minima, 0.5 and the ice's 0.3.
+    np.testing.assert_allclose(float(old["albedo"][-1] - paper["albedo"][-1]), 0.2, atol=2e-3)
+    assert float(old["albedo"].min()) >= 0.5
+
+    column = webgm_model.initialize(webgm_model.Parameters(**start), Q(270.0, "K"))
+    assert column.albedo == 0.7

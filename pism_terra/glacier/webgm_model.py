@@ -92,6 +92,15 @@ layers are tidied up.
   constant when it is at the surface. The lowest firn layers that reach
   :attr:`Parameters.firn_ice_density` join the ice, and the water they hold
   runs off. PEBSI turns any such firn layer into ice, not only the lowest.
+- *Ageing snow* darkens toward :attr:`Parameters.minimum_albedo`, the
+  paper's ``alpha_min``, "the minimum value of the glacier surface
+  albedo". The paper's glacier had thin summer snow over ice with an
+  albedo near 0.3, and a deep melting snowpack that decays to such a
+  value within two weeks loses twice the snow it should (Gulkana 2024,
+  Storglaciaren 2020). The default here is 0.5, the limit for melting
+  snow in Verseghy (1991), from whom the paper takes the decay; ``None``
+  restores the ice albedo. The albedo steps down to that of the ice when
+  the last snow has gone.
 - *A firn aquifer* is not in the paper either, and is off unless
   :attr:`Parameters.firn_aquifer` is set. In the paper water a layer cannot
   hold, and the layer below has no room for, runs off from that layer.
@@ -163,6 +172,7 @@ OUTPUT_UNITS = {
     "snow_mass": "kg m^-2",
     "firn_depth": "m",
     "firn_mass": "kg m^-2",
+    "surface_height": "m",
     "shortwave_net": "W m^-2",
     "longwave_net": "W m^-2",
     "sensible_heat_flux": "W m^-2",
@@ -208,6 +218,7 @@ _LONG_NAMES = {
     "snow_mass": "mass of the snow layers, ice and liquid, at the end of the step",
     "firn_depth": "depth of firn over the ice at the end of the step",
     "firn_mass": "mass of the firn layers, ice and liquid, at the end of the step",
+    "surface_height": "height of the surface above where it was at the start of the run",
     "shortwave_net": "shortwave radiation absorbed by the column",
     "longwave_net": "net longwave radiation, positive downward",
     "sensible_heat_flux": "sensible heat flux, positive downward",
@@ -253,7 +264,13 @@ class Parameters:
     ice_albedo : pint.Quantity
         Albedo of bare ice; constant, and a property of the glacier.
     minimum_albedo : pint.Quantity or None
-        Lowest albedo ageing snow decays to (eq. 22); the ice albedo when None.
+        Lowest albedo ageing snow decays to (eq. 22). The default is the
+        limit for melting snow of Verseghy (1991), whose decay the paper
+        uses; the ice albedo when None.
+    initial_albedo : pint.Quantity or None
+        Basic albedo of the initial snow, before the cloud and
+        solar-elevation corrections; when None, that of fresh snow with
+        grains of the size its density gives.
     firn_albedo : pint.Quantity
         Albedo of firn at the surface; constant.
     roughness_length : pint.Quantity
@@ -319,7 +336,8 @@ class Parameters:
     """
 
     ice_albedo: pint.Quantity = ureg.Quantity(0.3, "dimensionless")
-    minimum_albedo: pint.Quantity | None = None
+    minimum_albedo: pint.Quantity | None = ureg.Quantity(0.5, "dimensionless")
+    initial_albedo: pint.Quantity | None = None
     firn_albedo: pint.Quantity = ureg.Quantity(0.4, "dimensionless")
     roughness_length: pint.Quantity = webgm.Z0M
     wind_height: pint.Quantity = ureg.Quantity(10.0, "m")
@@ -506,6 +524,9 @@ class Column:
         the accumulation season is judged over.
     firn_year : int
         Year in which snow was last turned into firn.
+    surface_height : float
+        Height of the surface above where it was when counting began, m:
+        the change of the depth of snow and firn less the ice lost.
     """
 
     enthalpy: np.ndarray
@@ -523,6 +544,7 @@ class Column:
     age: np.ndarray = field(default_factory=lambda: np.zeros(0))
     recent_snow: list[float] = field(default_factory=list)
     firn_year: int = -1
+    surface_height: float = 0.0
 
     def __post_init__(self) -> None:
         """
@@ -598,14 +620,16 @@ def _snow_stack(depth: float) -> list[float]:
     return snow
 
 
-def set_snow(column: Column, depth: pint.Quantity, density: pint.Quantity) -> None:
+def set_snow(
+    column: Column, depth: pint.Quantity, density: pint.Quantity, temperature: pint.Quantity | None = None
+) -> None:
     """
     Replace the snow of a column by a snowpack of a given depth and density.
 
     For a run that starts from a measured snowpack on a column that was
     spun up: the firn and the ice are kept as they are. The new snow is dry
-    and has the mean temperature of the snow it replaces, or that of the
-    surface where there was none.
+    and, unless a temperature is given, has the mean temperature of the
+    snow it replaces, or that of the surface where there was none.
 
     Parameters
     ----------
@@ -615,12 +639,16 @@ def set_snow(column: Column, depth: pint.Quantity, density: pint.Quantity) -> No
         Depth of the snow; none is left when it is zero.
     density : pint.Quantity
         Density of the snow.
+    temperature : pint.Quantity or None, optional
+        Temperature of the snow; no warmer than the freezing point.
     """
     old = column.snow_layers
     kelvin = column.surface_temperature
     if old:
-        temperature = _phases(column.enthalpy[:old], column.mass[:old])[2]
-        kelvin = float(np.average(temperature, weights=column.mass[:old]))
+        was = _phases(column.enthalpy[:old], column.mass[:old])[2]
+        kelvin = float(np.average(was, weights=column.mass[:old]))
+    if temperature is not None:
+        kelvin = float(temperature.to("K").magnitude)
     kelvin = min(kelvin, _T_FREEZE)
     metres = float(depth.to("m").magnitude)
     snow = np.asarray(_snow_stack(metres)) if metres > 0.0 else np.zeros(0)
@@ -684,7 +712,9 @@ def initialize(parameters: Parameters, temperature: pint.Quantity) -> Column:
         snow_layers = len(snow)
     enthalpy = mass * (_C_ICE * (kelvin - _T_FREEZE) - _L_FUSION)
     albedo = settings.firn_albedo if firn_layers else settings.ice_albedo
-    if snow_layers:
+    if snow_layers and parameters.initial_albedo is not None:
+        albedo = float(parameters.initial_albedo.to("dimensionless").magnitude)
+    elif snow_layers:
         with webgm.si_values():
             grain = webgm.snow_grain_diameter(parameters.initial_snow_density)
             albedo = max(float(webgm.fresh_snow_albedo(grain)), albedo)
@@ -1126,6 +1156,7 @@ def step_column(column: Column, forcing: dict[str, float], step: float, settings
         means over the step.
     """
     enthalpy_start = float(column.enthalpy.sum())
+    cover_start = float(column.thickness[: column.porous].sum())
     mass_start = float(column.mass.sum())
     had_snow = column.snow_layers > 0
     column.age = column.age + step
@@ -1370,6 +1401,8 @@ def step_column(column: Column, forcing: dict[str, float], step: float, settings
     column.mass = np.concatenate([column.mass[top], ice_mass])
     column.thickness = np.concatenate([column.thickness[top], settings.ice_thickness])
     column.surface_temperature = float(_phases(column.enthalpy[:1], column.mass[:1])[2][0])
+    # The ice keeps its depth, so what it lost at the top is what was added below.
+    column.surface_height += float(column.thickness[:porous].sum()) - cover_start - supply / _RHO_ICE
 
     absorbed_total = shortwave_net - float(passing[-1])
     surface_flux = fluxes["longwave"] + fluxes["sensible"] + fluxes["latent"]
@@ -1389,6 +1422,7 @@ def step_column(column: Column, forcing: dict[str, float], step: float, settings
         "snow_mass": float(column.mass[:snow_layers].sum()),
         "firn_depth": float(column.thickness[snow_layers:porous].sum()),
         "firn_mass": float(column.mass[snow_layers:porous].sum()),
+        "surface_height": column.surface_height,
         "shortwave_net": absorbed_total,
         "longwave_net": fluxes["longwave"],
         "sensible_heat_flux": fluxes["sensible"],
@@ -1582,6 +1616,7 @@ def run(
             start = ureg.Quantity(min(float(series["air_temperature"].mean()), _T_FREEZE), "K")
         column = initialize(parameters, start)
 
+    column.surface_height = 0.0
     steps = len(series["air_temperature"])
     output = {name: np.empty(steps) for name in OUTPUT_UNITS}
     # The ice layers keep their slots; the snow and firn layers fill the slots
