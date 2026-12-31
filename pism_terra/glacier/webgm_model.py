@@ -21,8 +21,8 @@
 """
 The WEB-GM column model: energy solve, layering and time stepping.
 
-One column of snow layers over a fixed depth of ice, at one point on a
-glacier, stepped through a forcing series (Ding et al., 2017,
+One column of snow layers, and firn layers where snow outlasts the summer,
+over a fixed depth of ice, at one point on a glacier, stepped through a forcing series (Ding et al., 2017,
 doi:10.1002/2016WR018865). The parameterizations are those of
 :mod:`pism_terra.glacier.webgm`; this module adds what the paper's section 2
 and Appendix B describe, and :func:`run` is the entry point.
@@ -76,11 +76,23 @@ layers are tidied up.
   bottom layer's temperature as the surface melts, and reported as
   ``ice_supply`` so the mass budget closes without it.
 
+- *Compaction* has the paper's form (eqs. A2-A5, after Anderson, 1976) but
+  by default the constants of Boone (2002) that PEBSI uses
+  (:data:`pism_terra.glacier.webgm.COMPACTION_BOONE`), which carry on to the
+  density of ice; :attr:`Parameters.compaction` takes the paper's.
+- *Firn* is not in the paper, whose model is for an ablation zone. It
+  follows PEBSI (Wilson et al., 2026, doi:10.1017/jog.2026.10154). Once a
+  year, when the accumulation season starts (enough snowfall within a few
+  days, in a window that begins late in summer), the snow layers older than
+  :attr:`Parameters.firn_age` are merged into one firn layer. Firn is snow
+  in every respect (compaction, conduction, water) but its albedo, a
+  constant when it is at the surface. The lowest firn layers that reach
+  :attr:`Parameters.firn_ice_density` join the ice, and the water they hold
+  runs off. PEBSI turns any such firn layer into ice, not only the lowest.
+
 **What the paper does not specify** and is chosen here: the thicknesses of
 the ice layers, when snow layers are merged, and when a snowfall event ends
-for the albedo (after :attr:`Parameters.event_gap` without snowfall). Snow
-never turns into glacier ice; the model is the paper's, for an ablation
-zone.
+for the albedo (after :attr:`Parameters.event_gap` without snowfall).
 
 Every step is checked against its own budgets: the change of the column's
 enthalpy and mass against the fluxes through its boundaries. The two
@@ -133,6 +145,8 @@ OUTPUT_UNITS = {
     "albedo": "1",
     "snow_depth": "m",
     "snow_mass": "kg m^-2",
+    "firn_depth": "m",
+    "firn_mass": "kg m^-2",
     "shortwave_net": "W m^-2",
     "longwave_net": "W m^-2",
     "sensible_heat_flux": "W m^-2",
@@ -151,11 +165,30 @@ OUTPUT_UNITS = {
     "iterations": "1",
 }
 
+#: Output along ``time`` and ``layer``: the state of each layer at the end of the step.
+LAYER_UNITS = {
+    "layer_temperature": "K",
+    "layer_depth": "m",
+    "layer_thickness": "m",
+    "layer_liquid_water": "kg m^-2",
+    "layer_type": "1",
+}
+
+_LAYER_LONG_NAMES = {
+    "layer_temperature": "temperature of the layer at the end of the step",
+    "layer_depth": "depth of the middle of the layer below the surface at the end of the step",
+    "layer_thickness": "thickness of the layer at the end of the step",
+    "layer_liquid_water": "liquid water in the layer at the end of the step",
+    "layer_type": "kind of layer at the end of the step: 0 snow, 1 firn, 2 ice",
+}
+
 _LONG_NAMES = {
     "surface_temperature": "temperature of the surface layer at the end of the step",
     "albedo": "surface albedo",
-    "snow_depth": "depth of snow over the ice at the end of the step",
+    "snow_depth": "depth of snow over the firn or ice at the end of the step",
     "snow_mass": "mass of the snow layers, ice and liquid, at the end of the step",
+    "firn_depth": "depth of firn over the ice at the end of the step",
+    "firn_mass": "mass of the firn layers, ice and liquid, at the end of the step",
     "shortwave_net": "shortwave radiation absorbed by the column",
     "longwave_net": "net longwave radiation, positive downward",
     "sensible_heat_flux": "sensible heat flux, positive downward",
@@ -199,6 +232,8 @@ class Parameters:
         Albedo of bare ice; constant, and a property of the glacier.
     minimum_albedo : pint.Quantity or None
         Lowest albedo ageing snow decays to (eq. 22); the ice albedo when None.
+    firn_albedo : pint.Quantity
+        Albedo of firn at the surface; constant.
     roughness_length : pint.Quantity
         Aerodynamic roughness length.
     wind_height : pint.Quantity
@@ -214,6 +249,22 @@ class Parameters:
         snowfall lighter than this joins the surface layer whatever its thickness.
     maximum_snow_layers : int
         Most snow layers kept; beyond it the thinnest neighbours are merged.
+    maximum_firn_layers : int
+        Most firn layers kept; beyond it the thinnest neighbours are merged.
+    compaction : pism_terra.glacier.webgm.Compaction
+        Constants of the compaction of snow and firn.
+    firn_age : pint.Quantity
+        Age from which a snow layer turns into firn when the accumulation season starts.
+    firn_ice_density : pint.Quantity
+        Density of its ice matrix at which a firn layer becomes ice.
+    summer_end_day : int
+        Day of the year from which the start of the accumulation season is looked for.
+    summer_end_window : pint.Quantity
+        How long it is looked for.
+    new_snow_threshold : pint.Quantity
+        Snowfall within ``new_snow_time`` that starts the accumulation season.
+    new_snow_time : pint.Quantity
+        Time over which that snowfall is summed.
     event_gap : pint.Quantity
         Time without snowfall after which a snowfall event is over for the albedo.
     enthalpy_tolerance : pint.Quantity
@@ -226,6 +277,10 @@ class Parameters:
         Depth of snow at the start.
     initial_snow_density : pint.Quantity
         Density of that snow.
+    initial_firn_depth : pint.Quantity
+        Depth of firn at the start, for a site in the accumulation area.
+    initial_firn_density : pint.Quantity
+        Density of that firn.
     initial_temperature : pint.Quantity or None
         Temperature of every layer at the start; when None, the mean air
         temperature of the forcing, but no warmer than the freezing point.
@@ -233,6 +288,7 @@ class Parameters:
 
     ice_albedo: pint.Quantity = ureg.Quantity(0.3, "dimensionless")
     minimum_albedo: pint.Quantity | None = None
+    firn_albedo: pint.Quantity = ureg.Quantity(0.4, "dimensionless")
     roughness_length: pint.Quantity = webgm.Z0M
     wind_height: pint.Quantity = ureg.Quantity(10.0, "m")
     temperature_height: pint.Quantity = ureg.Quantity(2.0, "m")
@@ -240,12 +296,22 @@ class Parameters:
     new_layer_thickness: pint.Quantity = ureg.Quantity(0.02, "m")
     minimum_layer_mass: pint.Quantity = ureg.Quantity(0.5, "kg m^-2")
     maximum_snow_layers: int = 10
+    maximum_firn_layers: int = 10
+    compaction: webgm.Compaction = webgm.COMPACTION_BOONE
+    firn_age: pint.Quantity = ureg.Quantity(60.0, "day")
+    firn_ice_density: pint.Quantity = ureg.Quantity(900.0, "kg m^-3")
+    summer_end_day: int = 228
+    summer_end_window: pint.Quantity = ureg.Quantity(60.0, "day")
+    new_snow_threshold: pint.Quantity = ureg.Quantity(50.0, "kg m^-2")
+    new_snow_time: pint.Quantity = ureg.Quantity(10.0, "day")
     event_gap: pint.Quantity = ureg.Quantity(6.0, "hour")
     enthalpy_tolerance: pint.Quantity = ureg.Quantity(1.0, "J m^-2")
     maximum_iterations: int = 50
     transfer_iterations: int = 10
     initial_snow_depth: pint.Quantity = ureg.Quantity(0.0, "m")
     initial_snow_density: pint.Quantity = ureg.Quantity(350.0, "kg m^-3")
+    initial_firn_depth: pint.Quantity = ureg.Quantity(0.0, "m")
+    initial_firn_density: pint.Quantity = ureg.Quantity(700.0, "kg m^-3")
     initial_temperature: pint.Quantity | None = None
 
 
@@ -256,7 +322,7 @@ class _Settings:
 
     Attributes
     ----------
-    ice_albedo, minimum_albedo : float
+    ice_albedo, minimum_albedo, firn_albedo : float
         Albedos.
     roughness_length, wind_height, temperature_height : float
         Heights, m.
@@ -266,8 +332,18 @@ class _Settings:
         Thickness, m.
     minimum_layer_mass : float
         Mass, kg m^-2.
-    maximum_snow_layers : int
-        Count.
+    maximum_snow_layers, maximum_firn_layers : int
+        Counts.
+    compaction : pism_terra.glacier.webgm.Compaction
+        Constants of the compaction.
+    firn_age, summer_end_window, new_snow_time : float
+        Times, s.
+    firn_ice_density : float
+        Density, kg m^-3.
+    summer_end_day : int
+        Day of the year.
+    new_snow_threshold : float
+        Mass, kg m^-2.
     event_gap : float
         Time, s.
     enthalpy_tolerance : float
@@ -278,6 +354,7 @@ class _Settings:
 
     ice_albedo: float
     minimum_albedo: float
+    firn_albedo: float
     roughness_length: float
     wind_height: float
     temperature_height: float
@@ -285,6 +362,14 @@ class _Settings:
     new_layer_thickness: float
     minimum_layer_mass: float
     maximum_snow_layers: int
+    maximum_firn_layers: int
+    compaction: webgm.Compaction
+    firn_age: float
+    firn_ice_density: float
+    summer_end_day: int
+    summer_end_window: float
+    new_snow_threshold: float
+    new_snow_time: float
     event_gap: float
     enthalpy_tolerance: float
     maximum_iterations: int
@@ -310,6 +395,7 @@ class _Settings:
         return cls(
             ice_albedo=ice_albedo,
             minimum_albedo=ice_albedo if minimum is None else float(minimum.to("dimensionless").magnitude),
+            firn_albedo=float(parameters.firn_albedo.to("dimensionless").magnitude),
             roughness_length=float(parameters.roughness_length.to("m").magnitude),
             wind_height=float(parameters.wind_height.to("m").magnitude),
             temperature_height=float(parameters.temperature_height.to("m").magnitude),
@@ -317,6 +403,14 @@ class _Settings:
             new_layer_thickness=float(parameters.new_layer_thickness.to("m").magnitude),
             minimum_layer_mass=float(parameters.minimum_layer_mass.to("kg m^-2").magnitude),
             maximum_snow_layers=int(parameters.maximum_snow_layers),
+            maximum_firn_layers=int(parameters.maximum_firn_layers),
+            compaction=parameters.compaction,
+            firn_age=float(parameters.firn_age.to("s").magnitude),
+            firn_ice_density=float(parameters.firn_ice_density.to("kg m^-3").magnitude),
+            summer_end_day=int(parameters.summer_end_day),
+            summer_end_window=float(parameters.summer_end_window.to("s").magnitude),
+            new_snow_threshold=float(parameters.new_snow_threshold.to("kg m^-2").magnitude),
+            new_snow_time=float(parameters.new_snow_time.to("s").magnitude),
             event_gap=float(parameters.event_gap.to("s").magnitude),
             enthalpy_tolerance=float(parameters.enthalpy_tolerance.to("J m^-2").magnitude),
             maximum_iterations=int(parameters.maximum_iterations),
@@ -353,6 +447,16 @@ class Column:
         Depth of that snowfall, m.
     dry_time : float
         Time since the last snowfall, s.
+    firn_layers : int
+        How many of the layers below the snow are firn; the rest are ice.
+    age : numpy.ndarray
+        Age of each snow and firn layer, s, the mass-weighted mean of what
+        it is made of; zeros when left empty.
+    recent_snow : list of float
+        Snowfall of the latest steps, kg m^-2, as far back as the start of
+        the accumulation season is judged over.
+    firn_year : int
+        Year in which snow was last turned into firn.
     """
 
     enthalpy: np.ndarray
@@ -366,6 +470,29 @@ class Column:
     event_mass: float = 0.0
     event_depth: float = 0.0
     dry_time: float = 0.0
+    firn_layers: int = 0
+    age: np.ndarray = field(default_factory=lambda: np.zeros(0))
+    recent_snow: list[float] = field(default_factory=list)
+    firn_year: int = -1
+
+    def __post_init__(self) -> None:
+        """
+        Give every snow and firn layer an age.
+        """
+        if len(self.age) == 0:
+            self.age = np.zeros(self.porous)
+
+    @property
+    def porous(self) -> int:
+        """
+        Count the layers above the ice.
+
+        Returns
+        -------
+        int
+            Snow and firn layers.
+        """
+        return self.snow_layers + self.firn_layers
 
 
 def _phases(enthalpy: np.ndarray, mass: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
@@ -407,7 +534,7 @@ def initialize(parameters: Parameters, temperature: pint.Quantity) -> Column:
     Parameters
     ----------
     parameters : Parameters
-        The settings; they give the ice layers and the initial snow.
+        The settings; they give the ice layers and the initial snow and firn.
     temperature : pint.Quantity
         Temperature of every layer; at most the freezing point.
 
@@ -427,6 +554,15 @@ def initialize(parameters: Parameters, temperature: pint.Quantity) -> Column:
         raise ValueError(f"the initial temperature must not exceed the freezing point, got {kelvin} K")
     thickness = settings.ice_thickness.copy()
     mass = _RHO_ICE * thickness
+    firn_layers = 0
+    depth = float(parameters.initial_firn_depth.to("m").magnitude)
+    if depth > 0.0:
+        density = float(parameters.initial_firn_density.to("kg m^-3").magnitude)
+        # Layers of about a metre, as many as are kept.
+        firn_layers = int(min(max(round(depth), 1), settings.maximum_firn_layers))
+        firn = np.full(firn_layers, depth / firn_layers)
+        thickness = np.concatenate([firn, thickness])
+        mass = np.concatenate([density * firn, mass])
     snow_layers = 0
     depth = float(parameters.initial_snow_depth.to("m").magnitude)
     if depth > 0.0:
@@ -441,12 +577,14 @@ def initialize(parameters: Parameters, temperature: pint.Quantity) -> Column:
         mass = np.concatenate([density * np.asarray(snow), mass])
         snow_layers = len(snow)
     enthalpy = mass * (_C_ICE * (kelvin - _T_FREEZE) - _L_FUSION)
-    albedo = settings.ice_albedo
+    albedo = settings.firn_albedo if firn_layers else settings.ice_albedo
     if snow_layers:
         with webgm.si_values():
             grain = webgm.snow_grain_diameter(parameters.initial_snow_density)
-            albedo = max(float(webgm.fresh_snow_albedo(grain)), settings.ice_albedo)
-    return Column(enthalpy, mass, thickness, snow_layers, albedo, kelvin)
+            albedo = max(float(webgm.fresh_snow_albedo(grain)), albedo)
+    # Initial firn is old; initial snow is taken to be this winter's.
+    age = np.concatenate([np.zeros(snow_layers), np.full(firn_layers, 2.0 * settings.firn_age)])
+    return Column(enthalpy, mass, thickness, snow_layers, albedo, kelvin, firn_layers=firn_layers, age=age)
 
 
 def _regrid_ice(
@@ -497,9 +635,28 @@ def _regrid_ice(
     )
 
 
+def _remove(column: Column, index: int) -> None:
+    """
+    Take a snow or firn layer out of the arrays and the counts.
+
+    Parameters
+    ----------
+    column : Column
+        The column, changed in place.
+    index : int
+        Index of the layer.
+    """
+    for name in ("enthalpy", "mass", "thickness", "age"):
+        setattr(column, name, np.delete(getattr(column, name), index))
+    if index < column.snow_layers:
+        column.snow_layers -= 1
+    else:
+        column.firn_layers -= 1
+
+
 def _merge(column: Column, upper: int) -> None:
     """
-    Merge a snow layer with the snow layer below it.
+    Merge a snow or firn layer with the layer of its kind below it.
 
     Parameters
     ----------
@@ -508,20 +665,66 @@ def _merge(column: Column, upper: int) -> None:
     upper : int
         Index of the upper of the two layers.
     """
+    total = column.mass[upper] + column.mass[upper + 1]
+    if total > 0.0:
+        column.age[upper + 1] = (
+            column.age[upper] * column.mass[upper] + column.age[upper + 1] * column.mass[upper + 1]
+        ) / total
     for name in ("enthalpy", "mass", "thickness"):
         values = getattr(column, name)
         values[upper + 1] += values[upper]
-        setattr(column, name, np.delete(values, upper))
+    _remove(column, upper)
+
+
+def _snow_to_firn(column: Column, settings: _Settings) -> None:
+    """
+    Turn the old snow into one firn layer, at the start of the accumulation season.
+
+    Parameters
+    ----------
+    column : Column
+        The column, changed in place.
+    settings : _Settings
+        The settings.
+    """
+    old = 0
+    while old < column.snow_layers and column.age[column.snow_layers - 1 - old] >= settings.firn_age:
+        old += 1
+    if not old:
+        return
+    for _ in range(old - 1):
+        _merge(column, column.snow_layers - 2)
     column.snow_layers -= 1
+    column.firn_layers += 1
+
+
+def _firn_to_ice(column: Column, settings: _Settings) -> None:
+    """
+    Hand the lowest firn layers that have reached the density of ice to the ice.
+
+    Parameters
+    ----------
+    column : Column
+        The column, changed in place.
+    settings : _Settings
+        The settings.
+    """
+    while column.firn_layers:
+        last = column.porous - 1
+        ice = _phases(column.enthalpy[last : last + 1], column.mass[last : last + 1])[0][0]
+        if ice < settings.firn_ice_density * column.thickness[last]:
+            break
+        column.age = np.delete(column.age, last)
+        column.firn_layers -= 1
 
 
 def _tidy_snow(column: Column, settings: _Settings) -> None:
     """
-    Remove empty snow layers and merge those too light or too many.
+    Remove empty snow and firn layers and merge those too light or too many.
 
     A lone snow layer is kept however light it is, until it is empty: the
     albedo depends on whether there is snow. What is left of an emptied
-    layer goes to the layer below, snow or ice.
+    layer goes to the layer below, snow, firn or ice.
 
     Parameters
     ----------
@@ -531,20 +734,24 @@ def _tidy_snow(column: Column, settings: _Settings) -> None:
         The settings.
     """
     index = 0
-    while index < column.snow_layers:
+    while index < column.porous:
         if column.mass[index] <= _EMPTY:
             for name in ("enthalpy", "mass"):
                 values = getattr(column, name)
                 values[index + 1] += values[index]
-            for name in ("enthalpy", "mass", "thickness"):
-                setattr(column, name, np.delete(getattr(column, name), index))
-            column.snow_layers -= 1
+            _remove(column, index)
         else:
             index += 1
     index = 0
     while column.snow_layers > 1 and index < column.snow_layers:
         if column.mass[index] < settings.minimum_layer_mass:
             _merge(column, index if index < column.snow_layers - 1 else index - 1)
+        else:
+            index += 1
+    index = column.snow_layers
+    while column.firn_layers > 1 and index < column.porous:
+        if column.mass[index] < settings.minimum_layer_mass:
+            _merge(column, index if index < column.porous - 1 else index - 1)
         else:
             index += 1
     # The surface layer answers to the weather within a step, so it is kept
@@ -559,11 +766,16 @@ def _tidy_snow(column: Column, settings: _Settings) -> None:
             values = getattr(column, name)
             setattr(column, name, np.concatenate([[share * values[0]], values]))
             getattr(column, name)[1] *= 1.0 - share
+        column.age = np.concatenate([column.age[:1], column.age])
         column.snow_layers += 1
     while column.snow_layers > settings.maximum_snow_layers:
         # Leave the surface layer alone; merge the thinnest pair below it.
         pairs = column.thickness[1 : column.snow_layers - 1] + column.thickness[2 : column.snow_layers]
         _merge(column, 1 + int(np.argmin(pairs)))
+    while column.firn_layers > max(settings.maximum_firn_layers, 1):
+        first = column.snow_layers
+        pairs = column.thickness[first : column.porous - 1] + column.thickness[first + 1 : column.porous]
+        _merge(column, first + int(np.argmin(pairs)))
 
 
 def _solve_energy(
@@ -730,6 +942,7 @@ def step_column(column: Column, forcing: dict[str, float], step: float, settings
     enthalpy_start = float(column.enthalpy.sum())
     mass_start = float(column.mass.sum())
     had_snow = column.snow_layers > 0
+    column.age = column.age + step
 
     # Precipitation joins the surface layer or starts a new one (eqs. 13, B10).
     snow = forcing["snowfall"] * step
@@ -745,9 +958,11 @@ def step_column(column: Column, forcing: dict[str, float], step: float, settings
             column.enthalpy = np.concatenate([[snow_enthalpy], column.enthalpy])
             column.mass = np.concatenate([[snow], column.mass])
             column.thickness = np.concatenate([[snow_depth], column.thickness])
+            column.age = np.concatenate([[0.0], column.age])
             column.snow_layers += 1
             ice_before = np.concatenate([[snow], ice_before])
         else:
+            column.age[0] *= column.mass[0] / (column.mass[0] + snow)
             column.enthalpy[0] += snow_enthalpy
             column.mass[0] += snow
             column.thickness[0] += snow_depth
@@ -757,16 +972,23 @@ def step_column(column: Column, forcing: dict[str, float], step: float, settings
         column.mass[0] += rain
 
     snow_layers = column.snow_layers
-    is_snow = np.arange(len(column.mass)) < snow_layers
+    porous = column.porous
+    is_snow = np.arange(len(column.mass)) < porous
     ice, liquid, temperature, _ = _phases(column.enthalpy, column.mass)
+    underlying = settings.firn_albedo if column.firn_layers else settings.ice_albedo
 
-    # Snow compacts under metamorphism and its own weight (eqs. A1-A5).
-    if snow_layers:
-        top = slice(0, snow_layers)
+    # Snow and firn compact under metamorphism and their own weight (eqs. A1-A5).
+    if porous:
+        top = slice(0, porous)
         load = _GRAVITY * (np.cumsum(column.mass[top]) - 0.5 * column.mass[top])
         rate = webgm.compaction_metamorphism(
-            temperature[top], ice[top] / column.thickness[top], liquid[top] / column.thickness[top]
-        ) + webgm.compaction_overburden(temperature[top], column.mass[top] / column.thickness[top], load)
+            temperature[top],
+            ice[top] / column.thickness[top],
+            liquid[top] / column.thickness[top],
+            settings.compaction,
+        ) + webgm.compaction_overburden(
+            temperature[top], column.mass[top] / column.thickness[top], load, settings.compaction
+        )
         solid = ice[top] / _RHO_ICE + liquid[top] / _RHO_WATER
         column.thickness[top] = np.maximum(column.thickness[top] * np.exp(rate * step), solid)
 
@@ -775,7 +997,7 @@ def step_column(column: Column, forcing: dict[str, float], step: float, settings
     if snow > 0.0:
         if not column.in_event:
             column.in_event = True
-            column.event_albedo = column.albedo if had_snow else settings.ice_albedo
+            column.event_albedo = column.albedo if had_snow else underlying
             column.event_mass = 0.0
             column.event_depth = 0.0
         column.event_mass += snow
@@ -797,7 +1019,7 @@ def step_column(column: Column, forcing: dict[str, float], step: float, settings
         if snow_layers:
             column.albedo = float(webgm.aged_albedo(column.albedo, step, melting, settings.minimum_albedo))
     if not snow_layers:
-        column.albedo = settings.ice_albedo
+        column.albedo = underlying
         column.in_event = False
     albedo = float(webgm.surface_albedo(column.albedo, forcing["cloud_correction"], forcing["sun_correction"]))
 
@@ -848,8 +1070,8 @@ def step_column(column: Column, forcing: dict[str, float], step: float, settings
     ice_after, liquid_after, _, _ = _phases(column.enthalpy, column.mass)
     melt = float(np.sum(np.maximum(ice_before - ice_after, 0.0)))
     refreeze = float(np.sum(np.maximum(ice_after - ice_before, 0.0)))
-    if snow_layers:
-        top = slice(0, snow_layers)
+    if porous:
+        top = slice(0, porous)
         thinning = (ice_after[top] < ice[top]) & (ice[top] / column.thickness[top] < 250.0)
         ratio = np.where(thinning, ice_after[top] / np.maximum(ice[top], _EMPTY), 1.0)
         # Never thinner than the ice and water in it: a layer that melts through keeps its water's depth.
@@ -863,6 +1085,10 @@ def step_column(column: Column, forcing: dict[str, float], step: float, settings
     column.mass[0] -= sublimed
     sublimation_enthalpy = sublimed * (fluxes["latent_heat"] - _L_VAPORIZATION)
     column.enthalpy[0] += sublimation_enthalpy
+
+    # Firn that has reached the density of ice is ice from here on, and gives up its water.
+    _firn_to_ice(column, settings)
+    porous = column.porous
 
     # Liquid water: infiltration and runoff, from the top down (eqs. A10-A13).
     runoff = 0.0
@@ -878,7 +1104,7 @@ def step_column(column: Column, forcing: dict[str, float], step: float, settings
         if column.mass[index] <= 0.0:
             continue
         layer_ice, layer_liquid, _, _ = _phases(column.enthalpy[index], column.mass[index])
-        if index >= snow_layers:
+        if index >= porous:
             # Ice holds no liquid water.
             runoff += float(layer_liquid)
             column.mass[index] -= layer_liquid
@@ -888,7 +1114,7 @@ def step_column(column: Column, forcing: dict[str, float], step: float, settings
         if excess <= 0.0:
             continue
         infiltration = 0.0
-        if index + 1 < snow_layers:
+        if index + 1 < porous:
             below_ice, below_liquid, _, _ = _phases(column.enthalpy[index + 1], column.mass[index + 1])
             capacity = webgm.holding_capacity(below_ice / column.thickness[index + 1]) * below_ice
             grain = webgm.snow_grain_diameter(bulk) if bulk > 0.0 else _ICE_GRAIN
@@ -898,16 +1124,30 @@ def step_column(column: Column, forcing: dict[str, float], step: float, settings
         column.mass[index] -= excess
         runoff += excess - infiltration
 
-    # Tidy up: snow layers, snow thickness, and the ice back on its layers.
+    # The accumulation season starts once enough snow has fallen within a few
+    # days late in the year: the snow of the season before becomes firn.
+    column.recent_snow.append(snow)
+    del column.recent_snow[: -max(int(round(settings.new_snow_time / step)), 1)]
+    since = (forcing["day_of_year"] - settings.summer_end_day) * 86400.0
+    if (
+        column.firn_year != int(forcing["year"])
+        and 0.0 <= since <= settings.summer_end_window
+        and sum(column.recent_snow) >= settings.new_snow_threshold
+    ):
+        column.firn_year = int(forcing["year"])
+        _snow_to_firn(column, settings)
+
+    # Tidy up: snow and firn layers, their thickness, and the ice back on its layers.
     _tidy_snow(column, settings)
     snow_layers = column.snow_layers
-    top = slice(0, snow_layers)
-    if snow_layers:
+    porous = column.porous
+    top = slice(0, porous)
+    if porous:
         layer_ice, layer_liquid, _, _ = _phases(column.enthalpy[top], column.mass[top])
         solid = layer_ice / _RHO_ICE + layer_liquid / _RHO_WATER
         column.thickness[top] = np.maximum(column.thickness[top], solid)
     ice_enthalpy, ice_mass, supply, supply_enthalpy = _regrid_ice(
-        column.enthalpy[snow_layers:], column.mass[snow_layers:], settings.ice_thickness
+        column.enthalpy[porous:], column.mass[porous:], settings.ice_thickness
     )
     column.enthalpy = np.concatenate([column.enthalpy[top], ice_enthalpy])
     column.mass = np.concatenate([column.mass[top], ice_mass])
@@ -928,8 +1168,10 @@ def step_column(column: Column, forcing: dict[str, float], step: float, settings
     return {
         "surface_temperature": column.surface_temperature,
         "albedo": albedo,
-        "snow_depth": float(column.thickness[top].sum()),
-        "snow_mass": float(column.mass[top].sum()),
+        "snow_depth": float(column.thickness[:snow_layers].sum()),
+        "snow_mass": float(column.mass[:snow_layers].sum()),
+        "firn_depth": float(column.thickness[snow_layers:porous].sum()),
+        "firn_mass": float(column.mass[snow_layers:porous].sum()),
         "shortwave_net": absorbed_total,
         "longwave_net": fluxes["longwave"],
         "sensible_heat_flux": fluxes["sensible"],
@@ -1054,6 +1296,8 @@ def prepare_forcing(
     for name, values in series.items():
         if not np.all(np.isfinite(values)):
             raise ValueError(f"the forcing gives non-finite {name}")
+    series["day_of_year"] = np.asarray(index.day_of_year, dtype="float64")
+    series["year"] = np.asarray(index.year, dtype="float64")
     return series, step
 
 
@@ -1088,10 +1332,15 @@ def run(
     Returns
     -------
     xarray.Dataset
-        The variables of :data:`OUTPUT_UNITS` along ``time``, with
-        ``units`` attributes (``ds.pint.quantify()`` restores the units).
-        Fluxes and rates are means over the step that starts at each time;
-        states are at its end.
+        The variables of :data:`OUTPUT_UNITS` along ``time``, and those of
+        :data:`LAYER_UNITS` along ``time`` and ``layer``, with ``units``
+        attributes (``ds.pint.quantify()`` restores the units). Fluxes and
+        rates are means over the step that starts at each time; states are
+        at its end. ``layer`` counts down from the ice surface: the ice
+        layers are 0, 1, ... and the firn and snow layers -1, -2, ...
+        upward, so the surface layer is the first that is not NaN. Layers
+        that are not there at a time are NaN; ``layer_depth`` gives where
+        each one is and ``layer_type`` what it is.
     """
     parameters = Parameters() if parameters is None else parameters
     settings = _Settings.from_parameters(parameters)
@@ -1104,11 +1353,28 @@ def run(
 
     steps = len(series["air_temperature"])
     output = {name: np.empty(steps) for name in OUTPUT_UNITS}
+    # The ice layers keep their slots; the snow and firn layers fill the slots
+    # above them from the ice surface up, and the slots of absent layers stay NaN.
+    snow_slots = max(settings.maximum_snow_layers, column.snow_layers) + max(
+        settings.maximum_firn_layers, column.firn_layers, 1
+    )
+    slots = snow_slots + len(settings.ice_thickness)
+    layers = {name: np.full((steps, slots), np.nan) for name in LAYER_UNITS}
     with webgm.si_values():
         for index in range(steps):
             current = {name: float(values[index]) for name, values in series.items()}
             for name, value in step_column(column, current, step, settings).items():
                 output[name][index] = value
+            first = snow_slots - column.porous
+            _, liquid, temperature, _ = _phases(column.enthalpy, column.mass)
+            layers["layer_temperature"][index, first:] = temperature
+            layers["layer_depth"][index, first:] = np.cumsum(column.thickness) - 0.5 * column.thickness
+            layers["layer_thickness"][index, first:] = column.thickness
+            layers["layer_liquid_water"][index, first:] = liquid
+            kind = np.full(len(column.mass), 2.0)
+            kind[: column.porous] = 1.0
+            kind[: column.snow_layers] = 0.0
+            layers["layer_type"][index, first:] = kind
 
     failed = int(np.sum(output["iterations"] < 0))
     if failed:
@@ -1117,8 +1383,21 @@ def run(
         {
             name: ("time", values, {"units": OUTPUT_UNITS[name], "long_name": _LONG_NAMES[name]})
             for name, values in output.items()
+        }
+        | {
+            name: (("time", "layer"), values, {"units": LAYER_UNITS[name], "long_name": _LAYER_LONG_NAMES[name]})
+            for name, values in layers.items()
         },
-        coords={"time": forcing["time"].values},
+        coords={
+            "time": forcing["time"].values,
+            "layer": (
+                "layer",
+                np.arange(-snow_slots, slots - snow_slots),
+                {
+                    "long_name": "layer, counted down from the ice surface: negative in snow and firn, 0 the top ice layer"
+                },
+            ),
+        },
     )
     result.attrs.update(
         {

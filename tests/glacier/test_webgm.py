@@ -205,6 +205,22 @@ def test_snow_grain_diameter():
     np.testing.assert_allclose(value(webgm.snow_grain_diameter(Q(0.5, "g cm^-3")), "mm"), 2.796)
 
 
+def test_compaction_constants():
+    """Compact fresh snow more slowly and firn faster with Boone's constants than with the paper's."""
+    t = Q(273.15, "K")
+    assert webgm.COMPACTION_DING == webgm.Compaction(3.6e6, 0.08, 0.021, 2.778e-6, 0.04, 0.046, 150.0, 2.0)
+    # By hand: load over viscosity, the viscosity 3.7e7 exp(0.016 * 800) Pa s at the melting point.
+    firn = webgm.compaction_overburden(t, Q(800.0, "kg m^-3"), Q(78480.0, "Pa"), webgm.COMPACTION_BOONE)
+    np.testing.assert_allclose(value(firn, "s^-1"), -78480.0 / (3.7e7 * np.exp(12.8)), rtol=1e-12)
+    paper = webgm.compaction_overburden(t, Q(800.0, "kg m^-3"), Q(78480.0, "Pa"))
+    np.testing.assert_allclose(value(firn, "s^-1") / value(paper, "s^-1"), 0.0973 * np.exp(4.0), rtol=1e-3)
+    # Settling slows from 50 kg m^-3, not 150, has no factor for wet snow, and weakens with cold.
+    fresh = webgm.compaction_metamorphism(t, Q(150.0, "kg m^-3"), Q(5.0, "kg m^-3"), webgm.COMPACTION_BOONE)
+    np.testing.assert_allclose(value(fresh, "s^-1"), -2.7e-6 * np.exp(-4.6), rtol=1e-12)
+    cold = webgm.compaction_metamorphism(Q(263.15, "K"), Q(40.0, "kg m^-3"), Q(0.0, "kg m^-3"), webgm.COMPACTION_BOONE)
+    np.testing.assert_allclose(value(cold, "s^-1"), -2.7e-6 * np.exp(-0.42), rtol=1e-12)
+
+
 def test_compaction_rates():
     """Eqs. A2-A6 by hand; every rate thins the layer."""
     t = Q(273.15, "K")

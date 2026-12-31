@@ -66,6 +66,7 @@ import contextlib
 import contextvars
 import functools
 from collections.abc import Iterator
+from dataclasses import dataclass
 from typing import Any, TypeAlias
 
 import numpy as np
@@ -625,8 +626,63 @@ def snow_grain_diameter(dry_density: Quantified) -> Quantified:
     return _quantity(_where(rho >= 400.0, 2.796e-3, 1.6e-4 + 1.1e-13 * rho**4), "m")
 
 
+@dataclass(frozen=True)
+class Compaction:  # pylint: disable=too-many-instance-attributes
+    """
+    Constants of the compaction of snow and firn after Anderson (1976), in SI base units.
+
+    The rate of thickness change of a layer is the sum of settling,
+    ``-settling_rate * exp(-settling_temperature * (T_f - T) - settling_density
+    * max(0, gamma_i - settling_threshold))``, times ``wet_settling_factor``
+    when the layer holds liquid water, and of compression under the load
+    ``P`` above, ``-P / (viscosity * exp(viscosity_temperature * (T_f - T) +
+    viscosity_density * rho))``.
+
+    Attributes
+    ----------
+    viscosity : float
+        Viscosity of snow of zero density at the melting point, Pa s.
+    viscosity_temperature : float
+        Growth of the viscosity with cold, K^-1.
+    viscosity_density : float
+        Growth of the viscosity with density, m^3 kg^-1.
+    settling_rate : float
+        Settling rate of fresh snow at the melting point, s^-1.
+    settling_temperature : float
+        Decay of the settling with cold, K^-1.
+    settling_density : float
+        Decay of the settling with density above the threshold, m^3 kg^-1.
+    settling_threshold : float
+        Density of the ice matrix up to which settling is not slowed, kg m^-3.
+    wet_settling_factor : float
+        Factor on the settling of a layer that holds liquid water.
+    """
+
+    viscosity: float
+    viscosity_temperature: float
+    viscosity_density: float
+    settling_rate: float
+    settling_temperature: float
+    settling_density: float
+    settling_threshold: float
+    wet_settling_factor: float
+
+
+#: The constants of Ding et al. (2017), eqs. A2-A5.
+COMPACTION_DING = Compaction(3.6e6, 0.08, 0.021, 2.778e-6, 0.04, 0.046, 150.0, 2.0)
+
+#: The constants of Boone (2002) as PEBSI has them (Wilson et al., 2026,
+#: doi:10.1017/jog.2026.10154, eqs. 8-9; ``Boone_c1`` to ``Boone_c5`` and
+#: ``viscosity_snow`` of its defaults). Against Ding et al.'s, fresh snow
+#: compacts several times more slowly and firn several times faster.
+COMPACTION_BOONE = Compaction(3.7e7, 0.081, 0.016, 2.7e-6, 0.042, 0.046, 50.0, 1.0)
+
+
 def compaction_metamorphism(
-    temperature: Quantified, ice_bulk_density: Quantified, liquid_bulk_density: Quantified
+    temperature: Quantified,
+    ice_bulk_density: Quantified,
+    liquid_bulk_density: Quantified,
+    constants: Compaction | None = None,
 ) -> Quantified:
     """
     Compaction rate of a snow layer by destructive metamorphism (eqs. A2-A4).
@@ -639,6 +695,8 @@ def compaction_metamorphism(
         Mass of ice per volume of the layer.
     liquid_bulk_density : pint.Quantity or xarray.DataArray
         Mass of liquid water per volume of the layer.
+    constants : Compaction or None, optional
+        The constants; the paper's, :data:`COMPACTION_DING`, when None.
 
     Returns
     -------
@@ -648,12 +706,15 @@ def compaction_metamorphism(
     t = _magnitude(temperature, "K", "temperature")
     gamma_i = _magnitude(ice_bulk_density, "kg m^-3", "ice_bulk_density")
     gamma_l = _magnitude(liquid_bulk_density, "kg m^-3", "liquid_bulk_density")
-    c1 = _where(gamma_i < 150.0, 1.0, np.exp(-0.046 * (gamma_i - 150.0)))
-    c2 = _where(gamma_l > 0.0, 2.0, 1.0)
-    return _quantity(-2.778e-6 * c1 * c2 * np.exp(0.04 * (t - _T_FREEZE)), "s^-1")
+    k = COMPACTION_DING if constants is None else constants
+    c1 = np.exp(-k.settling_density * np.maximum(gamma_i - k.settling_threshold, 0.0))
+    c2 = _where(gamma_l > 0.0, k.wet_settling_factor, 1.0)
+    return _quantity(-k.settling_rate * c1 * c2 * np.exp(k.settling_temperature * (t - _T_FREEZE)), "s^-1")
 
 
-def compaction_overburden(temperature: Quantified, density: Quantified, load: Quantified) -> Quantified:
+def compaction_overburden(
+    temperature: Quantified, density: Quantified, load: Quantified, constants: Compaction | None = None
+) -> Quantified:
     """
     Compaction rate of a snow layer under the snow above it (eq. A5).
 
@@ -665,6 +726,8 @@ def compaction_overburden(temperature: Quantified, density: Quantified, load: Qu
         Bulk density of the layer.
     load : pint.Quantity or xarray.DataArray
         Weight per area of the snow above the layer, as a pressure.
+    constants : Compaction or None, optional
+        The constants; the paper's, :data:`COMPACTION_DING`, when None.
 
     Returns
     -------
@@ -674,7 +737,9 @@ def compaction_overburden(temperature: Quantified, density: Quantified, load: Qu
     t = _magnitude(temperature, "K", "temperature")
     rho = _magnitude(density, "kg m^-3", "density")
     p = _magnitude(load, "N m^-2", "load")
-    return _quantity(-p / 3.6e6 * np.exp(0.08 * (t - _T_FREEZE) - 0.021 * rho), "s^-1")
+    k = COMPACTION_DING if constants is None else constants
+    viscosity = k.viscosity * np.exp(k.viscosity_temperature * (_T_FREEZE - t) + k.viscosity_density * rho)
+    return _quantity(-p / viscosity, "s^-1")
 
 
 def compaction_melt(melt_rate: Quantified, ice_bulk_density: Quantified, thickness: Quantified) -> Quantified:

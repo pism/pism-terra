@@ -376,7 +376,158 @@ def test_a_year_stays_physical(year):
     assert 0.0 <= float(out["albedo"].min()) and float(out["albedo"].max()) <= 1.0
     for name in ("snow_depth", "snow_mass", "melt", "refreeze", "runoff", "snowfall", "rainfall", "shortwave_net"):
         assert float(out[name].min()) >= -1e-12, name
-    assert np.all(np.isfinite(out.to_dataarray().values))
+    assert np.all(np.isfinite(out[list(webgm_model.OUTPUT_UNITS)].to_dataarray().values))
+
+
+def test_layers_are_saved_by_time_and_depth(year):
+    """
+    Save each layer's temperature, depth, thickness and liquid water, the ice in fixed slots.
+
+    Parameters
+    ----------
+    year : tuple
+        The forcing of a year and the model's output for it.
+    """
+    _, out = year
+    ice = len(webgm_model.Parameters().ice_layers)
+    assert out["layer_temperature"].dims == ("time", "layer")
+    assert list(out["layer"].values[-ice:]) == list(range(ice))
+    defaults = webgm_model.Parameters()
+    assert out["layer"].values[0] == -(defaults.maximum_snow_layers + defaults.maximum_firn_layers)
+    kind = out["layer_type"].values
+    assert np.all(kind[:, -ice:] == 2) and set(np.unique(kind[np.isfinite(kind)])) == {0.0, 2.0}
+    temperature, depth, thickness = (out[f"layer_{n}"].values for n in ("temperature", "depth", "thickness"))
+    # The ice layers are always there, the snow layers only while there is snow.
+    assert np.all(np.isfinite(temperature[:, -ice:]))
+    there = np.isfinite(temperature)
+    np.testing.assert_array_equal(there, np.isfinite(depth))
+    snow = there[:, :-ice].sum(axis=1)
+    assert snow.max() > 1 and snow.min() == 0
+    np.testing.assert_array_equal(snow > 0, out["snow_depth"].values > 0)
+    # Present layers are contiguous down from the surface, and depths are their midpoints.
+    assert np.all(np.diff(there.astype(int), axis=1) >= 0)
+    np.testing.assert_allclose(np.nansum(thickness[:, :-ice], axis=1), out["snow_depth"].values, atol=1e-12)
+    middle = np.nancumsum(thickness, axis=1) - 0.5 * thickness
+    np.testing.assert_allclose(depth[there], middle[there], atol=1e-12)
+    np.testing.assert_allclose(np.nansum(thickness[:, -ice:], axis=1), 10.0)
+    assert np.nanmax(temperature) <= T_FREEZE + 1e-9
+    # The surface layer is the first one present.
+    surface = temperature[np.arange(len(temperature)), there.argmax(axis=1)]
+    np.testing.assert_allclose(surface, out["surface_temperature"].values)
+    wet = out["layer_liquid_water"].values > 0
+    assert wet.any() and np.all(temperature[wet] == T_FREEZE)
+
+
+def late_summer_forcing(snow_from: str = "2000-09-01") -> xr.Dataset:
+    """
+    Return a cold, dark forcing from June into September that is dry until it snows.
+
+    Parameters
+    ----------
+    snow_from : str, optional
+        When the snowfall starts.
+
+    Returns
+    -------
+    xarray.Dataset
+        The quantified forcing, every three hours from 1 June to 10 September 2000.
+    """
+    time = pd.date_range("2000-06-01", "2000-09-10", freq="3h", inclusive="left")
+    forcing = constant_forcing(steps=len(time), step="3h", air_temperature=263.15).assign_coords(time=time)
+    snowing = xr.DataArray(time >= pd.Timestamp(snow_from), dims="time", coords={"time": time})
+    # 2e-4 kg m^-2 s^-1 is 50 kg m^-2 in just under three days.
+    forcing["precipitation"] = forcing["precipitation"] + snowing * Q(2e-4, "kg m^-2 s^-1")
+    return forcing
+
+
+def test_old_snow_becomes_firn_when_the_accumulation_season_starts():
+    """
+    Turn the snow of the season before into one firn layer once enough new snow has fallen.
+    """
+    forcing = late_summer_forcing()
+    out = run(forcing, initial_snow_depth=Q(1.0, "m"))
+    firn = out["firn_mass"].values
+    fallen = np.cumsum(out["snowfall"].values) * out.attrs["time_step_s"]
+    assert out.attrs["steps_not_converged"] == 0
+    np.testing.assert_allclose(out["mass_residual"].values, 0.0, atol=1e-9)
+    assert np.abs(out["energy_residual"].values).max() < 30.0
+    # No firn until 50 kg m^-2 of snow have fallen; from that step on, one layer of it.
+    first = int(np.argmax(firn > 0))
+    assert fallen[first - 1] < 50.0 <= fallen[first]
+    assert np.all(firn[:first] == 0) and np.all(firn[first:] > 0)
+    kind = out["layer_type"].values
+    assert np.all((kind[first:] == 1).sum(axis=1) == 1)
+    # The firn is the old snow, the new snow stays snow, and nothing is lost on the way.
+    before = float(out["snow_mass"][first - 1])
+    np.testing.assert_allclose(
+        firn[first] + float(out["snow_mass"][first]), before + fallen[first] - fallen[first - 1], rtol=1e-3
+    )
+    np.testing.assert_allclose(firn[first], 350.0, rtol=0.03)
+    # A few kg m^-2 of the new snow have sublimated in the dry wind.
+    np.testing.assert_allclose(float(out["snow_mass"][first]), fallen[first], rtol=0.06)
+    # Firn lies between the snow and the ice.
+    last = kind[-1][np.isfinite(kind[-1])]
+    assert np.all(np.diff(last) >= 0) and set(last) == {0.0, 1.0, 2.0}
+
+
+def test_snow_stays_snow_outside_the_window_and_when_it_is_young():
+    """
+    Leave the snow alone before the window opens, and when it fell less than the firn age ago.
+    """
+    forcing = late_summer_forcing()
+    late = run(forcing, initial_snow_depth=Q(1.0, "m"), summer_end_day=300)
+    assert float(late["firn_mass"].max()) == 0.0
+    # Snowfall in early August is before day 228.
+    early = run(late_summer_forcing("2000-08-01").sel(time=slice(None, "2000-08-10")), initial_snow_depth=Q(1.0, "m"))
+    assert float(early["firn_mass"].max()) == 0.0
+    young = run(forcing.sel(time=slice("2000-08-01", None)), initial_snow_depth=Q(1.0, "m"))
+    assert float(young["firn_mass"].max()) == 0.0
+
+
+def test_firn_compacts_and_joins_the_ice_at_the_density_of_ice():
+    """
+    Compact firn under its own weight, show its albedo at the surface, and turn it into ice at 900 kg m^-3.
+    """
+    forcing = constant_forcing(steps=24 * 20, shortwave_down=100.0)
+    out = run(forcing, initial_firn_depth=Q(5.0, "m"), initial_temperature=Q(-2.0, "degC"))
+    np.testing.assert_allclose(out["mass_residual"].values, 0.0, atol=1e-9)
+    assert float(out["snow_depth"].max()) == 0.0
+    depth, mass = out["firn_depth"].values, out["firn_mass"].values
+    assert np.all(np.diff(depth) < 0) and 4.9 < depth[-1] < 5.0
+    # Less the little that sublimates from the surface.
+    np.testing.assert_allclose(mass, 3500.0, rtol=3e-3)
+    # The lower layers carry more and compact faster.
+    thickness = out["layer_thickness"].where(out["layer_type"] == 1).isel(time=-1).dropna("layer").values
+    assert len(thickness) == 5 and np.all(np.diff(thickness) < 0)
+    # At the surface firn has its own albedo.
+    ice = run(forcing, ice_albedo=Q(0.4, "dimensionless"), initial_temperature=Q(-2.0, "degC"))
+    np.testing.assert_allclose(out["albedo"].values, ice["albedo"].values)
+
+    dense = run(
+        forcing.isel(time=slice(0, 4)), initial_firn_depth=Q(2.0, "m"), initial_firn_density=Q(905.0, "kg m^-3")
+    )
+    assert float(dense["firn_depth"].max()) == 0.0
+    assert np.all(dense["layer_type"].values[np.isfinite(dense["layer_type"].values)] == 2)
+    np.testing.assert_allclose(dense["mass_residual"].values, 0.0, atol=1e-9)
+    # The surplus of ice leaves at the bottom of the column, and is not mass balance.
+    np.testing.assert_allclose(float(dense["ice_supply"][0]) * dense.attrs["time_step_s"], -2.0 * 905.0, rtol=1e-4)
+
+
+def test_the_paper_compaction_can_be_chosen():
+    """
+    Compact fresh snow more slowly with the default constants than with the paper's.
+    """
+    forcing = constant_forcing(steps=48)
+    boone = run(forcing, initial_snow_depth=Q(1.0, "m"), initial_snow_density=Q(150.0, "kg m^-3"))
+    ding = run(
+        forcing,
+        initial_snow_depth=Q(1.0, "m"),
+        initial_snow_density=Q(150.0, "kg m^-3"),
+        compaction=webgm.COMPACTION_DING,
+    )
+    assert webgm_model.Parameters().compaction is webgm.COMPACTION_BOONE
+    assert float(ding["snow_depth"][-1]) < float(boone["snow_depth"][-1]) < 1.0
+    np.testing.assert_allclose(float(boone["snow_mass"][-1]), float(ding["snow_mass"][-1]), rtol=1e-2)
 
 
 def test_output_carries_units(year):
@@ -452,6 +603,14 @@ def test_initialize():
     assert bare.snow_layers == 0
     np.testing.assert_allclose(bare.thickness.sum(), 10.0)
     np.testing.assert_allclose(bare.mass.sum(), 9170.0)
+    assert bare.firn_layers == 0 and bare.porous == 0 and len(bare.age) == 0
+    firn = webgm_model.initialize(
+        webgm_model.Parameters(initial_firn_depth=Q(4.0, "m"), initial_snow_depth=Q(50.0, "cm")), Q(-5.0, "degC")
+    )
+    assert (firn.snow_layers, firn.firn_layers, firn.porous) == (5, 4, 9)
+    np.testing.assert_allclose(firn.thickness[5:9], 1.0)
+    np.testing.assert_allclose(firn.mass[5:9], 700.0)
+    assert np.all(firn.age[:5] == 0.0) and np.all(firn.age[5:] >= 60 * 86400.0)
     snowy = webgm_model.initialize(webgm_model.Parameters(initial_snow_depth=Q(50.0, "cm")), Q(-5.0, "degC"))
     assert snowy.snow_layers == 5
     np.testing.assert_allclose(snowy.thickness[:5], [0.02, 0.03, 0.05, 0.1, 0.3])
