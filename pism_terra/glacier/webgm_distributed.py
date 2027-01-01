@@ -40,11 +40,19 @@ days at a time, so neither the hourly forcing nor the hourly output of the
 whole run is ever held: a day of hourly forcing for the 88,621 ice cells
 of the Gulkana complex is 270 MB.
 
-Every column starts as :func:`pism_terra.glacier.webgm_model.initialize`
-makes it, at the mean air temperature of the run where that is below
-freezing: there is no spin-up, so no firn and no snow unless the
-parameters say so. The sun is that of a flat, open surface: slope, aspect
-and shading do not enter.
+Without a spin-up every column starts as
+:func:`pism_terra.glacier.webgm_model.initialize` makes it, at the mean air
+temperature of the run where that is below freezing: no firn, and no snow
+unless the parameters say so. With one (:func:`spin_up_bands`) the cells
+are sorted into bands of elevation, one column per band is run through a
+reference period of the cut-out over and over until its firn and the
+temperature of its ice are steady, as
+:func:`pism_terra.glacier.webgm_model.spin_up` does at a stake, and every
+cell starts from the column of its band. A spin-up of every cell would
+cost the run itself once per loop and year; the bands cost next to nothing.
+
+The sun is that of a flat, open surface: slope, aspect and shading do not
+enter.
 
 Run it with ``scripts/webgm_distributed.py``.
 """
@@ -262,6 +270,332 @@ def initial_cells(
     return Cells.from_columns(columns, settings, step).take(which)
 
 
+def _daily_at(
+    cutout: xr.Dataset,
+    cells: xr.Dataset,
+    days: pd.DatetimeIndex,
+    corrections: dict[str, pint.Quantity],
+    precipitation_factor: float,
+) -> dict[str, np.ndarray]:
+    """
+    Take days of the cut-out to the cells.
+
+    Parameters
+    ----------
+    cutout : xarray.Dataset
+        The daily CARRA2 cut-out, its times at midnight.
+    cells : xarray.Dataset
+        The cells, from :func:`pism_terra.glacier.webgm_regrid.ice_cells`.
+    days : pandas.DatetimeIndex
+        The days.
+    corrections : dict
+        ``lapse_rate``, ``longwave_gradient`` and ``precipitation_gradient``.
+    precipitation_factor : float
+        Multiplier of the precipitation.
+
+    Returns
+    -------
+    dict
+        The daily fields, ``(days, cells)``, at the cells' surface.
+    """
+    moved = webgm_regrid.regrid_to_cells(cutout.sel(time=days), cells, **corrections).pint.dequantify()
+    fields = {name: moved[name].transpose("time", "cell").values for name in webgm_forcing.DAILY_UNITS}
+    fields["precipitation"] = fields["precipitation"] * precipitation_factor
+    return fields
+
+
+def _mean_air_temperature(
+    cutout: xr.Dataset,
+    cells: xr.Dataset,
+    days: pd.DatetimeIndex,
+    lapse_rate: pint.Quantity,
+    bias: webgm_forcing.Carra2Bias | None,
+) -> np.ndarray:
+    """
+    Average the air temperature of the days at each cell.
+
+    Parameters
+    ----------
+    cutout : xarray.Dataset
+        The daily CARRA2 cut-out, its times at midnight.
+    cells : xarray.Dataset
+        The cells.
+    days : pandas.DatetimeIndex
+        The days.
+    lapse_rate : pint.Quantity
+        Decrease of air temperature with elevation.
+    bias : Carra2Bias or None
+        Coefficients of the correction to CARRA2's 2 m temperature; none when None.
+
+    Returns
+    -------
+    numpy.ndarray
+        The mean at the cells' surface, K.
+    """
+    # Interpolation and the move to the surface are linear in the temperature.
+    mean = cutout.sel(time=days[:1]).copy()
+    mean["air_temp"] = mean["air_temp"].copy(data=cutout["air_temp"].sel(time=days).mean("time").values[None])
+    kelvin = webgm_regrid.regrid_to_cells(mean, cells, lapse_rate=lapse_rate)["air_temp"].pint.dequantify().values[0]
+    if bias is not None:
+        elevation = np.asarray(cells["surface"].values, dtype="float64")
+        kelvin = kelvin + webgm_forcing.carra2_bias_values(days, elevation, bias).mean(axis=0)
+    return kelvin
+
+
+def _firn_and_ice(state: Cells) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Read the firn and the temperature of the ice of every column.
+
+    Parameters
+    ----------
+    state : Cells
+        The columns.
+
+    Returns
+    -------
+    tuple
+        The mass of the firn, kg m^-2, and its depth, m, ``(cells,)``, and
+        the temperature of the ice layers, K, ``(cells, ice layers)``.
+    """
+    mass = np.zeros(state.size)
+    depth = np.zeros(state.size)
+    ice = np.zeros((state.size, state.ice_layers))
+    for index in range(state.size):
+        first = int(state.counts[index, kernel.N_SNOW])
+        porous = first + int(state.counts[index, kernel.N_FIRN])
+        mass[index] = state.mass[index, first:porous].sum()
+        depth[index] = state.thickness[index, first:porous].sum()
+        layers = slice(porous, porous + state.ice_layers)
+        ice[index] = webgm_model._phases(  # pylint: disable=protected-access
+            state.enthalpy[index, layers], state.mass[index, layers]
+        )[2]
+    return mass, depth, ice
+
+
+def spin_up_bands(
+    cutout: xr.Dataset,
+    cells: xr.Dataset,
+    start: str,
+    end: str,
+    parameters: webgm_model.Parameters | None = None,
+    step: str = "1h",
+    band_width: pint.Quantity = ureg.Quantity(25.0, "m"),
+    lapse_rate: pint.Quantity = ureg.Quantity(6.5, "delta_degC / km"),
+    longwave_gradient: pint.Quantity = ureg.Quantity(0.0, "W m^-2 km^-1"),
+    precipitation_gradient: pint.Quantity = ureg.Quantity(0.0, "km^-1"),
+    precipitation_factor: float = 1.0,
+    diurnal_amplitude: pint.Quantity = ureg.Quantity(3.0, "delta_degC"),
+    bias: webgm_forcing.Carra2Bias | None = None,
+    maximum_loops: int = 30,
+    firn_tolerance: float = 0.01,
+    temperature_tolerance: pint.Quantity = ureg.Quantity(0.05, "K"),
+    block_days: int = 30,
+    progress: bool | str = False,
+) -> tuple[Cells, xr.Dataset]:
+    """
+    Spin a column up for every band of elevation and hand it to the band's cells.
+
+    The cells are sorted into bands of ``band_width``. Each band has one
+    column, at the mean elevation and the mean place of its cells and
+    forced with the mean of their daily CARRA2, which is run through the
+    days from ``start`` to ``end`` again and again. Cells of a band that
+    are far apart, on a wet and a dry side of a range, so start alike. The loops stop when, from the end of one to
+    the end of the next, the mass of the firn and the temperature of every
+    ice layer have stopped changing in every band, as in
+    :func:`pism_terra.glacier.webgm_model.spin_up`.
+
+    The period should be whole years and end at the time of year the run
+    that follows starts.
+
+    Parameters
+    ----------
+    cutout : xarray.Dataset
+        A daily CARRA2 cut-out, its times at midnight.
+    cells : xarray.Dataset
+        The cells, from :func:`pism_terra.glacier.webgm_regrid.ice_cells`.
+    start, end : str
+        First day of the reference period and the day after its last, UTC.
+    parameters : Parameters or None, optional
+        The settings; the defaults when None.
+    step : str, optional
+        Time step, as a pandas frequency that divides the day.
+    band_width : pint.Quantity, optional
+        Height of a band.
+    lapse_rate : pint.Quantity, optional
+        Decrease of air temperature with elevation.
+    longwave_gradient : pint.Quantity, optional
+        Change of the longwave radiation with elevation.
+    precipitation_gradient : pint.Quantity, optional
+        Relative change of the precipitation with elevation.
+    precipitation_factor : float, optional
+        Multiplier of the precipitation.
+    diurnal_amplitude : pint.Quantity, optional
+        Half the daily range of air temperature.
+    bias : Carra2Bias or None, optional
+        Coefficients of the correction to CARRA2's 2 m temperature; none when None.
+    maximum_loops : int, optional
+        Most loops run.
+    firn_tolerance : float, optional
+        Largest change of a band's firn mass from one loop to the next, as
+        a fraction of it, at which the firn counts as steady.
+    temperature_tolerance : pint.Quantity, optional
+        Largest change of the temperature of an ice layer from one loop to
+        the next at which the ice counts as steady.
+    block_days : int, optional
+        Days of forcing worked out at a time.
+    progress : bool or str, optional
+        Show a progress bar over the days of each loop; a string is its label.
+
+    Returns
+    -------
+    tuple
+        A column for every cell, and a summary along ``band``: ``elevation``,
+        ``cells``, ``firn_depth``, ``firn_mass``, ``ice_temperature`` and
+        ``surface_mass_balance`` (mean of the last loop), and ``steady`` (0
+        or 1), with the index of each cell's band as ``band_of_cell`` along
+        ``cell`` and the attributes ``loops``, ``converged`` (0 or 1),
+        ``years_per_loop`` and ``steps_not_converged``.
+
+    Raises
+    ------
+    ValueError
+        If ``maximum_loops`` is less than one, the band is not higher than
+        nothing, or the cut-out lacks a day of the period.
+    """
+    if maximum_loops < 1:
+        raise ValueError(f"maximum_loops has to be at least 1, got {maximum_loops}")
+    width = float(band_width.to("m").magnitude)
+    if width <= 0.0:
+        raise ValueError(f"the bands have to have a height, got {width} m")
+    parameters = webgm_model.Parameters() if parameters is None else parameters
+    settings = webgm_model._Settings.from_parameters(parameters)  # pylint: disable=protected-access
+    days = pd.date_range(pd.Timestamp(start).normalize(), pd.Timestamp(end).normalize(), freq="D", inclusive="left")
+    missing = days.difference(pd.DatetimeIndex(cutout["time"].values))
+    if len(days) == 0 or len(missing):
+        raise ValueError(f"the cut-out lacks {len(missing)} of the {len(days)} days of the spin-up, {start} to {end}")
+    seconds = pd.Timedelta(step).total_seconds()
+
+    surface = np.asarray(cells["surface"].values, dtype="float64")
+    levels, band_of_cell, members = np.unique(np.floor(surface / width), return_inverse=True, return_counts=True)
+
+    def of_bands(values: np.ndarray) -> np.ndarray:
+        """
+        Average over the cells of each band.
+
+        Parameters
+        ----------
+        values : numpy.ndarray
+            ``(..., cells)``.
+
+        Returns
+        -------
+        numpy.ndarray
+            ``(..., bands)``.
+        """
+        flat = np.asarray(values, dtype="float64").reshape(-1, len(surface))
+        means = np.stack([np.bincount(band_of_cell, weights=row, minlength=len(levels)) for row in flat]) / members
+        return means.reshape(np.shape(values)[:-1] + (len(levels),))
+
+    heights = of_bands(surface)
+    east, north = Transformer.from_crs(cells.attrs["crs_wkt"], "EPSG:4326", always_xy=True).transform(
+        of_bands(cells["x"].values), of_bands(cells["y"].values)
+    )
+    corrections = {
+        "lapse_rate": lapse_rate,
+        "longwave_gradient": longwave_gradient,
+        "precipitation_gradient": precipitation_gradient,
+    }
+    blocks = [days[first : first + block_days] for first in range(0, len(days), block_days)]
+    # The daily fields of every band, worked out once for all the loops.
+    daily = [
+        {
+            name: of_bands(values)
+            for name, values in _daily_at(cutout, cells, block, corrections, precipitation_factor).items()
+        }
+        for block in blocks
+    ]
+
+    kelvin = np.concatenate([fields["air_temp"] for fields in daily]).mean(axis=0)
+    if bias is not None:
+        kelvin = kelvin + webgm_forcing.carra2_bias_values(days, heights, bias).mean(axis=0)
+    if parameters.initial_temperature is not None:
+        kelvin = np.full(len(levels), float(parameters.initial_temperature.to("K").magnitude))
+    state = initial_cells(parameters, kelvin, seconds)
+    packed = pack_settings(settings)
+    ice_thickness = np.ascontiguousarray(settings.ice_thickness, dtype="float64")
+    balance_at = kernel.OUTPUT.index("surface_mass_balance")
+    iterations = kernel.OUTPUT.index("iterations")
+    tolerance = float(temperature_tolerance.to("delta_degC").magnitude)
+    amplitude = float(diurnal_amplitude.to("delta_degC").magnitude)
+
+    label = progress if isinstance(progress, str) else "spin-up"
+    steady = np.zeros(len(levels), dtype=bool)
+    balance = np.zeros(len(levels))
+    failed, loops = 0, 0
+    for loop in range(1, maximum_loops + 1):
+        loops = loop
+        firn_before, _, ice_before = _firn_and_ice(state)
+        # The years come round again: let this loop's autumns make firn.
+        state.counts[:, kernel.N_FIRN_YEAR] = -1
+        balance[:] = 0.0
+        steps = 0
+        shown = tqdm(
+            total=len(days),
+            desc=f"{label}, loop {loop} of at most {maximum_loops}",
+            unit="day",
+            leave=False,
+            disable=not progress,
+        )
+        for block, fields in zip(blocks, daily):
+            _, rows = hourly_rows(fields, block, north, east, heights, step, amplitude, bias)
+            for row in rows:
+                output = state.step(row, seconds, packed, ice_thickness)
+                balance += output[:, balance_at]
+                failed += int((output[:, iterations] < 0).sum())
+            steps += len(rows)
+            shown.update(len(block))
+        shown.close()
+        firn, _, ice = _firn_and_ice(state)
+        steady = (np.abs(firn - firn_before) <= firn_tolerance * np.maximum(firn, firn_before)) & (
+            np.abs(ice - ice_before).max(axis=1) <= tolerance
+        )
+        if steady.all():
+            break
+
+    firn, depth, ice = _firn_and_ice(state)
+    summary = xr.Dataset(
+        {
+            "elevation": ("band", heights, {"units": "m", "long_name": "mean surface elevation of the band's cells"}),
+            "cells": ("band", members, {"units": "1", "long_name": "cells of the band"}),
+            "firn_depth": ("band", depth, {"units": "m", "long_name": "depth of firn over the ice"}),
+            "firn_mass": ("band", firn, {"units": "kg m^-2", "long_name": "mass of the firn layers"}),
+            "ice_temperature": (
+                "band",
+                np.average(ice, weights=settings.ice_thickness, axis=1),
+                {"units": "K", "long_name": "mean temperature of the ice layers"},
+            ),
+            "surface_mass_balance": (
+                "band",
+                balance / steps,
+                {"units": "kg m^-2 s^-1", "long_name": "surface mass balance, mean of the last loop"},
+            ),
+            "steady": ("band", steady.astype("int8"), {"units": "1", "long_name": "whether the band was steady"}),
+            "band_of_cell": ("cell", band_of_cell, {"units": "1", "long_name": "index of the cell's band"}),
+        },
+        coords={"band": np.arange(len(levels))},
+        attrs={
+            "title": "WEB-GM spin-up by bands of elevation",
+            "loops": loops,
+            "converged": int(steady.all()),
+            "years_per_loop": len(days) / 365.25,
+            "band_width_m": width,
+            "steps_not_converged": failed,
+            "time_step_s": seconds,
+        },
+    )
+    return state.take(band_of_cell), summary
+
+
 def _grid_block(
     means: np.ndarray, days: pd.DatetimeIndex, cells: xr.Dataset, variables: Sequence[str], chunk: int
 ) -> xr.Dataset:
@@ -327,6 +661,9 @@ def run_distributed(
     bias: webgm_forcing.Carra2Bias | None = None,
     write_days: int = 30,
     progress: bool | str = False,
+    spin_up: tuple[str, str] | None = None,
+    spin_up_loops: int = 30,
+    band_width: pint.Quantity = ureg.Quantity(25.0, "m"),
 ) -> xr.Dataset:
     """
     Run WEB-GM on the ice of a grid and save daily means as Zarr.
@@ -364,6 +701,14 @@ def run_distributed(
         Days held before they are written; also the chunk of the store along ``time``.
     progress : bool or str, optional
         Show a progress bar over the days; a string is its label.
+    spin_up : tuple of str or None, optional
+        First day of a reference period of the cut-out and the day after
+        its last: the columns are spun up on it by :func:`spin_up_bands`
+        before the run. No spin-up when None.
+    spin_up_loops : int, optional
+        Most loops of the spin-up.
+    band_width : pint.Quantity, optional
+        Height of the spin-up's bands of elevation.
 
     Returns
     -------
@@ -371,7 +716,8 @@ def run_distributed(
         The store, opened: the daily means of ``variables`` along ``time``
         (the day), ``y`` and ``x``, NaN where there is no ice, the number of
         steps of each day whose energy solve failed at each cell as
-        ``steps_not_converged``, and the grid's ``surface``.
+        ``steps_not_converged``, the grid's ``surface`` and, after a
+        spin-up, the ``firn_depth_at_start``.
 
     Raises
     ------
@@ -408,34 +754,46 @@ def run_distributed(
         "precipitation_gradient": precipitation_gradient,
     }
 
-    def at_cells(block: pd.DatetimeIndex) -> dict[str, np.ndarray]:
-        """
-        Take days of the cut-out to the cells.
-
-        Parameters
-        ----------
-        block : pandas.DatetimeIndex
-            The days.
-
-        Returns
-        -------
-        dict
-            The daily fields, ``(days, cells)``, at the grid's surface.
-        """
-        moved = webgm_regrid.regrid_to_cells(cutout.sel(time=block), cells, **corrections).pint.dequantify()
-        fields = {name: moved[name].transpose("time", "cell").values for name in webgm_forcing.DAILY_UNITS}
-        fields["precipitation"] = fields["precipitation"] * precipitation_factor
-        return fields
-
-    # The mean of the run's air temperature at each cell: interpolation and the move are linear in it.
-    mean = cutout.sel(time=days[:1]).copy()
-    mean["air_temp"] = mean["air_temp"].copy(data=cutout["air_temp"].sel(time=days).mean("time").values[None])
-    kelvin = webgm_regrid.regrid_to_cells(mean, cells, lapse_rate=lapse_rate)["air_temp"].pint.dequantify().values[0]
-    if bias is not None:
-        kelvin = kelvin + webgm_forcing.carra2_bias_values(days, elevation, bias).mean(axis=0)
-    if parameters.initial_temperature is not None:
-        kelvin = np.full(count, float(parameters.initial_temperature.to("K").magnitude))
-    state = initial_cells(parameters, kelvin, seconds)
+    began = clock.time()
+    spun: dict[str, int | float | str] = {"spin_up": 0}
+    firn_at_start = None
+    if spin_up is None:
+        kelvin = _mean_air_temperature(cutout, cells, days, lapse_rate, bias)
+        if parameters.initial_temperature is not None:
+            kelvin = np.full(count, float(parameters.initial_temperature.to("K").magnitude))
+        state = initial_cells(parameters, kelvin, seconds)
+    else:
+        state, bands = spin_up_bands(
+            cutout,
+            cells,
+            spin_up[0],
+            spin_up[1],
+            parameters,
+            step,
+            band_width,
+            precipitation_factor=precipitation_factor,
+            diurnal_amplitude=diurnal_amplitude,
+            bias=bias,
+            maximum_loops=spin_up_loops,
+            progress=progress,
+            **corrections,
+        )
+        firn_at_start = xr.DataArray(
+            bands["firn_depth"].values[bands["band_of_cell"].values].astype("float32"),
+            dims="cell",
+            attrs={"units": "m", "long_name": "depth of firn over the ice after the spin-up"},
+        )
+        spun = {
+            "spin_up": 1,
+            "spin_up_start": str(pd.Timestamp(spin_up[0]).date()),
+            "spin_up_end": str(pd.Timestamp(spin_up[1]).date()),
+            "spin_up_loops": int(bands.attrs["loops"]),
+            "spin_up_converged": int(bands.attrs["converged"]),
+            "spin_up_bands": int(bands.sizes["band"]),
+            "spin_up_band_width_m": float(bands.attrs["band_width_m"]),
+            "spin_up_steps_not_converged": int(bands.attrs["steps_not_converged"]),
+            "spin_up_time_s": round(clock.time() - began, 1),
+        }
 
     packed = pack_settings(settings)
     ice_thickness = np.ascontiguousarray(settings.ice_thickness, dtype="float64")
@@ -452,7 +810,7 @@ def run_distributed(
         "lapse_rate_K_per_km": float(lapse_rate.to("delta_degC / km").magnitude),
         "diurnal_amplitude_K": float(diurnal_amplitude.to("delta_degC").magnitude),
         "carra2_bias": int(bias is not None),
-        "spin_up": 0,
+        **spun,
     }
     held: list[np.ndarray] = []
     held_days: list[pd.Timestamp] = []
@@ -470,6 +828,10 @@ def run_distributed(
             block.drop_vars("spatial_ref").to_zarr(store, append_dim="time")
         else:
             block["surface"] = webgm_regrid.to_grid(cells["surface"], cells)
+            if firn_at_start is not None:
+                block["firn_depth_at_start"] = webgm_regrid.to_grid(firn_at_start, cells).assign_attrs(
+                    firn_at_start.attrs
+                )
             block.to_zarr(store, mode="w")
             written = True
         held.clear()
@@ -478,7 +840,7 @@ def run_distributed(
     label = progress if isinstance(progress, str) else "WEB-GM"
     for day in tqdm(days, desc=label, unit="day", disable=not progress):
         _, rows = hourly_rows(
-            at_cells(pd.DatetimeIndex([day])),
+            _daily_at(cutout, cells, pd.DatetimeIndex([day]), corrections, precipitation_factor),
             pd.DatetimeIndex([day]),
             north,
             east,
@@ -522,7 +884,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     """
     parser = argparse.ArgumentParser(
         description="Run WEB-GM on every ice cell of a grid with daily CARRA2, and save daily means as Zarr. "
-        "No spin-up: every column starts as bare ice at the run's mean air temperature."
+        "Without --spin-up every column starts as bare ice at the run's mean air temperature."
     )
     parser.add_argument("cutout", type=Path, help="Daily CARRA2 cut-out of scripts/webgm_carra2_cutout.py.")
     parser.add_argument("grid", type=Path, help="NetCDF with surface and thickness, e.g. a boot file.")
@@ -545,6 +907,15 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--initial-snow-depth", type=float, default=0.0, help="Metres of snow on every cell.")
     parser.add_argument("--initial-snow-density", type=float, default=400.0, help="Density of that snow, kg m^-3.")
     parser.add_argument("--write-days", type=int, default=30, help="Days held in memory between writes.")
+    parser.add_argument(
+        "--spin-up",
+        nargs=2,
+        metavar=("START", "END"),
+        help="Spin the columns up by repeating these days of the cut-out (first day, day after the last): "
+        "whole years that end at the time of year the run starts.",
+    )
+    parser.add_argument("--spin-up-loops", type=int, default=30, help="Most repetitions of the spin-up.")
+    parser.add_argument("--spin-up-band", type=float, default=25.0, help="Height of the spin-up's bands, m.")
     parser.add_argument("--no-progress", action="store_true", help="Show no progress bar.")
     args = parser.parse_args(argv)
 
@@ -572,6 +943,9 @@ def main(argv: Sequence[str] | None = None) -> None:
             bias=webgm_forcing.Carra2Bias() if args.carra2_bias else None,
             write_days=args.write_days,
             progress=not args.no_progress,
+            spin_up=tuple(args.spin_up) if args.spin_up else None,
+            spin_up_loops=args.spin_up_loops,
+            band_width=ureg.Quantity(args.spin_up_band, "m"),
         )
     except ValueError as error:
         raise SystemExit(str(error)) from error
@@ -580,6 +954,12 @@ def main(argv: Sequence[str] | None = None) -> None:
         f"{attrs['cells']} cells, {result.sizes['time']} days in {attrs['run_time_s']:.0f} s; "
         f"the energy solve failed in {attrs['steps_not_converged']} of {attrs['cell_steps']} cell-steps"
     )
+    if attrs["spin_up"]:
+        steady = "steady" if attrs["spin_up_converged"] else "not steady"
+        print(
+            f"spin-up of {attrs['spin_up_bands']} bands: {steady} after {attrs['spin_up_loops']} loops "
+            f"in {attrs['spin_up_time_s']:.0f} s"
+        )
     if "surface_mass_balance" in result:
         balance = float(result["surface_mass_balance"].mean(("y", "x")).sum()) * 86400.0 / 1000.0
         print(f"mean surface mass balance of the ice over the run: {balance:+.2f} m w.e.")

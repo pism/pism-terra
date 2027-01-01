@@ -259,6 +259,101 @@ def test_run_distributed_writes_daily_means_that_match_the_column_model(tmp_path
         webgm_distributed.run_distributed(source, target, "2004-06-04", "2004-06-07", store)
 
 
+def test_spin_up_by_bands_matches_the_column_model_and_fills_the_cells():
+    """
+    Spin up one column per band of elevation and give it to the band's cells.
+    """
+    source, target = cutout().assign_coords(time=DAYS), grid()
+    cells = webgm_regrid.ice_cells(target)
+    # Cold ice under summer weather, so that it is not steady after a loop.
+    parameters = webgm_model.Parameters(
+        initial_snow_depth=ureg.Quantity(0.3, "m"), initial_temperature=ureg.Quantity(268.0, "K")
+    )
+    never = ureg.Quantity(1e-9, "K")
+    state, summary = webgm_distributed.spin_up_bands(
+        source,
+        cells,
+        "2004-06-01",
+        "2004-06-05",
+        parameters,
+        band_width=ureg.Quantity(100.0, "m"),
+        bias=BIAS,
+        maximum_loops=2,
+        temperature_tolerance=never,
+    )
+    # Surfaces of 1500 to 1800 m in steps of 60 m, two cells of the lowest two without ice.
+    np.testing.assert_allclose(summary["elevation"].values, [1530.0, 1650.0, 1740.0, 1800.0])
+    np.testing.assert_array_equal(summary["cells"].values, [8, 10, 5, 5])
+    assert summary.attrs["loops"] == 2 and summary.attrs["converged"] == 0 and not summary["steady"].any()
+    assert summary.attrs["steps_not_converged"] == 0
+    np.testing.assert_allclose(summary.attrs["years_per_loop"], 4 / 365.25)
+    band = summary["band_of_cell"].values
+    np.testing.assert_array_equal(band, np.floor(cells["surface"].values / 100.0).astype(int) - 15)
+    # Every cell has the column of its band.
+    assert state.size == cells.sizes["cell"]
+    for index in range(4):
+        same = np.flatnonzero(band == index)
+        assert np.ptp(state.enthalpy[same], axis=0).max() == 0.0 and np.ptp(state.mass[same], axis=0).max() == 0.0
+    # Higher bands are colder and lose less.
+    assert (np.diff(summary["ice_temperature"].values) < 0.0).all()
+    assert (np.diff(summary["surface_mass_balance"].values) > 0.0).all()
+
+    # A band of one column of the grid, all at one height, is a stake at its middle cell:
+    # the cut-out's fields are planes, so their mean over the column is their value there.
+    cell = int(np.flatnonzero(band == 2)[2])
+    forcing, position = at_stake(cells, cell, source, "2004-06-01", "2004-06-05", BIAS)
+    _, reference = webgm_model.spin_up(
+        forcing, position[0], position[1], position[2], parameters, maximum_loops=2, temperature_tolerance=never
+    )
+    for name in ("ice_temperature", "surface_mass_balance", "firn_mass"):
+        expected = float(reference[name].values[-1])
+        np.testing.assert_allclose(float(summary[name].values[2]), expected, rtol=1e-5, atol=1e-12, err_msg=name)
+
+    with pytest.raises(ValueError, match="lacks 2 of the 4 days of the spin-up"):
+        webgm_distributed.spin_up_bands(source, cells, "2004-06-03", "2004-06-07")
+    with pytest.raises(ValueError, match="at least 1"):
+        webgm_distributed.spin_up_bands(source, cells, "2004-06-01", "2004-06-05", maximum_loops=0)
+
+
+def test_run_distributed_starts_from_the_spin_up(tmp_path):
+    """
+    Spin up, then run, and note the spin-up in the store.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Pytest's temporary directory.
+    """
+    source, target = cutout(), grid()
+    picked = ["surface_temperature", "melt"]
+    plain = webgm_distributed.run_distributed(
+        source, target, "2004-06-01", "2004-06-03", tmp_path / "plain.zarr", step="3h", variables=picked
+    ).load()
+    spun = webgm_distributed.run_distributed(
+        source,
+        target,
+        "2004-06-01",
+        "2004-06-03",
+        tmp_path / "spun.zarr",
+        spin_up=("2004-06-01", "2004-06-05"),
+        spin_up_loops=2,
+        band_width=ureg.Quantity(100.0, "m"),
+        step="3h",
+        variables=picked,
+    ).load()
+    assert plain.attrs["spin_up"] == 0 and "firn_depth_at_start" not in plain
+    attrs = spun.attrs
+    assert attrs["spin_up"] == 1 and attrs["spin_up_bands"] == 4 and attrs["spin_up_loops"] == 2
+    assert attrs["spin_up_start"] == "2004-06-01" and attrs["spin_up_end"] == "2004-06-05"
+    assert attrs["spin_up_band_width_m"] == 100.0 and attrs["spin_up_converged"] in (0, 1)
+    ice = target["thickness"].values > 0.0
+    firn = spun["firn_depth_at_start"]
+    assert firn.dims == ("y", "x") and firn.attrs["units"] == "m"
+    np.testing.assert_array_equal(np.isfinite(firn.values), ice)
+    # Eight summer days behind it, the ice is no longer where the mean air temperature put it.
+    assert not np.allclose(plain["melt"].values[0][ice], spun["melt"].values[0][ice])
+
+
 def test_the_script_runs_from_files(tmp_path, capsys):
     """
     Run from a cut-out and a grid on disk and report what was written.
@@ -283,5 +378,12 @@ def test_the_script_runs_from_files(tmp_path, capsys):
         set(result.data_vars) == {"melt", "albedo", "surface", "steps_not_converged"}
         and result.attrs["time_step_s"] == 10800.0
     )
+    webgm_distributed.main(
+        arguments
+        + ["--no-progress", "--spin-up", "2004-06-01", "2004-06-05", "--spin-up-loops", "1"]
+        + ["--spin-up-band", "100"]
+    )
+    assert "spin-up of 4 bands" in capsys.readouterr().out
+    assert xr.open_zarr(store, decode_coords="all").attrs["spin_up_loops"] == 1
     with pytest.raises(SystemExit, match="lacks 1 of the 1 days"):
         webgm_distributed.main(arguments[:3] + ["2004-07-01", "--end", "2004-07-02", "--output", str(store)])
