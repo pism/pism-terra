@@ -623,6 +623,107 @@ def carra2_daily_point(
     return daily, ureg.Quantity(cell_north, "degree"), ureg.Quantity(cell_east, "degree"), elevation
 
 
+def _metres(elevation: pint.Quantity | xr.DataArray) -> float | xr.DataArray:
+    """
+    Strip an elevation of its units.
+
+    Parameters
+    ----------
+    elevation : pint.Quantity or xarray.DataArray
+        One elevation, or a quantified array of them.
+
+    Returns
+    -------
+    float or xarray.DataArray
+        Metres.
+    """
+    if isinstance(elevation, xr.DataArray):
+        return elevation.pint.to("m").pint.dequantify()
+    return float(elevation.to("m").magnitude)
+
+
+def move_to_elevation(
+    daily: xr.Dataset,
+    source_elevation: pint.Quantity | xr.DataArray,
+    elevation: pint.Quantity | xr.DataArray,
+    lapse_rate: pint.Quantity = ureg.Quantity(6.5, "delta_degC / km"),
+    longwave_gradient: pint.Quantity = ureg.Quantity(0.0, "W m^-2 km^-1"),
+    precipitation_gradient: pint.Quantity = ureg.Quantity(0.0, "km^-1"),
+) -> xr.Dataset:
+    """
+    Move the weather of one elevation to another.
+
+    - **Air temperature** falls with elevation at ``lapse_rate``.
+    - **Air pressure** falls with a scale height of 8 km.
+    - **Longwave down** changes by ``longwave_gradient`` per unit of elevation.
+    - **Precipitation** is multiplied by ``1 + precipitation_gradient *
+      rise`` and is never negative.
+    - **Relative humidity, wind speed, shortwave down** stay as they are.
+
+    Parameters
+    ----------
+    daily : xarray.Dataset
+        Quantified fields of :data:`DAILY_UNITS`.
+    source_elevation : pint.Quantity or xarray.DataArray
+        Elevation the fields refer to; an array is matched to them by its dimensions.
+    elevation : pint.Quantity or xarray.DataArray
+        Elevation they are moved to.
+    lapse_rate : pint.Quantity, optional
+        Decrease of air temperature with elevation.
+    longwave_gradient : pint.Quantity, optional
+        Change of the longwave radiation with elevation; negative where it falls.
+    precipitation_gradient : pint.Quantity, optional
+        Relative change of the precipitation with elevation.
+
+    Returns
+    -------
+    xarray.Dataset
+        The same fields at ``elevation``, quantified.
+    """
+    rise = _metres(elevation) - _metres(source_elevation)
+    moved = daily.copy()
+
+    def bare(name: str) -> xr.DataArray:
+        """
+        Return a field without its units.
+
+        Parameters
+        ----------
+        name : str
+            A field of :data:`DAILY_UNITS`.
+
+        Returns
+        -------
+        xarray.DataArray
+            The values, in the units of :data:`DAILY_UNITS`.
+        """
+        return daily[name].pint.to(DAILY_UNITS[name]).pint.dequantify()
+
+    def put(name: str, values: xr.DataArray) -> None:
+        """
+        Store a field with its units.
+
+        Parameters
+        ----------
+        name : str
+            A field of :data:`DAILY_UNITS`.
+        values : xarray.DataArray
+            The values, in the units of :data:`DAILY_UNITS`.
+        """
+        values = values.transpose(*daily[name].dims, ...).astype(daily[name].dtype)
+        moved[name] = values.assign_attrs(daily[name].attrs).pint.quantify(DAILY_UNITS[name])
+
+    put("air_temp", bare("air_temp") - lapse_rate.to("delta_degC / m").magnitude * rise)
+    put("surface_pressure", bare("surface_pressure") * np.exp(-rise / 8000.0))
+    gradient = longwave_gradient.to("W m^-2 m^-1").magnitude
+    if gradient:
+        put("longwave_down", (bare("longwave_down") + gradient * rise).clip(min=0.0))
+    gradient = precipitation_gradient.to("m^-1").magnitude
+    if gradient:
+        put("precipitation", bare("precipitation") * (1.0 + gradient * rise).clip(min=0.0))
+    return moved
+
+
 def daily_forcing(
     daily: xr.Dataset,
     latitude: pint.Quantity,
@@ -647,11 +748,10 @@ def daily_forcing(
       rises and sets and the day's total is kept.
     - **Air temperature**: the day's mean plus a cycle that peaks at 15:00
       local solar time, as in :func:`synthetic_forcing`; its mean over a
-      day is zero. With ``source_elevation`` the means are first moved from
-      there to the site with a constant lapse rate, and with ``bias``
-      :func:`carra2_bias` at the site's elevation is added.
-    - **Air pressure**: moved from ``source_elevation`` to the site with a
-      scale height of 8 km.
+      day is zero. With ``bias`` :func:`carra2_bias` at the site's
+      elevation is added.
+    - **Air temperature and pressure**: with ``source_elevation`` the means
+      are first moved from there to the site by :func:`move_to_elevation`.
     - **Precipitation**: the day's total at an even rate, times ``precipitation_factor``.
     - **Relative humidity, wind speed, longwave down**: the day's mean in
       every step, at the site as at ``source_elevation``.
@@ -717,8 +817,9 @@ def daily_forcing(
         """
         return daily[name].pint.to(DAILY_UNITS[name]).pint.dequantify().values[day_of_step]
 
-    rise = 0.0 if source_elevation is None else float((source_elevation - elevation).to("m").magnitude)
-    kelvin = of_day("air_temp") + lapse_rate.to("delta_degC / m").magnitude * rise
+    if source_elevation is not None:
+        daily = move_to_elevation(daily, source_elevation, elevation, lapse_rate)
+    kelvin = of_day("air_temp")
     if bias is not None:
         kelvin = kelvin + carra2_bias(index, elevation, bias).pint.dequantify().values
     middle_hour = index.hour + index.minute / 60.0 + step_seconds / 7200.0
@@ -740,7 +841,7 @@ def daily_forcing(
             "relative_humidity": _time_array(
                 np.clip(of_day("relative_humidity") / 100.0, 0.0, 1.0), index, "dimensionless"
             ),
-            "air_pressure": _time_array(of_day("surface_pressure") * np.exp(rise / 8000.0), index, "Pa"),
+            "air_pressure": _time_array(of_day("surface_pressure"), index, "Pa"),
             "wind_speed": _time_array(of_day("wind_speed"), index, "m s^-1"),
             "precipitation": _time_array(
                 of_day("precipitation") * precipitation_factor / 86400.0, index, "kg m^-2 s^-1"
