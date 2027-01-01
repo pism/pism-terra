@@ -200,6 +200,37 @@ def solar_elevation(
     return _time_array(np.rad2deg(np.arcsin(np.clip(sine, -1.0, 1.0))), index, "degree")
 
 
+def sun_over_cells(
+    index: pd.DatetimeIndex, latitude: np.ndarray, longitude: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Evaluate the sun's path at many places at once, on bare numbers.
+
+    The same formulas as :func:`solar_elevation` and :func:`top_of_atmosphere_shortwave`.
+
+    Parameters
+    ----------
+    index : pandas.DatetimeIndex
+        Times, UTC.
+    latitude, longitude : numpy.ndarray
+        Positions, degrees north and east.
+
+    Returns
+    -------
+    tuple of numpy.ndarray
+        The elevation of the sun in radians, ``(times, places)``, and the
+        factor of the sun's distance along the times.
+    """
+    phi = np.deg2rad(np.asarray(latitude, dtype="float64"))[None, :]
+    declination, equation_of_time, distance = _orbit(index)
+    hours = np.asarray(index.hour + index.minute / 60.0 + index.second / 3600.0)
+    solar_time = (hours + equation_of_time)[:, None] + np.asarray(longitude, dtype="float64")[None, :] / 15.0
+    hour_angle = np.deg2rad(15.0 * (solar_time - 12.0))
+    declination = np.asarray(declination)[:, None]
+    sine = np.sin(phi) * np.sin(declination) + np.cos(phi) * np.cos(declination) * np.cos(hour_angle)
+    return np.arcsin(np.clip(sine, -1.0, 1.0)), np.asarray(distance)
+
+
 def top_of_atmosphere_shortwave(time: xr.DataArray | pd.DatetimeIndex, elevation_angle: xr.DataArray) -> xr.DataArray:
     """
     Shortwave radiation on a horizontal surface at the top of the atmosphere.
@@ -351,20 +382,44 @@ def carra2_bias(
     xarray.DataArray
         The bias along ``time``, a temperature difference.
     """
-    c = coefficients or Carra2Bias()
     index = pd.DatetimeIndex(time)
-    z = float(np.clip(elevation.to("m").magnitude, c.z_min.to("m").magnitude, c.z_max.to("m").magnitude))
+    bias = carra2_bias_values(index, float(elevation.to("m").magnitude), coefficients)
+    return xr.DataArray(bias, dims="time", coords={"time": index}, name="carra2_bias").pint.quantify("delta_degC")
+
+
+def carra2_bias_values(
+    index: pd.DatetimeIndex, elevation: float | np.ndarray, coefficients: Carra2Bias | None = None
+) -> np.ndarray:
+    """
+    Evaluate :func:`carra2_bias` on bare numbers, for one elevation or many.
+
+    Parameters
+    ----------
+    index : pandas.DatetimeIndex
+        Times, UTC.
+    elevation : float or numpy.ndarray
+        Surface elevation, m; an array gives a column for each.
+    coefficients : Carra2Bias or None, optional
+        The coefficients; the S4F calibration when None.
+
+    Returns
+    -------
+    numpy.ndarray
+        The bias, K, along the times, and along the elevations if they are an array.
+    """
+    c = coefficients or Carra2Bias()
+    z = np.clip(np.asarray(elevation, dtype="float64"), c.z_min.to("m").magnitude, c.z_max.to("m").magnitude)
     year_start = pd.DatetimeIndex(index.year.astype(str) + "-01-01")
     year_seconds = np.where(index.is_leap_year, 366.0, 365.0) * 86400.0
     phase = 2.0 * np.pi * np.asarray((index - year_start).total_seconds()) / year_seconds
+    phase = phase.reshape(phase.shape + (1,) * z.ndim)
     unit = "delta_degC"
-    bias = (
+    return (
         c.background.to(unit).magnitude
         + c.excess.to(unit).magnitude * np.exp(-z / c.scale_height.to("m").magnitude)
         + (c.cos.to(unit).magnitude + c.cos_gradient.to("delta_degC / m").magnitude * z) * np.cos(phase)
         + (c.sin.to(unit).magnitude + c.sin_gradient.to("delta_degC / m").magnitude * z) * np.sin(phase)
     )
-    return xr.DataArray(bias, dims="time", coords={"time": index}, name="carra2_bias").pint.quantify(unit)
 
 
 def carra2_point(

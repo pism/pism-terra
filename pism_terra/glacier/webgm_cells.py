@@ -207,6 +207,31 @@ class Cells:  # pylint: disable=too-many-instance-attributes
             )
         return cells
 
+    def take(self, indices: np.ndarray) -> "Cells":
+        """
+        Make columns that are copies of these.
+
+        Parameters
+        ----------
+        indices : numpy.ndarray
+            For each new column, the one it copies.
+
+        Returns
+        -------
+        Cells
+            The copies, in the order asked for.
+        """
+        return Cells(
+            enthalpy=self.enthalpy[indices],
+            mass=self.mass[indices],
+            thickness=self.thickness[indices],
+            age=self.age[indices],
+            counts=self.counts[indices],
+            state=self.state[indices],
+            recent=self.recent[indices],
+            ice_layers=self.ice_layers,
+        )
+
     def column(self, index: int) -> Column:
         """
         Unpack one column.
