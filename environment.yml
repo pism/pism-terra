@@ -39,6 +39,7 @@ dependencies:
   - h5py
   - hdf5
   - netCDF4
+  - numba
   - numpy
   - openpyxl
   - pandas
