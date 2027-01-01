@@ -187,6 +187,7 @@ SETTINGS = (
     "transfer_iterations",
     "firn_aquifer",
     "aquifer_rate",
+    "trace_snow_mass",
 )
 (
     S_ICE_ALBEDO,
@@ -218,7 +219,8 @@ SETTINGS = (
     S_TRANSFER_ITERATIONS,
     S_FIRN_AQUIFER,
     S_AQUIFER_RATE,
-) = range(29)
+    S_TRACE_SNOW_MASS,
+) = range(30)
 
 #: Columns of ``counts``.
 N_SNOW, N_FIRN, N_IN_EVENT, N_FIRN_YEAR, N_STEPS = range(5)
@@ -1049,7 +1051,11 @@ def step_cell(enthalpy, mass, thickness, age, counts, state, recent, forcing, st
         ice_before[i] = _ice_of(enthalpy[i], mass[i])
     if snow > 0.0:
         thick = snow_layers > 0 and thickness[0] > new_layer
-        if snow_layers == 0 or (thick and snow >= minimum_mass):
+        if snow_layers == 0 and snow < settings[S_TRACE_SNOW_MASS]:
+            enthalpy[0] += snow_enthalpy
+            mass[0] += snow
+            ice_before[0] += snow
+        elif snow_layers == 0 or (thick and snow >= minimum_mass):
             _insert(enthalpy, mass, thickness, age, layers)
             for i in range(layers, 0, -1):
                 ice_before[i] = ice_before[i - 1]
@@ -1318,9 +1324,10 @@ def step_cell(enthalpy, mass, thickness, age, counts, state, recent, forcing, st
     porous = snow_layers + firn_layers
 
     # Tidy up: empty layers go, and those too light or too many are merged.
+    # A lone snow layer too light to be a layer goes too.
     index = 0
     while index < porous:
-        if mass[index] <= EMPTY:
+        if mass[index] <= EMPTY or (index == 0 and snow_layers == 1 and mass[0] < settings[S_TRACE_SNOW_MASS]):
             enthalpy[index + 1] += enthalpy[index]
             mass[index + 1] += mass[index]
             _remove(enthalpy, mass, thickness, age, layers, index)

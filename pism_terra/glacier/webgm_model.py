@@ -286,6 +286,11 @@ class Parameters:
     minimum_layer_mass : pint.Quantity
         Snow layers lighter than this are merged with a neighbour, and
         snowfall lighter than this joins the surface layer whatever its thickness.
+    trace_snow_mass : pint.Quantity
+        A lone snow layer lighter than this is no layer: its mass and
+        enthalpy go to the firn or ice below. A film of a few micrograms
+        per square metre, as trace precipitation leaves on bare ice, has no
+        heat capacity to speak of, and its temperature runs away.
     maximum_snow_layers : int
         Most snow layers kept; beyond it the thinnest neighbours are merged.
     maximum_firn_layers : int
@@ -345,6 +350,7 @@ class Parameters:
     ice_layers: pint.Quantity = field(default_factory=_default_ice_layers)
     new_layer_thickness: pint.Quantity = ureg.Quantity(0.02, "m")
     minimum_layer_mass: pint.Quantity = ureg.Quantity(0.5, "kg m^-2")
+    trace_snow_mass: pint.Quantity = ureg.Quantity(0.01, "kg m^-2")
     maximum_snow_layers: int = 10
     maximum_firn_layers: int = 10
     compaction: webgm.Compaction = webgm.COMPACTION_BOONE
@@ -384,8 +390,8 @@ class _Settings:
         Thicknesses of the ice layers, m.
     new_layer_thickness : float
         Thickness, m.
-    minimum_layer_mass : float
-        Mass, kg m^-2.
+    minimum_layer_mass, trace_snow_mass : float
+        Masses, kg m^-2.
     maximum_snow_layers, maximum_firn_layers : int
         Counts.
     compaction : pism_terra.glacier.webgm.Compaction
@@ -420,6 +426,7 @@ class _Settings:
     ice_thickness: np.ndarray
     new_layer_thickness: float
     minimum_layer_mass: float
+    trace_snow_mass: float
     maximum_snow_layers: int
     maximum_firn_layers: int
     compaction: webgm.Compaction
@@ -463,6 +470,7 @@ class _Settings:
             ice_thickness=np.asarray(parameters.ice_layers.to("m").magnitude, dtype="float64"),
             new_layer_thickness=float(parameters.new_layer_thickness.to("m").magnitude),
             minimum_layer_mass=float(parameters.minimum_layer_mass.to("kg m^-2").magnitude),
+            trace_snow_mass=float(parameters.trace_snow_mass.to("kg m^-2").magnitude),
             maximum_snow_layers=int(parameters.maximum_snow_layers),
             maximum_firn_layers=int(parameters.maximum_firn_layers),
             compaction=parameters.compaction,
@@ -858,9 +866,11 @@ def _tidy_snow(column: Column, settings: _Settings) -> None:
     """
     Remove empty snow and firn layers and merge those too light or too many.
 
-    A lone snow layer is kept however light it is, until it is empty: the
-    albedo depends on whether there is snow. What is left of an emptied
-    layer goes to the layer below, snow, firn or ice.
+    A lone snow layer is kept while it is heavier than
+    ``settings.trace_snow_mass``: the albedo depends on whether there is
+    snow, but a film lighter than that has no heat capacity to speak of and
+    its temperature runs away. What is left of an emptied layer goes to the
+    layer below, snow, firn or ice.
 
     Parameters
     ----------
@@ -871,7 +881,8 @@ def _tidy_snow(column: Column, settings: _Settings) -> None:
     """
     index = 0
     while index < column.porous:
-        if column.mass[index] <= _EMPTY:
+        trace = index == 0 and column.snow_layers == 1 and column.mass[0] < settings.trace_snow_mass
+        if column.mass[index] <= _EMPTY or trace:
             for name in ("enthalpy", "mass"):
                 values = getattr(column, name)
                 values[index + 1] += values[index]
@@ -1171,7 +1182,13 @@ def step_column(column: Column, forcing: dict[str, float], step: float, settings
     ice_before = _phases(column.enthalpy, column.mass)[0]
     if snow > 0.0:
         thick = column.snow_layers > 0 and column.thickness[0] > settings.new_layer_thickness
-        if column.snow_layers == 0 or (thick and snow >= settings.minimum_layer_mass):
+        if column.snow_layers == 0 and snow < settings.trace_snow_mass:
+            # Too little to make a layer of (see _tidy_snow): it joins the
+            # firn or ice before the energy solve rather than after it.
+            column.enthalpy[0] += snow_enthalpy
+            column.mass[0] += snow
+            ice_before[0] += snow
+        elif column.snow_layers == 0 or (thick and snow >= settings.minimum_layer_mass):
             column.enthalpy = np.concatenate([[snow_enthalpy], column.enthalpy])
             column.mass = np.concatenate([[snow], column.mass])
             column.thickness = np.concatenate([[snow_depth], column.thickness])

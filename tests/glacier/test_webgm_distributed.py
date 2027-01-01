@@ -232,6 +232,9 @@ def test_run_distributed_writes_daily_means_that_match_the_column_model(tmp_path
         assert result[name].dtype == np.float32 and result[name].attrs["cell_methods"] == "time: mean"
         np.testing.assert_array_equal(np.isfinite(result[name].values), np.broadcast_to(ice, (3,) + ice.shape))
     np.testing.assert_array_equal(result["surface"].values[ice], target["surface"].values[ice])
+    lost = result["steps_not_converged"]
+    assert lost.dims == ("time", "y", "x") and lost.attrs["cell_methods"] == "time: sum"
+    assert float(lost.sum()) == result.attrs["steps_not_converged"] == 0 and np.isnan(lost.values[0, 0, 0])
     # Lower cells are warmer and melt more; it snowed or rained on the second day only.
     melt = result["melt"].mean("time").values
     assert melt[2, 0] > melt[2, 5] > 0.0
@@ -276,6 +279,9 @@ def test_the_script_runs_from_files(tmp_path, capsys):
     printed = capsys.readouterr().out
     assert "28 cells, 2 days" in printed and "of 448 cell-steps" in printed
     result = xr.open_zarr(store, decode_coords="all")
-    assert set(result.data_vars) == {"melt", "albedo", "surface"} and result.attrs["time_step_s"] == 10800.0
+    assert (
+        set(result.data_vars) == {"melt", "albedo", "surface", "steps_not_converged"}
+        and result.attrs["time_step_s"] == 10800.0
+    )
     with pytest.raises(SystemExit, match="lacks 1 of the 1 days"):
         webgm_distributed.main(arguments[:3] + ["2004-07-01", "--end", "2004-07-02", "--output", str(store)])

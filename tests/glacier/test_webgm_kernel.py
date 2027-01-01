@@ -186,6 +186,69 @@ def test_the_kernel_steps_as_the_column_model_does(case):
         assert np.nanmax(model[:, webgm_kernel.OUTPUT.index("aquifer_storage")]) > 0.0
 
 
+def test_trace_snow_on_bare_ice_is_no_layer():
+    """
+    Fold a film of snow into the ice, in the column model and the kernel alike.
+
+    Daily CARRA2 has a trace of precipitation on most days. Kept as a layer
+    it has next to no heat capacity, and its temperature runs away.
+    """
+    forcing = weather(240, warm=-8.0)
+    # A twentieth of a gram per square metre and hour, as snow.
+    forcing["precipitation"] = forcing["precipitation"] * 0.0 + Q(1.3e-8, "kg m^-2 s^-1")
+    snow_mass = webgm_kernel.OUTPUT.index("snow_mass")
+    surface = webgm_kernel.OUTPUT.index("surface_temperature")
+    snowfall = webgm_kernel.OUTPUT.index("snowfall")
+
+    parameters = webgm_model.Parameters()
+    assert parameters.trace_snow_mass.to("kg m^-2").magnitude == 0.01
+    model, start, end, series, step = by_the_column_model(parameters, forcing)
+    assert model[:, snowfall].min() > 0.0
+    assert model[:, snow_mass].max() == 0.0 and end.snow_layers == 0
+    assert model[:, surface].min() > 250.0
+    # The snow is in the ice: the mass budget of every step closes.
+    assert np.abs(model[:, webgm_kernel.OUTPUT.index("mass_residual")]).max() < 1e-8
+
+    settings = webgm_model._Settings.from_parameters(parameters)  # pylint: disable=protected-access
+    cells = webgm_cells.Cells.from_columns([start], settings, step)
+    kernel = webgm_cells.run_cells(cells, webgm_cells.forcing_rows(series)[:, None, :], step, settings)[:, 0, :]
+    assert_same(kernel, model)
+    assert cells.column(0).snow_layers == 0
+
+    # Without the rule the film is a layer of its own.
+    kept = webgm_model.Parameters(trace_snow_mass=Q(0.0, "kg m^-2"))
+    film = by_the_column_model(kept, forcing)[0]
+    assert 0.0 < film[:, snow_mass].max() < 0.01
+
+
+def test_trace_snowfall_on_melting_ice_does_not_stop_the_solve():
+    """
+    Give snowfall too light for a layer to the ice before the energy solve.
+
+    A few nanograms per square metre falling on melting ice were a layer of
+    their own during the solve, which then did not converge.
+    """
+    forcing = weather(240, warm=2.0)
+    forcing["precipitation"] = forcing["precipitation"] * 0.0 + Q(1.3e-12, "kg m^-2 s^-1")
+    iterations = webgm_kernel.OUTPUT.index("iterations")
+
+    parameters = webgm_model.Parameters()
+    model, start, end, series, step = by_the_column_model(parameters, forcing)
+    assert model[:, webgm_kernel.OUTPUT.index("snowfall")].max() > 0.0
+    assert model[:, webgm_kernel.OUTPUT.index("melt")].max() > 0.0
+    assert model[:, iterations].min() > 0 and end.snow_layers == 0
+    assert np.abs(model[:, webgm_kernel.OUTPUT.index("mass_residual")]).max() < 1e-8
+
+    settings = webgm_model._Settings.from_parameters(parameters)  # pylint: disable=protected-access
+    cells = webgm_cells.Cells.from_columns([start], settings, step)
+    kernel = webgm_cells.run_cells(cells, webgm_cells.forcing_rows(series)[:, None, :], step, settings)[:, 0, :]
+    assert_same(kernel, model)
+
+    # Kept as a layer, the snowfall stops the solve on some steps.
+    kept = webgm_model.Parameters(trace_snow_mass=Q(0.0, "kg m^-2"))
+    assert by_the_column_model(kept, forcing)[0][:, iterations].min() < 0
+
+
 def test_cells_do_not_see_each_other():
     """
     Run three columns with different weather at once and one by one.

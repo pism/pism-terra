@@ -271,7 +271,8 @@ def _grid_block(
     Parameters
     ----------
     means : numpy.ndarray
-        ``(days, cells, variables)``.
+        ``(days, cells, variables + 1)``: the daily means, and last the
+        number of steps of the day whose energy solve failed.
     days : pandas.DatetimeIndex
         The days.
     cells : xarray.Dataset
@@ -284,7 +285,7 @@ def _grid_block(
     Returns
     -------
     xarray.Dataset
-        The variables along ``time``, ``y`` and ``x``.
+        The variables and ``steps_not_converged`` along ``time``, ``y`` and ``x``.
     """
     block = xr.Dataset(coords={"time": days})
     for position, name in enumerate(variables):
@@ -297,6 +298,15 @@ def _grid_block(
         }
         gridded.encoding["chunks"] = (chunk, cells.sizes["grid_y"], cells.sizes["grid_x"])
         block[name] = gridded
+    along = xr.DataArray(means[:, :, -1].astype("float32"), dims=("time", "cell"), coords={"time": days})
+    gridded = webgm_regrid.to_grid(along, cells)
+    gridded.attrs = {
+        "units": "1",
+        "long_name": "steps of the day in which the energy solve did not converge",
+        "cell_methods": "time: sum",
+    }
+    gridded.encoding["chunks"] = (chunk, cells.sizes["grid_y"], cells.sizes["grid_x"])
+    block["steps_not_converged"] = gridded
     return block
 
 
@@ -359,8 +369,9 @@ def run_distributed(
     -------
     xarray.Dataset
         The store, opened: the daily means of ``variables`` along ``time``
-        (the day), ``y`` and ``x``, NaN where there is no ice, and the
-        grid's ``surface``.
+        (the day), ``y`` and ``x``, NaN where there is no ice, the number of
+        steps of each day whose energy solve failed at each cell as
+        ``steps_not_converged``, and the grid's ``surface``.
 
     Raises
     ------
@@ -477,11 +488,13 @@ def run_distributed(
             bias,
         )
         total = np.zeros((count, len(variables)))
+        lost = np.zeros(count)
         for row in rows:
             output = state.step(row, seconds, packed, ice_thickness)
             total += output[:, picked]
-            failed += int(np.sum(output[:, iterations] < 0))
-        held.append(total / len(rows))
+            lost += output[:, iterations] < 0
+        failed += int(lost.sum())
+        held.append(np.column_stack([total / len(rows), lost]))
         held_days.append(day)
         if len(held) == write_days:
             flush()
