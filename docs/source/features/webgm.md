@@ -29,7 +29,7 @@ warns):
 | Variable | Units |
 |---|---|
 | air temperature $T_a$ | K |
-| relative humidity $RH$ | 1 |
+| relative humidity $\phi$ | 1 |
 | air pressure $p$ | Pa |
 | wind speed $u$ | m s⁻¹ |
 | precipitation $P$ | kg m⁻² s⁻¹ |
@@ -184,7 +184,7 @@ The surface is saturated over ice below $T_f$ and over water at or above it.
 
 $$
 q = \frac{\epsilon\, e}{p - (1 - \epsilon)\, e},
-\qquad e = RH \cdot e_{sat,w}(T_a) \text{ for the air}.
+\qquad e = \phi\, e_{sat,w}(T_a) \text{ for the air}.
 $$
 
 Relative humidity is with respect to liquid water at every temperature.
@@ -194,7 +194,7 @@ Relative humidity is with respect to liquid water at every temperature.
 **Wet-bulb temperature** $T_w$ solves the psychrometric equation
 
 $$
-RH \cdot e_{sat,w}(T_a) = e_{sat,w}(T_w) - \frac{c_p\, p}{\epsilon\, L_v}\,(T_a - T_w)
+\phi\, e_{sat,w}(T_a) = e_{sat,w}(T_w) - \frac{c_p\, p}{\epsilon\, L_v}\,(T_a - T_w)
 $$
 
 by 40 bisections between $T_a - 60$ K and $T_a$.
@@ -203,17 +203,17 @@ by 40 bisections between $T_a - 60$ K and $T_a$.
 
 ### Snow, sleet or rain
 
-**WEB-GM (eqs. 25–32).** With $RH$ as a fraction and $z$ the elevation in km:
+**WEB-GM (eqs. 25–32).** With $\phi$ as a fraction and $z$ the elevation in km:
 
 $$
 \begin{aligned}
-\Delta T &= 0.215 - 0.099\,RH + 1.018\,RH^2 \\
-\Delta S &= 2.374 - 1.634\,RH \\
-T_0 &= 267.28 - 0.1042\,z + 0.0885\,z^2 + 16.06\,RH - 9.614\,RH^2 \quad \text{(K)}
+\Delta T &= 0.215 - 0.099\,\phi + 1.018\,\phi^2 \\
+\Delta S &= 2.374 - 1.634\,\phi \\
+T_0 &= 267.28 - 0.1042\,z + 0.0885\,z^2 + 16.06\,\phi - 9.614\,\phi^2 \quad \text{(K)}
 \end{aligned}
 $$
 
-For $RH > 0.78$ there is a band of sleet between
+For $\phi > 0.78$ there is a band of sleet between
 
 $$
 T_{min} = T_0 - \Delta S \ln\!\left(e^{\Delta T/\Delta S} - 2 e^{-\Delta T/\Delta S}\right),
@@ -229,7 +229,7 @@ $$
 
 so snowfall is $P_s = f_s P$ and rainfall $P_l = (1 - f_s) P$.
 
-**pism-terra.** $T_w$ and $RH$ in these formulas are the **means of the day**,
+**pism-terra.** $T_w$ and $\phi$ in these formulas are the **means of the day**,
 so the precipitation type does not flip with the daily cycle of temperature.
 
 ### What precipitation brings
