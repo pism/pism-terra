@@ -31,7 +31,7 @@ from pyproj import Transformer
 from shapely.geometry import Point
 
 from pism_terra import reanalysis
-from pism_terra.glacier import webgm_carra2
+from pism_terra.glacier import ebm_firn_carra2
 from pism_terra.glacier.climate import CARRA2_PROJ
 
 SIZE = 12
@@ -123,7 +123,7 @@ def test_every_field_is_on_the_day_it_covers(source):
         Directory of the synthetic daily CARRA2.
     """
     boxes = {"a": (slice(2, 5), slice(3, 7)), "b": (slice(0, 2), slice(10, 12))}
-    out = webgm_carra2.cut_out(source, [2004, 2003], boxes)
+    out = ebm_firn_carra2.cut_out(source, [2004, 2003], boxes)
     a = out["a"]
     assert dict(a.sizes) == {"time": 731, "y": 3, "x": 4}
     assert pd.DatetimeIndex(a["time"].values).equals(pd.date_range("2003-01-01", "2004-12-31", freq="D"))
@@ -138,7 +138,7 @@ def test_every_field_is_on_the_day_it_covers(source):
     # The skin temperature is there for one of the two years only.
     assert "skin_temperature" not in a and "snowfall" in a
 
-    axis = webgm_carra2.carra2_axis()
+    axis = ebm_firn_carra2.carra2_axis()
     np.testing.assert_allclose(a["x"], axis[3:7])
     np.testing.assert_allclose(a["y"], axis[2:5])
     np.testing.assert_allclose(a["orography"], 100.0 * np.arange(2, 5)[:, None] + np.arange(3, 7)[None, :])
@@ -158,10 +158,10 @@ def test_a_missing_or_short_year_stops_the_cut_out(source):
     """
     boxes = {"a": (slice(2, 5), slice(3, 7))}
     with pytest.raises(SystemExit, match="longwave_down 2005"):
-        webgm_carra2.cut_out(source, [2004, 2005], boxes)
+        ebm_firn_carra2.cut_out(source, [2004, 2005], boxes)
     write_year(source, "wind_speed", 2003, {"field": 1.0}, drop=30)
     with pytest.raises(ValueError, match="holds 335 steps, not the 365 days of 2003"):
-        webgm_carra2.cut_out(source, [2003], boxes)
+        ebm_firn_carra2.cut_out(source, [2003], boxes)
 
 
 def test_the_box_is_the_staged_domain(tmp_path):
@@ -181,15 +181,15 @@ def test_the_box_is_the_staged_domain(tmp_path):
     )
     rgi_file = tmp_path / "rgi.gpkg"
     outline.to_file(rgi_file)
-    rows, columns = webgm_carra2.domain_box("RGI2000-v7.0-C-01-00001", rgi_file)
-    axis = webgm_carra2.carra2_axis()
+    rows, columns = ebm_firn_carra2.domain_box("RGI2000-v7.0-C-01-00001", rgi_file)
+    axis = ebm_firn_carra2.carra2_axis()
     x, y = Transformer.from_crs("EPSG:4326", CARRA2_PROJ, always_xy=True).transform(longitude, latitude)
     # About 1 km of outline, 5 km of buffer and three cells of 2.5 km on every side.
     for cells, here in ((axis[columns], x), (axis[rows], y)):
         assert cells[0] + 10_000.0 < here < cells[-1] - 10_000.0
         assert cells[-1] - cells[0] < 45_000.0
     with pytest.raises(ValueError, match="RGI id not found"):
-        webgm_carra2.domain_box("RGI2000-v7.0-C-01-99999", rgi_file)
+        ebm_firn_carra2.domain_box("RGI2000-v7.0-C-01-99999", rgi_file)
 
 
 def test_the_script_lists_or_writes(source, tmp_path, monkeypatch, capsys):
@@ -207,16 +207,16 @@ def test_the_script_lists_or_writes(source, tmp_path, monkeypatch, capsys):
     capsys : pytest.CaptureFixture
         To read what is printed.
     """
-    monkeypatch.setattr(webgm_carra2, "domain_box", lambda *_: (slice(2, 5), slice(3, 7)))
+    monkeypatch.setattr(ebm_firn_carra2, "domain_box", lambda *_: (slice(2, 5), slice(3, 7)))
     arguments = ["--years", "2003", "2004", "--rgi-ids", "g", "--output-dir", str(tmp_path / "out"), "--no-progress"]
-    webgm_carra2.main([*arguments, "--dry-run", str(source)])
+    ebm_firn_carra2.main([*arguments, "--dry-run", str(source)])
     printed = capsys.readouterr().out
     assert "g: 3 x 4 cells" in printed
     left_out = printed.split("not there for every year: ")[1]
     assert "skin_temperature" in left_out and "snowfall" not in left_out
     assert not list((tmp_path / "out").glob("*.nc"))
 
-    webgm_carra2.main([*arguments, str(source)])
+    ebm_firn_carra2.main([*arguments, str(source)])
     with xr.open_dataset(tmp_path / "out" / "carra2_daily_g_2003_2004.nc", decode_coords="all") as ds:
         assert ds.sizes["time"] == 731 and "longwave_down" in ds
         assert ds.rio.crs is not None

@@ -17,15 +17,16 @@
 
 
 """
-Run WEB-GM on every ice cell of a glacier's grid with daily CARRA2.
+Cut daily CARRA2 out around the glaciers EBM-Firn is run at.
 
-See :mod:`pism_terra.glacier.webgm_distributed`. Example::
+Reads the yearly pan-Arctic files of ``pism-download`` and writes one small
+NetCDF per RGI7 complex, over the domain ``pism-glacier-stage`` gives it.
+See :mod:`pism_terra.glacier.ebm_firn_carra2`. Run it where the downloads are::
 
-    python scripts/webgm_distributed.py carra2_daily_<rgi_id>_2003_2004.nc \
-        bootfile_forcing_mask_all_<rgi_id>.nc --start 2003-10-01 --end 2004-10-01
+    python scripts/ebm_firn_carra2_cutout.py --years 2003 2004 ~/storstrommen/terra/s4f-data/carra2/daily
 """
 
-from pism_terra.glacier.webgm_distributed import main
+from pism_terra.glacier.ebm_firn_carra2 import main
 
 if __name__ == "__main__":
     main()

@@ -16,7 +16,7 @@
 # along with PISM; if not, write to the Free Software
 
 """
-Run WEB-GM over the summer at stakes of a glacier in the WGMS database.
+Run EBM-Firn over the summer at stakes of a glacier in the WGMS database.
 
 This is for a glacier whose weather station is run only from spring to
 autumn, as the one on Storglaciaren is. A balance year cannot be run from
@@ -59,7 +59,7 @@ The stakes of a run share one output and one forcing file, along
 ``stake_id``, the number of the stake's point in the database, with the
 names in ``stake_name``.
 
-:func:`main` is what ``scripts/webgm_storglaciaren_stakes.py`` runs.
+:func:`main` is what ``scripts/ebm_firn_storglaciaren_stakes.py`` runs.
 """
 
 from __future__ import annotations
@@ -72,9 +72,9 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from pism_terra.glacier import webgm_forcing, webgm_model
-from pism_terra.glacier.webgm import ureg
-from pism_terra.glacier.webgm_stakes import (
+from pism_terra.glacier import ebm_firn_forcing, ebm_firn_model
+from pism_terra.glacier.ebm_firn import ureg
+from pism_terra.glacier.ebm_firn_stakes import (
     WATER_DENSITY,
     add_aquifer_arguments,
     add_spin_up_arguments,
@@ -142,7 +142,7 @@ def read_points(wgms: Path | str, glacier_id: int) -> pd.DataFrame:
     """
     file = Path(wgms) / "mass_balance_point.csv"
     if not file.exists():
-        raise SystemExit(f"{file} is not there; run scripts/webgm_download_storglaciaren.py or give --wgms")
+        raise SystemExit(f"{file} is not there; run scripts/ebm_firn_download_storglaciaren.py or give --wgms")
     points = pd.read_csv(file, low_memory=False)
     points = points[points["glacier_id"] == glacier_id].copy()
     for column in ("begin_date", "end_date"):
@@ -363,7 +363,7 @@ def main(site: Site, argv: Sequence[str] | None = None) -> None:
     """
     name = site.name.lower()
     parser = argparse.ArgumentParser(
-        description=f"Run WEB-GM over the summer at mass-balance stakes of {site.name} with the weather of the "
+        description=f"Run EBM-Firn over the summer at mass-balance stakes of {site.name} with the weather of the "
         "station on the glacier, starting from the measured winter snow, and save the forcing and the output."
     )
     parser.add_argument(
@@ -400,14 +400,14 @@ def main(site: Site, argv: Sequence[str] | None = None) -> None:
     add_aquifer_arguments(parser)
     parser.add_argument("--weather", type=Path, default=Path(site.weather), help="Folder of the station files.")
     parser.add_argument("--wgms", type=Path, default=Path(site.wgms), help="Folder of the WGMS tables.")
-    parser.add_argument("--output-dir", type=Path, default=Path(f"webgm_{name}"))
+    parser.add_argument("--output-dir", type=Path, default=Path(f"ebm_firn_{name}"))
     parser.add_argument("--no-progress", action="store_true", help="Show no progress bars.")
     args = parser.parse_args(argv)
 
     try:
-        station = webgm_forcing.read_tarfala_station(args.weather)
+        station = ebm_firn_forcing.read_tarfala_station(args.weather)
     except FileNotFoundError as error:
-        raise SystemExit(f"{error}; run scripts/webgm_download_storglaciaren.py or give --weather") from error
+        raise SystemExit(f"{error}; run scripts/ebm_firn_download_storglaciaren.py or give --weather") from error
     points, seasons = read_points(args.wgms, site.glacier_id), read_seasons(args.wgms, site.glacier_id)
     args.output_dir.mkdir(parents=True, exist_ok=True)
     station_elevation = site.station[0]
@@ -449,7 +449,7 @@ def main(site: Site, argv: Sequence[str] | None = None) -> None:
                 ureg.Quantity(elevation, "m"),
             )
             try:
-                forcing = webgm_forcing.station_forcing(
+                forcing = ebm_firn_forcing.station_forcing(
                     record, *position, start, end, precipitation="precipitation", maximum_gap=args.maximum_gap
                 )
             except ValueError as error:
@@ -463,7 +463,7 @@ def main(site: Site, argv: Sequence[str] | None = None) -> None:
             density = args.snow_density or (measured["density"] if np.isfinite(measured["density"]) else 400.0)
             depth = max(measured["winter"], 0.0) * WATER_DENSITY / density
             height = ureg.Quantity(args.sensor_height, "m")
-            parameters = webgm_model.Parameters(
+            parameters = ebm_firn_model.Parameters(
                 initial_snow_depth=ureg.Quantity(depth, "m"),
                 initial_snow_density=ureg.Quantity(density, "kg m^-3"),
                 initial_firn_depth=ureg.Quantity(args.initial_firn_depth, "m"),
@@ -479,10 +479,10 @@ def main(site: Site, argv: Sequence[str] | None = None) -> None:
                 column, summary = spin_up_at(
                     args, position, first, parameters, not args.no_progress and f"stake {stake} spin-up"
                 )
-                webgm_model.set_snow(column, parameters.initial_snow_depth, parameters.initial_snow_density)
+                ebm_firn_model.set_snow(column, parameters.initial_snow_depth, parameters.initial_snow_density)
                 spin_ups.append(summary)
                 spun = spin_up_row(summary)
-            output = webgm_model.run(
+            output = ebm_firn_model.run(
                 forcing, *position, parameters, column=column, progress=not args.no_progress and f"stake {stake}"
             )
             output.attrs.update(
@@ -507,13 +507,13 @@ def main(site: Site, argv: Sequence[str] | None = None) -> None:
                     "notes": "; ".join(notes),
                     **{
                         f"source_{variable}": forcing[variable].attrs["source"]
-                        for variable in webgm_forcing.FORCING_UNITS
+                        for variable in ebm_firn_forcing.FORCING_UNITS
                     },
                 }
             )
 
             print(f"stake {stake}, {elevation:.0f} m, {start} to {end}, {depth:.2f} m of snow at {density:.0f} kg m^-3")
-            for variable in webgm_forcing.FORCING_UNITS:
+            for variable in ebm_firn_forcing.FORCING_UNITS:
                 attrs = forcing[variable].attrs
                 print(f"  {variable:18s} {attrs['source']}, {attrs['filled']} of {forcing.sizes['time']} h filled")
             for note in notes:
@@ -554,15 +554,16 @@ def main(site: Site, argv: Sequence[str] | None = None) -> None:
     table = pd.DataFrame(rows)
     extra = pd.DataFrame(described)
     stake_ids = extra.pop("stake_id")
-    stem = f"webgm_{name}_{args.year}" + ("_measured_albedo" if args.measured_albedo else "")
+    stem = f"ebm_firn_{name}_{args.year}" + ("_measured_albedo" if args.measured_albedo else "")
     position = table[["stake", "elevation"]].join(extra[["latitude", "longitude"]])
-    webgm_model.write_netcdf(combine_stakes(forcings, stake_ids, position), args.output_dir / f"{stem}_forcing.nc")
+    ebm_firn_model.write_netcdf(combine_stakes(forcings, stake_ids, position), args.output_dir / f"{stem}_forcing.nc")
     combined = combine_stakes(outputs, stake_ids, table.join(extra))
     combined.attrs["stakes_skipped"] = "; ".join(skipped)
-    webgm_model.write_netcdf(webgm_model.per_year(combined), args.output_dir / f"{stem}.nc")
+    ebm_firn_model.write_netcdf(ebm_firn_model.per_year(combined), args.output_dir / f"{stem}.nc")
     if spin_ups:
-        webgm_model.write_netcdf(
-            webgm_model.per_year(combine_stakes(spin_ups, stake_ids, position)), args.output_dir / f"{stem}_spin_up.nc"
+        ebm_firn_model.write_netcdf(
+            ebm_firn_model.per_year(combine_stakes(spin_ups, stake_ids, position)),
+            args.output_dir / f"{stem}_spin_up.nc",
         )
     print(table.set_index("stake").round(2).to_string())
     if skipped:

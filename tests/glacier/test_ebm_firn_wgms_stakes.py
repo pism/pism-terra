@@ -23,8 +23,8 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from pism_terra.glacier import webgm, webgm_forcing
-from pism_terra.glacier import webgm_wgms_stakes as stakes
+from pism_terra.glacier import ebm_firn, ebm_firn_forcing
+from pism_terra.glacier import ebm_firn_wgms_stakes as stakes
 
 
 def write_tables(folder):
@@ -165,7 +165,7 @@ def test_read_tarfala_station(tmp_path):
     late.loc[54:55, "AirT2_Avg"] = np.nan
     late.iloc[:57].to_csv(tmp_path / "11_season_2024.csv", index=False, na_rep="NaN")
 
-    station = webgm_forcing.read_tarfala_station(tmp_path)
+    station = ebm_firn_forcing.read_tarfala_station(tmp_path)
     assert station.index[0] == pd.Timestamp("2020-06-01 11:00")
     assert station.index.freqstr == "h"
     first = station.iloc[0]
@@ -177,7 +177,7 @@ def test_read_tarfala_station(tmp_path):
     assert station.loc["2021"].isna().all().all()
 
     later = station.loc["2024-06-01 11:00":]
-    sensor = webgm.STEFAN_BOLTZMANN.magnitude * 273.15**4
+    sensor = ebm_firn.STEFAN_BOLTZMANN.magnitude * 273.15**4
     assert later["longwave_down"].iloc[0] == pytest.approx(sensor - 30.0)
     assert later["longwave_up"].iloc[0] == pytest.approx(sensor - 20.0)
     assert later["relative_humidity"].isna().all()
@@ -188,7 +188,7 @@ def test_read_tarfala_station(tmp_path):
     assert later["shortwave_down"].iloc[-1] == 100.0
 
     with pytest.raises(FileNotFoundError):
-        webgm_forcing.read_tarfala_station(tmp_path / "nowhere")
+        ebm_firn_forcing.read_tarfala_station(tmp_path / "nowhere")
 
 
 def test_daily_albedo():

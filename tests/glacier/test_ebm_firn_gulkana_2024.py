@@ -17,7 +17,7 @@
 
 
 """
-Tests for the run of WEB-GM at site B of Gulkana Glacier in 2024.
+Tests for the run of EBM-Firn at site B of Gulkana Glacier in 2024.
 """
 
 import numpy as np
@@ -25,7 +25,7 @@ import pandas as pd
 import pytest
 import xarray as xr
 
-from pism_terra.glacier import webgm_gulkana_2024 as g24
+from pism_terra.glacier import ebm_firn_gulkana_2024 as g24
 
 
 def write_release(folder) -> None:

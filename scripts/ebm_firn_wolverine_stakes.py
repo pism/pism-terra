@@ -16,18 +16,18 @@
 # along with PISM; if not, write to the Free Software
 
 """
-Run WEB-GM at mass-balance stakes of Gulkana Glacier with the USGS station weather.
+Run EBM-Firn at mass-balance stakes of Wolverine Glacier with the USGS station weather.
 
-The work is done by :mod:`pism_terra.glacier.webgm_stakes`, which says how
+The work is done by :mod:`pism_terra.glacier.ebm_firn_stakes`, which says how
 the weather of the two stations is moved to a stake. Example::
 
-    python scripts/webgm_gulkana_stakes.py --stakes AU B D --year 2018 --output-dir webgm_gulkana
+    python scripts/ebm_firn_wolverine_stakes.py --stakes N C --year 2018 --output-dir ebm_firn_wolverine
 
 ``--help`` lists the options; ``--weather`` is the folder with the stations'
-files, by default ``usgs_benchmark/weather/gulkana``.
+files, by default ``usgs_benchmark/weather/wolverine``.
 """
 
-from pism_terra.glacier.webgm_stakes import GULKANA, main
+from pism_terra.glacier.ebm_firn_stakes import WOLVERINE, main
 
 if __name__ == "__main__":
-    main(GULKANA)
+    main(WOLVERINE)

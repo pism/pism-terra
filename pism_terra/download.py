@@ -1556,7 +1556,7 @@ def download_usgs_weather(
     Each glacier's archive holds every station at three processing levels
     and three time steps. Only the hourly level-2 files are unpacked, to
     ``<data_dir>/weather/<glacier>/<station elevation>/LVL2``, where
-    :func:`pism_terra.glacier.webgm_forcing.read_usgs_station` reads them.
+    :func:`pism_terra.glacier.ebm_firn_forcing.read_usgs_station` reads them.
     The archives stay beside them, and a glacier whose hourly files are
     already unpacked is left alone, so nothing is fetched twice.
 
@@ -1726,7 +1726,7 @@ def download_tarfala_weather(data_dir: Path | str = "tarfala", force_overwrite: 
     data_dir : Path or str, optional
         The archive goes to ``<data_dir>/weather`` and its files, one CSV
         per field season, to ``<data_dir>/weather/storglaciaren``, where
-        :func:`pism_terra.glacier.webgm_forcing.read_tarfala_station` reads
+        :func:`pism_terra.glacier.ebm_firn_forcing.read_tarfala_station` reads
         them.
     force_overwrite : bool, default False
         Re-download and re-extract even when the files already exist.

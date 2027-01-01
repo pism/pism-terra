@@ -19,12 +19,12 @@
 # pylint: disable=too-many-statements,too-many-branches,too-many-instance-attributes
 
 """
-The WEB-GM column model: energy solve, layering and time stepping.
+The EBM-Firn column model: energy solve, layering and time stepping.
 
 One column of snow layers, and firn layers where snow outlasts the summer,
-over a fixed depth of ice, at one point on a glacier, stepped through a forcing series (Ding et al., 2017,
+over a fixed depth of ice, at one point on a glacier, stepped through a forcing series (WEB-GM; Ding et al., 2017,
 doi:10.1002/2016WR018865). The parameterizations are those of
-:mod:`pism_terra.glacier.webgm`; this module adds what the paper's section 2
+:mod:`pism_terra.glacier.ebm_firn`; this module adds what the paper's section 2
 and Appendix B describe, and :func:`run` is the entry point. :func:`spin_up` repeats a reference
 forcing until the firn and the temperature of the ice are steady, and
 returns the column for :func:`run` to start from; :func:`set_snow` puts a
@@ -81,7 +81,7 @@ layers are tidied up.
 
 - *Compaction* has the paper's form (eqs. A2-A5, after Anderson, 1976) but
   by default the constants of Boone (2002) that PEBSI uses
-  (:data:`pism_terra.glacier.webgm.COMPACTION_BOONE`), which carry on to the
+  (:data:`pism_terra.glacier.ebm_firn.COMPACTION_BOONE`), which carry on to the
   density of ice; :attr:`Parameters.compaction` takes the paper's.
 - *Firn* is not in the paper, whose model is for an ablation zone. It
   follows PEBSI (Wilson et al., 2026, doi:10.1017/jog.2026.10154). Once a
@@ -137,9 +137,9 @@ import xarray as xr
 from scipy.linalg import solve_banded
 from tqdm.auto import tqdm
 
-from pism_terra.glacier import webgm
-from pism_terra.glacier.webgm import ureg
-from pism_terra.glacier.webgm_forcing import (
+from pism_terra.glacier import ebm_firn
+from pism_terra.glacier.ebm_firn import ureg
+from pism_terra.glacier.ebm_firn_forcing import (
     FORCING_UNITS,
     clear_sky_shortwave,
     solar_elevation,
@@ -147,19 +147,19 @@ from pism_terra.glacier.webgm_forcing import (
 
 logger = logging.getLogger(__name__)
 
-_C_ICE = webgm.C_ICE.magnitude
-_C_WATER = webgm.C_WATER.magnitude
-_L_FUSION = webgm.L_FUSION.magnitude
-_L_SUBLIMATION = webgm.L_SUBLIMATION.magnitude
-_L_VAPORIZATION = webgm.L_VAPORIZATION.magnitude
-_T_FREEZE = webgm.T_FREEZE.magnitude
-_RHO_WATER = webgm.RHO_WATER.magnitude
-_RHO_ICE = webgm.RHO_ICE.magnitude
-_K_ICE = webgm.K_ICE.magnitude
-_CP_AIR = webgm.CP_AIR.magnitude
-_EMISSIVITY = webgm.EMISSIVITY.magnitude
-_SIGMA = webgm.STEFAN_BOLTZMANN.magnitude
-_GRAVITY = webgm.GRAVITY.magnitude
+_C_ICE = ebm_firn.C_ICE.magnitude
+_C_WATER = ebm_firn.C_WATER.magnitude
+_L_FUSION = ebm_firn.L_FUSION.magnitude
+_L_SUBLIMATION = ebm_firn.L_SUBLIMATION.magnitude
+_L_VAPORIZATION = ebm_firn.L_VAPORIZATION.magnitude
+_T_FREEZE = ebm_firn.T_FREEZE.magnitude
+_RHO_WATER = ebm_firn.RHO_WATER.magnitude
+_RHO_ICE = ebm_firn.RHO_ICE.magnitude
+_K_ICE = ebm_firn.K_ICE.magnitude
+_CP_AIR = ebm_firn.CP_AIR.magnitude
+_EMISSIVITY = ebm_firn.EMISSIVITY.magnitude
+_SIGMA = ebm_firn.STEFAN_BOLTZMANN.magnitude
+_GRAVITY = ebm_firn.GRAVITY.magnitude
 #: Grain diameter of ice layers, m: eq. A9 at any density of 400 kg m^-3 or more.
 _ICE_GRAIN = 2.796e-3
 #: Mass below which a layer is treated as empty, kg m^-2.
@@ -297,7 +297,7 @@ class Parameters:
         Most snow layers kept; beyond it the thinnest neighbours are merged.
     maximum_firn_layers : int
         Most firn layers kept; beyond it the thinnest neighbours are merged.
-    compaction : pism_terra.glacier.webgm.Compaction
+    compaction : pism_terra.glacier.ebm_firn.Compaction
         Constants of the compaction of snow and firn.
     firn_age : pint.Quantity
         Age from which a snow layer turns into firn when the accumulation season starts.
@@ -346,7 +346,7 @@ class Parameters:
     minimum_albedo: pint.Quantity | None = ureg.Quantity(0.5, "dimensionless")
     initial_albedo: pint.Quantity | None = None
     firn_albedo: pint.Quantity = ureg.Quantity(0.4, "dimensionless")
-    roughness_length: pint.Quantity = webgm.Z0M
+    roughness_length: pint.Quantity = ebm_firn.Z0M
     wind_height: pint.Quantity = ureg.Quantity(10.0, "m")
     temperature_height: pint.Quantity = ureg.Quantity(2.0, "m")
     ice_layers: pint.Quantity = field(default_factory=_default_ice_layers)
@@ -355,7 +355,7 @@ class Parameters:
     trace_snow_mass: pint.Quantity = ureg.Quantity(0.01, "kg m^-2")
     maximum_snow_layers: int = 10
     maximum_firn_layers: int = 10
-    compaction: webgm.Compaction = webgm.COMPACTION_BOONE
+    compaction: ebm_firn.Compaction = ebm_firn.COMPACTION_BOONE
     firn_age: pint.Quantity = ureg.Quantity(60.0, "day")
     firn_ice_density: pint.Quantity = ureg.Quantity(900.0, "kg m^-3")
     summer_end_day: int = 228
@@ -396,7 +396,7 @@ class _Settings:
         Masses, kg m^-2.
     maximum_snow_layers, maximum_firn_layers : int
         Counts.
-    compaction : pism_terra.glacier.webgm.Compaction
+    compaction : pism_terra.glacier.ebm_firn.Compaction
         Constants of the compaction.
     firn_age, summer_end_window, new_snow_time : float
         Times, s.
@@ -431,7 +431,7 @@ class _Settings:
     trace_snow_mass: float
     maximum_snow_layers: int
     maximum_firn_layers: int
-    compaction: webgm.Compaction
+    compaction: ebm_firn.Compaction
     firn_age: float
     firn_ice_density: float
     summer_end_day: int
@@ -580,7 +580,7 @@ def _phases(enthalpy: np.ndarray, mass: np.ndarray) -> tuple[np.ndarray, np.ndar
     """
     Ice, liquid, temperature and its slope from enthalpy (eqs. B11-B13).
 
-    The same relation as :func:`pism_terra.glacier.webgm.state_from_enthalpy`,
+    The same relation as :func:`pism_terra.glacier.ebm_firn.state_from_enthalpy`,
     with the derivative the Newton iteration needs, except that a layer
     melted through stays at the melting point: enthalpy above that of
     water at the melting point is heat on its way to the layer below (see
@@ -671,8 +671,8 @@ def set_snow(
     column.in_event = False
     column.dry_time = 0.0
     if len(snow):
-        with webgm.si_values():
-            column.albedo = max(float(webgm.fresh_snow_albedo(webgm.snow_grain_diameter(density))), column.albedo)
+        with ebm_firn.si_values():
+            column.albedo = max(float(ebm_firn.fresh_snow_albedo(ebm_firn.snow_grain_diameter(density))), column.albedo)
     column.surface_temperature = float(_phases(column.enthalpy[:1], column.mass[:1])[2][0])
 
 
@@ -725,9 +725,9 @@ def initialize(parameters: Parameters, temperature: pint.Quantity) -> Column:
     if snow_layers and parameters.initial_albedo is not None:
         albedo = float(parameters.initial_albedo.to("dimensionless").magnitude)
     elif snow_layers:
-        with webgm.si_values():
-            grain = webgm.snow_grain_diameter(parameters.initial_snow_density)
-            albedo = max(float(webgm.fresh_snow_albedo(grain)), albedo)
+        with ebm_firn.si_values():
+            grain = ebm_firn.snow_grain_diameter(parameters.initial_snow_density)
+            albedo = max(float(ebm_firn.fresh_snow_albedo(grain)), albedo)
     # Initial firn is old; initial snow is taken to be this winter's.
     age = np.concatenate([np.zeros(snow_layers), np.full(firn_layers, 2.0 * settings.firn_age)])
     return Column(enthalpy, mass, thickness, snow_layers, albedo, kelvin, firn_layers=firn_layers, age=age)
@@ -977,7 +977,9 @@ def _solve_energy(
     # more. A few grams of snow would otherwise gain more from the drop in
     # latent heat as they melt than the melting costs, and the balance
     # would have several solutions or none.
-    vapour = step * exchange * abs(forcing["humidity"] - float(webgm.saturation_specific_humidity(_T_FREEZE, pressure)))
+    vapour = (
+        step * exchange * abs(forcing["humidity"] - float(ebm_firn.saturation_specific_humidity(_T_FREEZE, pressure)))
+    )
     window = max(float(mass[0]), 2.0 * vapour)
 
     def evaluate(trial: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, float]]:
@@ -1003,7 +1005,7 @@ def _solve_energy(
         melted = float(np.clip((trial[0] + mass[0] * _L_FUSION) / (window * _L_FUSION), 0.0, 1.0))
         latent_heat = _L_SUBLIMATION - (_L_SUBLIMATION - _L_VAPORIZATION) * melted
         latent_heat_slope = -(_L_SUBLIMATION - _L_VAPORIZATION) / (window * _L_FUSION) if 0.0 < melted < 1.0 else 0.0
-        saturation = float(webgm.saturation_specific_humidity(surface, pressure))
+        saturation = float(ebm_firn.saturation_specific_humidity(surface, pressure))
         fluxes = {
             "longwave": _EMISSIVITY * (forcing["longwave_down"] - _SIGMA * surface**4),
             "sensible": exchange * _CP_AIR * (forcing["air_temperature"] - surface),
@@ -1029,8 +1031,8 @@ def _solve_energy(
             break
         surface = float(temperature[0])
         humidity_slope = (
-            float(webgm.saturation_specific_humidity(surface + 0.01, pressure))
-            - float(webgm.saturation_specific_humidity(surface - 0.01, pressure))
+            float(ebm_firn.saturation_specific_humidity(surface + 0.01, pressure))
+            - float(ebm_firn.saturation_specific_humidity(surface - 0.01, pressure))
         ) / 0.02
         flux_slope = np.zeros(layers)
         flux_slope[0] = -(
@@ -1102,7 +1104,7 @@ def _aquifer(
     ice, liquid, _, _ = _phases(column.enthalpy[:porous], column.mass[:porous])
     if squeeze is not None and len(squeeze):
         count = min(len(squeeze), porous)
-        kept = np.minimum(liquid, np.asarray(webgm.holding_capacity(ice / thickness)) * ice)[:count]
+        kept = np.minimum(liquid, np.asarray(ebm_firn.holding_capacity(ice / thickness)) * ice)[:count]
         thickness[:count] = np.maximum(thickness[:count] * squeeze[:count], ice[:count] / _RHO_ICE + kept / _RHO_WATER)
     pores = np.maximum(_RHO_WATER * (thickness - ice / _RHO_ICE), 0.0)
     surplus = 0.0
@@ -1112,7 +1114,7 @@ def _aquifer(
         liquid[index] -= surplus
     overflow = surplus
 
-    held = np.minimum(np.asarray(webgm.holding_capacity(ice / thickness)) * ice, pores)
+    held = np.minimum(np.asarray(ebm_firn.holding_capacity(ice / thickness)) * ice, pores)
     free = np.maximum(liquid - held, 0.0)
     room = pores - held
     # A layer without room for free water is as good as full.
@@ -1144,7 +1146,7 @@ def step_column(column: Column, forcing: dict[str, float], step: float, settings
     """
     Advance a column by one time step, in place.
 
-    Must be called inside :func:`pism_terra.glacier.webgm.si_values`; every
+    Must be called inside :func:`pism_terra.glacier.ebm_firn.si_values`; every
     number is in SI base units.
 
     Parameters
@@ -1223,13 +1225,15 @@ def step_column(column: Column, forcing: dict[str, float], step: float, settings
         # _aquifer has moved it on, and shrink there by what is noted here.
         water = liquid[top]
         if settings.firn_aquifer and column.firn_layers:
-            water = np.minimum(water, np.asarray(webgm.holding_capacity(ice[top] / column.thickness[top])) * ice[top])
-        rate = webgm.compaction_metamorphism(
+            water = np.minimum(
+                water, np.asarray(ebm_firn.holding_capacity(ice[top] / column.thickness[top])) * ice[top]
+            )
+        rate = ebm_firn.compaction_metamorphism(
             temperature[top],
             ice[top] / column.thickness[top],
             liquid[top] / column.thickness[top],
             settings.compaction,
-        ) + webgm.compaction_overburden(
+        ) + ebm_firn.compaction_overburden(
             temperature[top], (ice[top] + water) / column.thickness[top], load, settings.compaction
         )
         compacted = np.maximum(column.thickness[top] * np.exp(rate * step), ice[top] / _RHO_ICE + water / _RHO_WATER)
@@ -1247,25 +1251,25 @@ def step_column(column: Column, forcing: dict[str, float], step: float, settings
         column.event_mass += snow
         column.event_depth += snow_depth
         column.dry_time = 0.0
-        grain = webgm.snow_grain_diameter(forcing["fresh_density"])
-        new = webgm.new_snow_albedo(
-            webgm.fresh_snow_albedo(grain),
-            webgm.fresh_snow_optical_depth(grain, column.event_mass),
+        grain = ebm_firn.snow_grain_diameter(forcing["fresh_density"])
+        new = ebm_firn.new_snow_albedo(
+            ebm_firn.fresh_snow_albedo(grain),
+            ebm_firn.fresh_snow_optical_depth(grain, column.event_mass),
             column.event_albedo,
         )
-        covered = webgm.sleet_albedo(new, column.event_albedo, snow / (snow + rain))
-        cover = webgm.snow_cover_fraction(column.event_depth)
-        column.albedo = float(webgm.snowfall_basic_albedo(covered, column.event_albedo, cover))
+        covered = ebm_firn.sleet_albedo(new, column.event_albedo, snow / (snow + rain))
+        cover = ebm_firn.snow_cover_fraction(column.event_depth)
+        column.albedo = float(ebm_firn.snowfall_basic_albedo(covered, column.event_albedo, cover))
     else:
         column.dry_time += step
         if column.dry_time > settings.event_gap:
             column.in_event = False
         if snow_layers:
-            column.albedo = float(webgm.aged_albedo(column.albedo, step, melting, settings.minimum_albedo))
+            column.albedo = float(ebm_firn.aged_albedo(column.albedo, step, melting, settings.minimum_albedo))
     if not snow_layers:
         column.albedo = underlying
         column.in_event = False
-    albedo = float(webgm.surface_albedo(column.albedo, forcing["cloud_correction"], forcing["sun_correction"]))
+    albedo = float(ebm_firn.surface_albedo(column.albedo, forcing["cloud_correction"], forcing["sun_correction"]))
     # A measured albedo replaces the modelled one in the energy balance; the
     # scheme's own state goes on ageing underneath, for steps without one.
     if np.isfinite(forcing.get("albedo", np.nan)):
@@ -1273,7 +1277,7 @@ def step_column(column: Column, forcing: dict[str, float], step: float, settings
 
     # Turbulent exchange, with the surface temperature of the start of the step (section 3.3).
     coefficient = float(
-        webgm.heat_transfer_coefficient(
+        ebm_firn.heat_transfer_coefficient(
             forcing["wind_speed"],
             forcing["air_temperature"],
             temperature[0],
@@ -1284,14 +1288,14 @@ def step_column(column: Column, forcing: dict[str, float], step: float, settings
             settings.transfer_iterations,
         )
     )
-    exchange = forcing["air_density"] * max(forcing["wind_speed"], webgm.MIN_WIND_SPEED) * coefficient
+    exchange = forcing["air_density"] * max(forcing["wind_speed"], ebm_firn.MIN_WIND_SPEED) * coefficient
 
     # Shortwave radiation each layer absorbs (eqs. 7-8).
     dry_density = np.where(is_snow, ice / column.thickness, _RHO_ICE)
     grains = np.where(
-        is_snow & (dry_density > 0.0), webgm.snow_grain_diameter(np.maximum(dry_density, 1e-6)), _ICE_GRAIN
+        is_snow & (dry_density > 0.0), ebm_firn.snow_grain_diameter(np.maximum(dry_density, 1e-6)), _ICE_GRAIN
     )
-    transmission = np.asarray(webgm.shortwave_transmission(column.mass, grains), dtype="float64").copy()
+    transmission = np.asarray(ebm_firn.shortwave_transmission(column.mass, grains), dtype="float64").copy()
     transmission[0] *= np.exp(-0.8)
     shortwave_net = (1.0 - albedo) * forcing["shortwave_down"]
     passing = shortwave_net * np.cumprod(transmission)
@@ -1300,7 +1304,7 @@ def step_column(column: Column, forcing: dict[str, float], step: float, settings
     # Heat conduction between neighbours (eq. 12, A14-A16).
     conductivity = np.where(
         is_snow,
-        webgm.snow_thermal_conductivity(column.mass / column.thickness, temperature, forcing["air_pressure"]),
+        ebm_firn.snow_thermal_conductivity(column.mass / column.thickness, temperature, forcing["air_pressure"]),
         _K_ICE,
     )
     conductance = (
@@ -1365,24 +1369,24 @@ def step_column(column: Column, forcing: dict[str, float], step: float, settings
             column.mass[index] -= layer_liquid
             continue
         bulk = layer_ice / column.thickness[index]
-        excess = float(layer_liquid - webgm.holding_capacity(bulk) * layer_ice)
+        excess = float(layer_liquid - ebm_firn.holding_capacity(bulk) * layer_ice)
         if excess <= 0.0:
             continue
         if aquifer:
             # All of it moves on, into wet layers too; what the layers below
             # have no room for comes back up in _aquifer.
             if index + 1 < porous:
-                grain = webgm.snow_grain_diameter(bulk) if bulk > 0.0 else _ICE_GRAIN
-                flow = min(excess, float(webgm.potential_infiltration(grain, bulk)) * _RHO_WATER * step)
+                grain = ebm_firn.snow_grain_diameter(bulk) if bulk > 0.0 else _ICE_GRAIN
+                flow = min(excess, float(ebm_firn.potential_infiltration(grain, bulk)) * _RHO_WATER * step)
                 column.mass[index] -= flow
                 column.mass[index + 1] += flow
             continue
         infiltration = 0.0
         if index + 1 < porous:
             below_ice, below_liquid, _, _ = _phases(column.enthalpy[index + 1], column.mass[index + 1])
-            capacity = webgm.holding_capacity(below_ice / column.thickness[index + 1]) * below_ice
-            grain = webgm.snow_grain_diameter(bulk) if bulk > 0.0 else _ICE_GRAIN
-            potential = float(webgm.potential_infiltration(grain, bulk)) * _RHO_WATER * step
+            capacity = ebm_firn.holding_capacity(below_ice / column.thickness[index + 1]) * below_ice
+            grain = ebm_firn.snow_grain_diameter(bulk) if bulk > 0.0 else _ICE_GRAIN
+            potential = float(ebm_firn.potential_infiltration(grain, bulk)) * _RHO_WATER * step
             infiltration = max(min(excess, float(capacity - below_liquid), potential), 0.0)
             column.mass[index + 1] += infiltration
         column.mass[index] -= excess
@@ -1500,7 +1504,7 @@ def prepare_forcing(
     Parameters
     ----------
     forcing : xarray.Dataset
-        The variables of :data:`pism_terra.glacier.webgm_forcing.FORCING_UNITS`
+        The variables of :data:`pism_terra.glacier.ebm_firn_forcing.FORCING_UNITS`
         along a uniform ``time`` axis (the start of each step, UTC), either
         quantified or with ``units`` attributes. An ``albedo`` between 0 and
         1, if it is there, is used in place of the modelled albedo at every
@@ -1541,8 +1545,8 @@ def prepare_forcing(
     relative_humidity = fields["relative_humidity"]
     pressure = fields["air_pressure"]
 
-    wet_bulb = webgm.wet_bulb_temperature(air_temperature, relative_humidity, pressure)
-    snowfall, rainfall = webgm.partition_precipitation(
+    wet_bulb = ebm_firn.wet_bulb_temperature(air_temperature, relative_humidity, pressure)
+    snowfall, rainfall = ebm_firn.partition_precipitation(
         fields["precipitation"],
         _daily_mean(wet_bulb, "K"),
         _daily_mean(relative_humidity, "dimensionless"),
@@ -1550,21 +1554,21 @@ def prepare_forcing(
     )
     middle = index + pd.Timedelta(seconds=step / 2)
     sun = solar_elevation(middle, latitude, longitude).assign_coords(time=index)
-    cloud = webgm.cloud_fraction(fields["shortwave_down"], clear_sky_shortwave(index, sun, elevation))
+    cloud = ebm_firn.cloud_fraction(fields["shortwave_down"], clear_sky_shortwave(index, sun, elevation))
     derived = {
         "air_temperature": air_temperature,
         "air_pressure": pressure,
         "wind_speed": fields["wind_speed"],
         "shortwave_down": fields["shortwave_down"],
         "longwave_down": fields["longwave_down"],
-        "humidity": webgm.specific_humidity(air_temperature, relative_humidity, pressure),
-        "air_density": webgm.air_density(pressure, air_temperature),
+        "humidity": ebm_firn.specific_humidity(air_temperature, relative_humidity, pressure),
+        "air_density": ebm_firn.air_density(pressure, air_temperature),
         "snowfall": snowfall,
         "rainfall": rainfall,
         "wet_bulb": wet_bulb,
-        "fresh_density": webgm.fresh_snow_density(wet_bulb),
-        "cloud_correction": webgm.cloud_albedo_correction(cloud),
-        "sun_correction": webgm.solar_elevation_albedo_correction(sun),
+        "fresh_density": ebm_firn.fresh_snow_density(wet_bulb),
+        "cloud_correction": ebm_firn.cloud_albedo_correction(cloud),
+        "sun_correction": ebm_firn.solar_elevation_albedo_correction(sun),
     }
     # The forcing was converted to FORCING_UNITS above and the parameterizations
     # return SI base units, so the magnitudes are already what the loop expects.
@@ -1597,7 +1601,7 @@ def run(
     Parameters
     ----------
     forcing : xarray.Dataset
-        The variables of :data:`pism_terra.glacier.webgm_forcing.FORCING_UNITS`
+        The variables of :data:`pism_terra.glacier.ebm_firn_forcing.FORCING_UNITS`
         along a uniform ``time`` axis (the start of each step, UTC), either
         quantified or with ``units`` attributes. Three hours is the longest
         step the paper finds reliable.
@@ -1645,8 +1649,8 @@ def run(
     )
     slots = snow_slots + len(settings.ice_thickness)
     layers = {name: np.full((steps, slots), np.nan) for name in LAYER_UNITS}
-    with webgm.si_values():
-        label = progress if isinstance(progress, str) else "WEB-GM"
+    with ebm_firn.si_values():
+        label = progress if isinstance(progress, str) else "EBM-Firn"
         for index in tqdm(range(steps), desc=label, unit="step", disable=not progress):
             current = {name: float(values[index]) for name, values in series.items()}
             for name, value in step_column(column, current, step, settings).items():
@@ -1687,7 +1691,7 @@ def run(
     )
     result.attrs.update(
         {
-            "title": "WEB-GM column model",
+            "title": "EBM-Firn column model",
             "references": "Ding et al. (2017), doi:10.1002/2016WR018865",
             "latitude": float(latitude.to("degree").magnitude),
             "longitude": float(longitude.to("degree").magnitude),
@@ -1881,7 +1885,7 @@ def spin_up(
     ice_layers = len(settings.ice_thickness)
     records: dict[str, list[float]] = {name: [] for name in SPIN_UP_UNITS}
     converged = False
-    with webgm.si_values():
+    with ebm_firn.si_values():
         label = progress if isinstance(progress, str) else "spin-up"
         for loop in range(1, maximum_loops + 1):
             firn_before = float(column.mass[column.snow_layers : column.porous].sum())
@@ -1930,7 +1934,7 @@ def spin_up(
         },
         coords={"loop": np.arange(1, loops + 1)},
         attrs={
-            "title": "WEB-GM spin-up",
+            "title": "EBM-Firn spin-up",
             "loops": loops,
             "converged": int(converged),
             "years_per_loop": steps * step / (365.25 * 86400.0),

@@ -16,12 +16,12 @@
 # along with PISM; if not, write to the Free Software
 
 """
-Run WEB-GM at site B of Gulkana Glacier over the 2024 melt season.
+Run EBM-Firn at site B of Gulkana Glacier over the 2024 melt season.
 
 Wilson et al. (2026, doi:10.1017/jog.2026.10154) validate PEBSI with a
 weather station they ran on the ice at site B from April to August 2024,
 and with the surface height, albedo and snow temperature measured beside
-it (doi:10.5281/zenodo.17912539). This runs WEB-GM with the same forcing
+it (doi:10.5281/zenodo.17912539). This runs EBM-Firn with the same forcing
 and sets it against the same measurements:
 
 - the forcing is ``1_meteo/single_summer_sim_data.csv``, the hourly series
@@ -45,10 +45,10 @@ and sets it against the same measurements:
 With ``--measured-albedo`` the station's daily albedo replaces the model's.
 With ``--spin-up`` and a monthly CARRA2 file of the staging step the run
 starts from a column spun up with a forcing made from the ten years of
-CARRA2 before it (see :mod:`pism_terra.glacier.webgm_stakes`); the snow the
+CARRA2 before it (see :mod:`pism_terra.glacier.ebm_firn_stakes`); the snow the
 spin-up leaves is replaced by the measured one.
 
-:func:`main` is what ``scripts/webgm_gulkana_2024.py`` runs.
+:func:`main` is what ``scripts/ebm_firn_gulkana_2024.py`` runs.
 """
 
 from __future__ import annotations
@@ -61,8 +61,8 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 
-from pism_terra.glacier import webgm_model, webgm_stakes
-from pism_terra.glacier.webgm import ureg
+from pism_terra.glacier import ebm_firn_model, ebm_firn_stakes
+from pism_terra.glacier.ebm_firn import ureg
 
 #: Latitude, longitude and elevation of the station at site B, from ``site_locations.csv``.
 SITE_B = (63.285514, -145.410336, 1682.0)
@@ -316,14 +316,14 @@ def main(argv: Sequence[str] | None = None) -> None:
         Arguments; ``sys.argv`` by default.
     """
     parser = argparse.ArgumentParser(
-        description="Run WEB-GM at site B of Gulkana Glacier over the 2024 melt season with the forcing of "
+        description="Run EBM-Firn at site B of Gulkana Glacier over the 2024 melt season with the forcing of "
         "Wilson et al. (2026) and compare it with their measurements."
     )
     parser.add_argument(
         "--data", type=Path, default=Path("gulkana_2024/data/gulkana_2024_data"), help="Folder of the data release."
     )
     parser.add_argument(
-        "--glaciology", type=Path, default=webgm_stakes.GULKANA.glaciology, help="The USGS glaciological data."
+        "--glaciology", type=Path, default=ebm_firn_stakes.GULKANA.glaciology, help="The USGS glaciological data."
     )
     parser.add_argument(
         "--snow-depth", type=float, help="Snow at the start, m; the USGS spring measurement by default."
@@ -341,16 +341,16 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument(
         "--lapse-rate", type=float, default=6.5, help="K per km, from the CARRA2 cell to the site, for the spin-up."
     )
-    webgm_stakes.add_spin_up_arguments(parser)
-    parser.add_argument("--output-dir", type=Path, default=Path("webgm_gulkana_2024"))
+    ebm_firn_stakes.add_spin_up_arguments(parser)
+    parser.add_argument("--output-dir", type=Path, default=Path("ebm_firn_gulkana_2024"))
     parser.add_argument("--no-progress", action="store_true", help="Show no progress bar.")
     args = parser.parse_args(argv)
 
     try:
         forcing = read_forcing(args.data)
     except FileNotFoundError as error:
-        raise SystemExit(f"{error}; run scripts/webgm_download_gulkana_2024.py or give --data") from error
-    stake = webgm_stakes.stake_record(args.glaciology, "B", 2024)
+        raise SystemExit(f"{error}; run scripts/ebm_firn_download_gulkana_2024.py or give --data") from error
+    stake = ebm_firn_stakes.stake_record(args.glaciology, "B", 2024)
     if stake is None:
         raise SystemExit(f"{args.glaciology} has no record of site B in 2024")
     sensors = read_snow_temperature(args.data)
@@ -372,7 +372,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         albedos["minimum_albedo"] = ureg.Quantity(args.minimum_albedo, "dimensionless")
     if args.ice_albedo is not None:
         albedos["ice_albedo"] = ureg.Quantity(args.ice_albedo, "dimensionless")
-    parameters = webgm_model.Parameters(
+    parameters = ebm_firn_model.Parameters(
         **albedos,
         initial_snow_depth=ureg.Quantity(depth, "m"),
         initial_snow_density=ureg.Quantity(density, "kg m^-3"),
@@ -389,14 +389,16 @@ def main(argv: Sequence[str] | None = None) -> None:
     column, spun = None, None
     if args.spin_up:
         # The ice, and firn if any forms, are the spin-up's; the snow is the measured one.
-        column, spun = webgm_stakes.spin_up_at(
+        column, spun = ebm_firn_stakes.spin_up_at(
             args, position, time[0], parameters, not args.no_progress and "site B spin-up"
         )
-        webgm_model.set_snow(
+        ebm_firn_model.set_snow(
             column, parameters.initial_snow_depth, parameters.initial_snow_density, parameters.initial_temperature
         )
         column.albedo = first_albedo
-    output = webgm_model.run(forcing, *position, parameters, column=column, progress=not args.no_progress and "site B")
+    output = ebm_firn_model.run(
+        forcing, *position, parameters, column=column, progress=not args.no_progress and "site B"
+    )
     output["sensor_temperature"] = temperature_at_heights(output, list(sensors.columns))
     output.attrs.update(
         glacier="Gulkana",
@@ -425,27 +427,27 @@ def main(argv: Sequence[str] | None = None) -> None:
     observed.attrs["references"] = "doi:10.5281/zenodo.17912539"
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    stem = "webgm_gulkana_B_2024" + ("_measured_albedo" if args.measured_albedo else "")
+    stem = "ebm_firn_gulkana_B_2024" + ("_measured_albedo" if args.measured_albedo else "")
     stem += "_spin_up" if spun is not None else ""
-    webgm_model.write_netcdf(webgm_model.per_year(output), args.output_dir / f"{stem}.nc")
-    webgm_model.write_netcdf(forcing, args.output_dir / f"{stem}_forcing.nc")
-    webgm_model.write_netcdf(observed, args.output_dir / "gulkana_B_2024_observations.nc")
+    ebm_firn_model.write_netcdf(ebm_firn_model.per_year(output), args.output_dir / f"{stem}.nc")
+    ebm_firn_model.write_netcdf(forcing, args.output_dir / f"{stem}_forcing.nc")
+    ebm_firn_model.write_netcdf(observed, args.output_dir / "gulkana_B_2024_observations.nc")
     if spun is not None:
-        webgm_model.write_netcdf(webgm_model.per_year(spun), args.output_dir / f"{stem}_spin_up.nc")
+        ebm_firn_model.write_netcdf(ebm_firn_model.per_year(spun), args.output_dir / f"{stem}_spin_up.nc")
 
     print(f"site B, {SITE_B[2]:.0f} m, {time[0]} to {time[-1]}, {depth:.2f} m of snow at {density:.0f} kg m^-3")
     print(
         f"  start at {min(start, 0.0):.1f} degC; no precipitation; {output.attrs['steps_not_converged']} steps not converged"
     )
     if spun is not None:
-        row = webgm_stakes.spin_up_row(spun)
+        row = ebm_firn_stakes.spin_up_row(spun)
         final = spun.isel(loop=-1)
         print(
             f"  spin-up {spun.attrs['spin_up_start']} to {spun.attrs['spin_up_end']}: {row['spin up loops']} loops, "
             f"{'steady' if row['spin up steady'] else 'not steady'}, {row['firn depth']:.2f} m of firn, "
             f"ice at {float(final['ice_temperature']) - 273.15:.1f} degC"
         )
-    summer = webgm_stakes.balance_at(output, str(stake["fall_date"]))
+    summer = ebm_firn_stakes.balance_at(output, str(stake["fall_date"]))
     print(f"summer balance, m w.e.: model {summer:.2f}, stake {stake['ba'] - stake['bw']:.2f}")
 
     # Surface height, as the measurements have it: daily, relative to 18 April.

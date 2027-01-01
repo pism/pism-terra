@@ -1,8 +1,9 @@
-# WEB-GM: an energy-balance model of glacier surface mass balance
+# EBM-Firn: an energy-balance model of snow, firn and ice
 
-pism-terra contains a Python implementation of WEB-GM, the Water and Enthalpy
-Budget-based Glacier mass balance Model of {cite:t}`Ding2017`, extended with
-firn and snow compaction after PEBSI {cite:p}`Wilson2026`. It computes the
+EBM-Firn is pism-terra's energy balance model with firn. It is a Python
+implementation of WEB-GM, the Water and Enthalpy Budget-based Glacier mass
+balance Model of {cite:t}`Ding2017`, extended with firn and snow compaction
+after PEBSI {cite:p}`Wilson2026`. It computes the
 surface mass balance of a glacier from sub-daily weather by solving the energy
 and water budgets of a column of snow, firn and ice.
 
@@ -39,9 +40,9 @@ warns):
 It can be run in two ways:
 
 - **at a point**, such as a mass-balance stake, with the weather of a station
-  or of CARRA2 ({func}`pism_terra.glacier.webgm_model.run`);
+  or of CARRA2 ({func}`pism_terra.glacier.ebm_firn_model.run`);
 - **on every ice cell of a glacier's grid**, with daily CARRA2 regridded to
-  the cells ({func}`pism_terra.glacier.webgm_distributed.run_distributed`).
+  the cells ({func}`pism_terra.glacier.ebm_firn_distributed.run_distributed`).
 
 ### Where each part comes from
 
@@ -66,26 +67,26 @@ It can be run in two ways:
 | Clear-sky radiation (FAO-56), station and CARRA2 forcing, regridding, band spin-up | this implementation |
 
 The sections below mark each parameterization as **WEB-GM**, **PEBSI** or
-**pism-terra**.
+**pism-terra** (EBM-Firn's own).
 
 ### Modules
 
 | Module | Content |
 |---|---|
-| `pism_terra.glacier.webgm` | the parameterizations, one function per formula, with units |
-| `pism_terra.glacier.webgm_model` | the column: state, one time step, energy solve, layering, spin-up |
-| `pism_terra.glacier.webgm_forcing` | sun, clear-sky radiation, station and CARRA2 forcing |
-| `pism_terra.glacier.webgm_kernel`, `webgm_cells` | the same time step compiled with Numba, for many columns at once |
-| `pism_terra.glacier.webgm_regrid`, `webgm_carra2` | CARRA2 cut-outs and their regridding to a glacier's grid |
-| `pism_terra.glacier.webgm_distributed` | the run on every ice cell of a grid |
-| `pism_terra.glacier.webgm_stakes`, `webgm_wgms_stakes`, `webgm_gulkana_2024` | runs at stakes of Gulkana, Wolverine and Storglaciären |
+| `pism_terra.glacier.ebm_firn` | the parameterizations, one function per formula, with units |
+| `pism_terra.glacier.ebm_firn_model` | the column: state, one time step, energy solve, layering, spin-up |
+| `pism_terra.glacier.ebm_firn_forcing` | sun, clear-sky radiation, station and CARRA2 forcing |
+| `pism_terra.glacier.ebm_firn_kernel`, `ebm_firn_cells` | the same time step compiled with Numba, for many columns at once |
+| `pism_terra.glacier.ebm_firn_regrid`, `ebm_firn_carra2` | CARRA2 cut-outs and their regridding to a glacier's grid |
+| `pism_terra.glacier.ebm_firn_distributed` | the run on every ice cell of a grid |
+| `pism_terra.glacier.ebm_firn_stakes`, `ebm_firn_wgms_stakes`, `ebm_firn_gulkana_2024` | runs at stakes of Gulkana, Wolverine and Storglaciären |
 
 ### Units and signs
 
-Every function of `webgm` takes values with units, as `pint` quantities or
+Every function of `ebm_firn` takes values with units, as `pint` quantities or
 pint-quantified `xarray` arrays, converts them to the units its formula was
 fitted in, and returns a value with units. Inside the time loop the same
-functions run on bare SI numbers (`webgm.si_values()`), so the formulas exist
+functions run on bare SI numbers (`ebm_firn.si_values()`), so the formulas exist
 once. Energy fluxes are positive toward the glacier.
 
 ## Constants
@@ -134,7 +135,7 @@ changes of $M_i$ as $H$ changes.
 **pism-terra.** In the time step a layer that has melted completely stays at
 $T_f$; the paper's liquid branch, $T = T_f + H / (M c_w)$, is not used there
 (see [Warm water](#warm-water)). The function
-`webgm.state_from_enthalpy` keeps all three branches. The paper prints the
+`ebm_firn.state_from_enthalpy` keeps all three branches. The paper prints the
 liquid branch with the heat capacity of ice; that of water is used.
 
 Layers are stored from the surface down, the reverse of the paper's numbering.
@@ -163,7 +164,7 @@ A step of length $\Delta t$ follows the paper's Figure 2:
 Everything that depends on the weather alone (step 1's split, humidity, air
 density, the cloud and sun corrections of the albedo) is computed for the
 whole forcing before the loop, with units
-({func}`pism_terra.glacier.webgm_model.prepare_forcing`).
+({func}`pism_terra.glacier.ebm_firn_model.prepare_forcing`).
 
 ## Moist air
 
@@ -603,7 +604,7 @@ never less than the layer's ice and water take up,
 $M_i/\rho_i + M_l/\rho_w$.
 
 **Constants.** The defaults are **PEBSI**'s, from Boone (2002); the paper's are
-available as `webgm.COMPACTION_DING`:
+available as `ebm_firn.COMPACTION_DING`:
 
 | | $\eta_0$ (Pa s) | $a_4$ (K⁻¹) | $a_5$ (m³ kg⁻¹) | $a_1$ (s⁻¹) | $a_2$ (K⁻¹) | $a_3$ (m³ kg⁻¹) | $\gamma_0$ (kg m⁻³) | $f_w$ |
 |---|---|---|---|---|---|---|---|---|
@@ -776,7 +777,7 @@ and `layer_type` (0 snow, 1 firn, 2 ice) along `layer`.
 
 ### Initial column
 
-{func}`pism_terra.glacier.webgm_model.initialize` makes a column at one
+{func}`pism_terra.glacier.ebm_firn_model.initialize` makes a column at one
 temperature: the ice layers, and on request firn (`initial_firn_depth`, in
 layers of about a metre at `initial_firn_density`, 700 kg m⁻³) and snow
 (`initial_snow_depth` at `initial_snow_density`, 350 kg m⁻³, in layers of 2,
@@ -788,7 +789,7 @@ temperature of the forcing, but no warmer than $T_f$.
 Firn models are started by repeating the forcing of a reference period until
 the firn has been replaced by what the model itself makes of that climate
 (IMAU-FDM, the Community Firn Model, GEMB).
-{func}`pism_terra.glacier.webgm_model.spin_up` does this: the loops stop when,
+{func}`pism_terra.glacier.ebm_firn_model.spin_up` does this: the loops stop when,
 from the end of one to the end of the next, the firn mass has changed by less
 than 1 % and no ice layer's temperature by more than 0.05 K, or after
 `maximum_loops` (30). The period should be several whole years and end at the
@@ -798,7 +799,7 @@ time of year the run starts.
 
 ### Weather stations
 
-{func}`pism_terra.glacier.webgm_forcing.station_forcing` builds the hourly
+{func}`pism_terra.glacier.ebm_firn_forcing.station_forcing` builds the hourly
 forcing from a station record (USGS benchmark glaciers, Tarfala). Measured
 series are used as they are; gaps of up to 24 hours are interpolated; hours
 without a precipitation record count as dry. What the station does not
@@ -820,8 +821,8 @@ $$
 
 The daily CARRA2 cut-outs hold means of air temperature, relative humidity,
 pressure, wind speed, precipitation and both radiation streams.
-{func}`pism_terra.glacier.webgm_forcing.daily_forcing` (one point) and
-`webgm_distributed.hourly_rows` (many cells) spread a day over the steps by
+{func}`pism_terra.glacier.ebm_firn_forcing.daily_forcing` (one point) and
+`ebm_firn_distributed.hourly_rows` (many cells) spread a day over the steps by
 the same rules:
 
 | Variable | Rule |
@@ -833,7 +834,7 @@ the same rules:
 
 ### Moving weather to another elevation
 
-{func}`pism_terra.glacier.webgm_forcing.move_to_elevation`, for a rise $\Delta z$:
+{func}`pism_terra.glacier.ebm_firn_forcing.move_to_elevation`, for a rise $\Delta z$:
 
 - air temperature falls by the lapse rate (6.5 K km⁻¹ by default);
 - pressure is multiplied by $e^{-\Delta z / 8000\,\text{m}}$;
@@ -857,7 +858,7 @@ See {doc}`../s4f/carra2_bias`.
 
 ## The distributed run
 
-{func}`pism_terra.glacier.webgm_distributed.run_distributed` runs the model on
+{func}`pism_terra.glacier.ebm_firn_distributed.run_distributed` runs the model on
 every cell of a grid that carries ice (`thickness > 0`), for instance the
 boot file of `pism-glacier-stage`.
 
@@ -866,7 +867,7 @@ boot file of `pism-glacier-stage`.
    grid's surface.
 2. **Hours.** The day is spread over the steps as above.
 3. **Kernel.** Every column is advanced by the compiled kernel
-   (`webgm_kernel`), a Numba port of the time step that runs the cells in
+   (`ebm_firn_kernel`), a Numba port of the time step that runs the cells in
    parallel. It is tested to agree with the column model.
 4. **Output.** Daily means go to a Zarr store, or a NetCDF file if the output
    name ends in `.nc`, along `time`, `y` and `x`.
@@ -891,18 +892,18 @@ per-column state.
 ### Running it
 
 ```bash
-python scripts/webgm_distributed.py CARRA2_CUTOUT.nc BOOTFILE.nc --start 2003-10-01 --end 2004-10-01 --spin-up 2003-10-01 2004-10-01 --output gulkana_2004.nc
+python scripts/ebm_firn_distributed.py CARRA2_CUTOUT.nc BOOTFILE.nc --start 2003-10-01 --end 2004-10-01 --spin-up 2003-10-01 2004-10-01 --output gulkana_2004.nc
 ```
 
 At stakes:
 
 ```bash
-python scripts/webgm_gulkana_stakes.py --year 2004 --carra2-daily CARRA2_CUTOUT.nc
+python scripts/ebm_firn_gulkana_stakes.py --year 2004 --carra2-daily CARRA2_CUTOUT.nc
 ```
 
 ## Parameters
 
-The settings of {class}`pism_terra.glacier.webgm_model.Parameters` and their
+The settings of {class}`pism_terra.glacier.ebm_firn_model.Parameters` and their
 defaults:
 
 | Parameter | Default | Source |

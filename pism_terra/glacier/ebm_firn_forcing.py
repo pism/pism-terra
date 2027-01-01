@@ -18,9 +18,9 @@
 # pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-locals
 
 """
-Forcing for the WEB-GM column model.
+Forcing for the EBM-Firn column model.
 
-WEB-GM is driven by seven series at a step of three hours or less: air
+EBM-Firn is driven by seven series at a step of three hours or less: air
 temperature, relative humidity, air pressure, wind speed, precipitation and
 downward shortwave and longwave radiation (:data:`FORCING_UNITS`). This
 module supplies what the model needs around them:
@@ -33,7 +33,7 @@ module supplies what the model needs around them:
 - :func:`synthetic_forcing`, which turns that monthly series into a
   complete sub-daily forcing;
 - :func:`carra2_daily_point` and :func:`daily_forcing`, which read one cell
-  of a daily CARRA2 cut-out (:mod:`pism_terra.glacier.webgm_carra2`) and
+  of a daily CARRA2 cut-out (:mod:`pism_terra.glacier.ebm_firn_carra2`) and
   spread its days over the hours;
 - :func:`read_usgs_station` and :func:`station_forcing`, which build the
   forcing from the hourly records of a USGS glacier-adjacent weather
@@ -67,8 +67,8 @@ import pint_xarray  # noqa: F401  # pylint: disable=unused-import
 import xarray as xr
 from pyproj import CRS, Transformer
 
-from pism_terra.glacier import webgm
-from pism_terra.glacier.webgm import ureg
+from pism_terra.glacier import ebm_firn
+from pism_terra.glacier.ebm_firn import ureg
 
 #: The variables the model is forced with, and the units they are converted to.
 FORCING_UNITS = {
@@ -307,12 +307,12 @@ def longwave_down_estimate(
     kelvin = air_temperature.pint.to("K").pint.dequantify()
     vapor = (
         relative_humidity.pint.to("dimensionless").pint.dequantify()
-        * webgm.saturation_vapor_pressure(air_temperature, "water").pint.to("hPa").pint.dequantify()
+        * ebm_firn.saturation_vapor_pressure(air_temperature, "water").pint.to("hPa").pint.dequantify()
     )
     cloud = cloud_cover.pint.to("dimensionless").pint.dequantify()
     clear = 1.24 * (vapor / kelvin) ** (1.0 / 7.0)
     emissivity = clear * (1.0 - cloud**2) + 0.976 * cloud**2
-    result = emissivity * webgm.STEFAN_BOLTZMANN.magnitude * kelvin**4
+    result = emissivity * ebm_firn.STEFAN_BOLTZMANN.magnitude * kelvin**4
     result.attrs = {}
     return result.pint.quantify("W m^-2")
 
@@ -639,7 +639,7 @@ def carra2_daily_point(
     Parameters
     ----------
     path : Path or str
-        A file ``scripts/webgm_carra2_cutout.py`` wrote, with the fields of
+        A file ``scripts/ebm_firn_carra2_cutout.py`` wrote, with the fields of
         :data:`DAILY_UNITS` and ``orography`` on CARRA2's projected grid.
     latitude, longitude : pint.Quantity
         Position of the site.
@@ -1228,7 +1228,7 @@ def read_tarfala_station(
         season = season[season.index.notna()]
         for name in ("longwave_down", "longwave_up"):
             if name in season and season[name].median() < 100.0:
-                season[name] += webgm.STEFAN_BOLTZMANN.magnitude * (season["air_temperature"] + 273.15) ** 4
+                season[name] += ebm_firn.STEFAN_BOLTZMANN.magnitude * (season["air_temperature"] + 273.15) ** 4
         seasons.append(season)
     records = pd.concat(seasons)
     records = records[~records.index.duplicated()].sort_index()

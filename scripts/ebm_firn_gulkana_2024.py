@@ -16,18 +16,17 @@
 # along with PISM; if not, write to the Free Software
 
 """
-Run WEB-GM at mass-balance stakes of Wolverine Glacier with the USGS station weather.
+Run EBM-Firn at site B of Gulkana Glacier over the 2024 melt season.
 
-The work is done by :mod:`pism_terra.glacier.webgm_stakes`, which says how
-the weather of the two stations is moved to a stake. Example::
+The forcing and the measurements are those Wilson et al. (2026) validate
+PEBSI with; ``scripts/ebm_firn_download_gulkana_2024.py`` fetches them, and
+``scripts/ebm_firn_download_usgs.py`` the stake balance. See
+:mod:`pism_terra.glacier.ebm_firn_gulkana_2024`. Example::
 
-    python scripts/webgm_wolverine_stakes.py --stakes N C --year 2018 --output-dir webgm_wolverine
-
-``--help`` lists the options; ``--weather`` is the folder with the stations'
-files, by default ``usgs_benchmark/weather/wolverine``.
+    python scripts/ebm_firn_gulkana_2024.py --measured-albedo
 """
 
-from pism_terra.glacier.webgm_stakes import WOLVERINE, main
+from pism_terra.glacier.ebm_firn_gulkana_2024 import main
 
 if __name__ == "__main__":
-    main(WOLVERINE)
+    main()

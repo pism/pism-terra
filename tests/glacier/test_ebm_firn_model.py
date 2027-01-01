@@ -16,7 +16,7 @@
 # along with PISM; if not, write to the Free Software
 
 """
-Tests for the WEB-GM column model and its forcing.
+Tests for the EBM-Firn column model and its forcing.
 
 The column model is pinned three ways: against cases with a known answer
 (ice at the melting point under a constant sensible heat flux, a column in
@@ -32,8 +32,8 @@ import pandas as pd
 import pytest
 import xarray as xr
 
-from pism_terra.glacier import webgm, webgm_forcing, webgm_model
-from pism_terra.glacier.webgm import ureg
+from pism_terra.glacier import ebm_firn, ebm_firn_forcing, ebm_firn_model
+from pism_terra.glacier.ebm_firn import ureg
 
 Q = ureg.Quantity
 
@@ -113,7 +113,7 @@ def saturated_humidity(temperature: float) -> float:
         Relative humidity, with respect to liquid water as the forcing has it.
     """
     t = Q(temperature, "K")
-    return float(webgm.saturation_vapor_pressure(t, "auto") / webgm.saturation_vapor_pressure(t, "water"))
+    return float(ebm_firn.saturation_vapor_pressure(t, "auto") / ebm_firn.saturation_vapor_pressure(t, "water"))
 
 
 def run(forcing: xr.Dataset, **parameters) -> xr.Dataset:
@@ -125,14 +125,14 @@ def run(forcing: xr.Dataset, **parameters) -> xr.Dataset:
     forcing : xarray.Dataset
         The forcing.
     **parameters
-        Fields of :class:`pism_terra.glacier.webgm_model.Parameters`.
+        Fields of :class:`pism_terra.glacier.ebm_firn_model.Parameters`.
 
     Returns
     -------
     xarray.Dataset
         The model output.
     """
-    return webgm_model.run(forcing, LATITUDE, LONGITUDE, ELEVATION, webgm_model.Parameters(**parameters))
+    return ebm_firn_model.run(forcing, LATITUDE, LONGITUDE, ELEVATION, ebm_firn_model.Parameters(**parameters))
 
 
 # -- cases with a known answer -----------------------------------------------
@@ -149,8 +149,8 @@ def test_temperate_ice_melts_at_the_rate_the_sensible_heat_flux_sets():
     """
     warm = T_FREEZE + 5.0
     humidity = float(
-        webgm.saturation_specific_humidity(Q(T_FREEZE, "K"), PRESSURE)
-        / webgm.saturation_specific_humidity(Q(warm, "K"), PRESSURE, "water")
+        ebm_firn.saturation_specific_humidity(Q(T_FREEZE, "K"), PRESSURE)
+        / ebm_firn.saturation_specific_humidity(Q(warm, "K"), PRESSURE, "water")
     )
     forcing = constant_forcing(
         air_temperature=warm,
@@ -159,13 +159,13 @@ def test_temperate_ice_melts_at_the_rate_the_sensible_heat_flux_sets():
     )
     out = run(forcing, initial_temperature=Q(T_FREEZE, "K"))
 
-    coefficient = webgm.heat_transfer_coefficient(
+    coefficient = ebm_firn.heat_transfer_coefficient(
         Q(4.0, "m s^-1"), Q(warm, "K"), Q(T_FREEZE, "K"), PRESSURE, Q(10.0, "m"), Q(2.0, "m"), iterations=10
     )
-    flux = webgm.sensible_heat_flux(
-        webgm.air_density(PRESSURE, Q(warm, "K")), Q(4.0, "m s^-1"), coefficient, Q(warm, "K"), Q(T_FREEZE, "K")
+    flux = ebm_firn.sensible_heat_flux(
+        ebm_firn.air_density(PRESSURE, Q(warm, "K")), Q(4.0, "m s^-1"), coefficient, Q(warm, "K"), Q(T_FREEZE, "K")
     )
-    expected = float((flux / webgm.L_FUSION).to("kg m^-2 s^-1").magnitude)
+    expected = float((flux / ebm_firn.L_FUSION).to("kg m^-2 s^-1").magnitude)
     assert expected > 0
     np.testing.assert_allclose(out["sensible_heat_flux"].values, float(flux.to("W m^-2").magnitude), rtol=1e-9)
     np.testing.assert_allclose(out["longwave_net"].values, 0.0, atol=1e-9)
@@ -220,13 +220,13 @@ def test_snow_accumulates_on_cold_ice_and_brightens_it():
     # 10 UTC is past midnight at 143 W: the corrections are those for night and for no cloud.
     # By then eleven steps of snow have fallen; eqs. 16-21 give the basic albedo by hand.
     fallen = Q(11 * rate * 3600.0, "kg m^-2")
-    density = webgm.fresh_snow_density(Q(cold, "K"))
-    grain = webgm.snow_grain_diameter(density)
-    new = webgm.new_snow_albedo(
-        webgm.fresh_snow_albedo(grain), webgm.fresh_snow_optical_depth(grain, fallen), Q(0.3, "")
+    density = ebm_firn.fresh_snow_density(Q(cold, "K"))
+    grain = ebm_firn.snow_grain_diameter(density)
+    new = ebm_firn.new_snow_albedo(
+        ebm_firn.fresh_snow_albedo(grain), ebm_firn.fresh_snow_optical_depth(grain, fallen), Q(0.3, "")
     )
-    cover = webgm.snow_cover_fraction(fallen / density)
-    expected = float(webgm.snowfall_basic_albedo(new, Q(0.3, ""), cover).magnitude)
+    cover = ebm_firn.snow_cover_fraction(fallen / density)
+    expected = float(ebm_firn.snowfall_basic_albedo(new, Q(0.3, ""), cover).magnitude)
     assert 0.6 < expected < 0.8
     np.testing.assert_allclose(out["surface_albedo"].values[10], expected + 0.229 + 0.00449, rtol=1e-9)
     # A day later the snow is deep, and with the night correction the albedo reaches its ceiling.
@@ -290,13 +290,13 @@ def test_deposition_onto_ice_reaching_the_melting_point_is_solved():
         "humidity": 0.005476830918020634,
     }
     exchange, step = 0.003170195145219589, 10800.0
-    settings = webgm_model._Settings.from_parameters(webgm_model.Parameters())  # pylint: disable=protected-access
-    with webgm.si_values():
-        solved, fluxes, iterations = webgm_model._solve_energy(  # pylint: disable=protected-access
+    settings = ebm_firn_model._Settings.from_parameters(ebm_firn_model.Parameters())  # pylint: disable=protected-access
+    with ebm_firn.si_values():
+        solved, fluxes, iterations = ebm_firn_model._solve_energy(  # pylint: disable=protected-access
             enthalpy, mass, np.zeros(12), conductance, forcing, exchange, step, settings
         )
     assert 0 <= iterations < 20
-    ice, _, after, _ = webgm_model._phases(solved, mass)  # pylint: disable=protected-access
+    ice, _, after, _ = ebm_firn_model._phases(solved, mass)  # pylint: disable=protected-access
     # The surface layer ends at the melting point, a little of it melted.
     assert after[0] == T_FREEZE and 0.99 < ice[0] / mass[0] < 1.0
     assert fluxes["latent"] > 0
@@ -330,10 +330,10 @@ def fixture_year() -> tuple[xr.Dataset, xr.Dataset]:
     )
     monthly["air_temp"].attrs["units"] = "K"
     monthly["precipitation"].attrs["units"] = "kg m^-2 day^-1"
-    forcing = webgm_forcing.synthetic_forcing(
+    forcing = ebm_firn_forcing.synthetic_forcing(
         monthly.pint.quantify(), LATITUDE, LONGITUDE, ELEVATION, "2000-01-01", "2001-01-01", step="3h", seed=1
     )
-    return forcing, webgm_model.run(forcing, LATITUDE, LONGITUDE, ELEVATION)
+    return forcing, ebm_firn_model.run(forcing, LATITUDE, LONGITUDE, ELEVATION)
 
 
 def test_a_year_closes_its_budgets(year):
@@ -392,7 +392,7 @@ def test_a_year_stays_physical(year):
     ):
         assert float(out[name].min()) >= -1e-12, name
     # There is no water table without a firn aquifer.
-    names = [name for name in webgm_model.OUTPUT_UNITS if name != "water_table_depth"]
+    names = [name for name in ebm_firn_model.OUTPUT_UNITS if name != "water_table_depth"]
     assert np.all(np.isfinite(out[names].to_dataarray().values))
     assert np.all(np.isnan(out["water_table_depth"].values))
 
@@ -407,10 +407,10 @@ def test_layers_are_saved_by_time_and_depth(year):
         The forcing of a year and the model's output for it.
     """
     _, out = year
-    ice = len(webgm_model.Parameters().ice_layers)
+    ice = len(ebm_firn_model.Parameters().ice_layers)
     assert out["layer_temperature"].dims == ("time", "layer")
     assert list(out["layer"].values[-ice:]) == list(range(ice))
-    defaults = webgm_model.Parameters()
+    defaults = ebm_firn_model.Parameters()
     assert out["layer"].values[0] == -(defaults.maximum_snow_layers + defaults.maximum_firn_layers)
     kind = out["layer_type"].values
     assert np.all(kind[:, -ice:] == 2) and set(np.unique(kind[np.isfinite(kind)])) == {0.0, 2.0}
@@ -541,9 +541,9 @@ def test_the_paper_compaction_can_be_chosen():
         forcing,
         initial_snow_depth=Q(1.0, "m"),
         initial_snow_density=Q(150.0, "kg m^-3"),
-        compaction=webgm.COMPACTION_DING,
+        compaction=ebm_firn.COMPACTION_DING,
     )
-    assert webgm_model.Parameters().compaction is webgm.COMPACTION_BOONE
+    assert ebm_firn_model.Parameters().compaction is ebm_firn.COMPACTION_BOONE
     assert float(ding["snow_depth"][-1]) < float(boone["snow_depth"][-1]) < 1.0
     np.testing.assert_allclose(float(boone["snow_mass"][-1]), float(ding["snow_mass"][-1]), rtol=1e-2)
 
@@ -581,7 +581,7 @@ def test_output_carries_units(year):
     _, out = year
     quantified = out.pint.quantify()
     assert quantified["surface_melt_flux"].pint.units == ureg.Unit("kg m^-2 s^-1")
-    balance = (quantified["climatic_mass_balance"].mean() / webgm.RHO_WATER).pint.to("m / year")
+    balance = (quantified["climatic_mass_balance"].mean() / ebm_firn.RHO_WATER).pint.to("m / year")
     assert np.isfinite(float(balance.pint.dequantify()))
 
 
@@ -622,7 +622,7 @@ def test_regrid_ice_conserves_and_reports_the_supply():
     melted[0] *= 0.5
     thinned = enthalpy.copy()
     thinned[0] *= 0.5
-    new_enthalpy, new_mass, supply, supply_enthalpy = webgm_model._regrid_ice(  # pylint: disable=protected-access
+    new_enthalpy, new_mass, supply, supply_enthalpy = ebm_firn_model._regrid_ice(  # pylint: disable=protected-access
         thinned, melted, thickness
     )
     np.testing.assert_allclose(new_mass, mass)
@@ -630,7 +630,7 @@ def test_regrid_ice_conserves_and_reports_the_supply():
     np.testing.assert_allclose(supply_enthalpy, supply * enthalpy[3] / mass[3])
     np.testing.assert_allclose(new_enthalpy.sum(), thinned.sum() + supply_enthalpy)
     # An untouched column comes back as it went in.
-    same_enthalpy, same_mass, none, _ = webgm_model._regrid_ice(  # pylint: disable=protected-access
+    same_enthalpy, same_mass, none, _ = ebm_firn_model._regrid_ice(  # pylint: disable=protected-access
         enthalpy, mass, thickness
     )
     np.testing.assert_allclose(same_enthalpy, enthalpy)
@@ -640,41 +640,41 @@ def test_regrid_ice_conserves_and_reports_the_supply():
 
 def test_initialize():
     """Ten metres of ice at the given temperature, with snow on top if asked for."""
-    bare = webgm_model.initialize(webgm_model.Parameters(), Q(-5.0, "degC"))
+    bare = ebm_firn_model.initialize(ebm_firn_model.Parameters(), Q(-5.0, "degC"))
     assert bare.snow_layers == 0
     np.testing.assert_allclose(bare.thickness.sum(), 10.0)
     np.testing.assert_allclose(bare.mass.sum(), 9170.0)
     assert bare.firn_layers == 0 and bare.porous == 0 and len(bare.age) == 0
-    firn = webgm_model.initialize(
-        webgm_model.Parameters(initial_firn_depth=Q(4.0, "m"), initial_snow_depth=Q(50.0, "cm")), Q(-5.0, "degC")
+    firn = ebm_firn_model.initialize(
+        ebm_firn_model.Parameters(initial_firn_depth=Q(4.0, "m"), initial_snow_depth=Q(50.0, "cm")), Q(-5.0, "degC")
     )
     assert (firn.snow_layers, firn.firn_layers, firn.porous) == (5, 4, 9)
     np.testing.assert_allclose(firn.thickness[5:9], 1.0)
     np.testing.assert_allclose(firn.mass[5:9], 700.0)
     assert np.all(firn.age[:5] == 0.0) and np.all(firn.age[5:] >= 60 * 86400.0)
-    snowy = webgm_model.initialize(webgm_model.Parameters(initial_snow_depth=Q(50.0, "cm")), Q(-5.0, "degC"))
+    snowy = ebm_firn_model.initialize(ebm_firn_model.Parameters(initial_snow_depth=Q(50.0, "cm")), Q(-5.0, "degC"))
     assert snowy.snow_layers == 5
     np.testing.assert_allclose(snowy.thickness[:5], [0.02, 0.03, 0.05, 0.1, 0.3])
     np.testing.assert_allclose(snowy.mass[:5].sum(), 175.0)
     assert snowy.albedo > bare.albedo
     with pytest.raises(ValueError, match="freezing"):
-        webgm_model.initialize(webgm_model.Parameters(), Q(1.0, "degC"))
+        ebm_firn_model.initialize(ebm_firn_model.Parameters(), Q(1.0, "degC"))
 
 
 def test_si_values_matches_quantities():
     """Inside si_values a bare SI number gives the bare SI answer of the same formula."""
-    with_units = webgm.snow_thermal_conductivity(Q(300.0, "kg m^-3"), Q(263.15, "K"), Q(800.0, "hPa"))
-    lower, upper = webgm.precipitation_thresholds(Q(0.95, ""), Q(1.5, "km"))
-    with webgm.si_values():
-        bare = webgm.snow_thermal_conductivity(300.0, 263.15, 80000.0)
-        bare_lower, bare_upper = webgm.precipitation_thresholds(0.95, 1500.0)
-        angle = webgm.solar_elevation_albedo_correction(np.deg2rad(10.0))
+    with_units = ebm_firn.snow_thermal_conductivity(Q(300.0, "kg m^-3"), Q(263.15, "K"), Q(800.0, "hPa"))
+    lower, upper = ebm_firn.precipitation_thresholds(Q(0.95, ""), Q(1.5, "km"))
+    with ebm_firn.si_values():
+        bare = ebm_firn.snow_thermal_conductivity(300.0, 263.15, 80000.0)
+        bare_lower, bare_upper = ebm_firn.precipitation_thresholds(0.95, 1500.0)
+        angle = ebm_firn.solar_elevation_albedo_correction(np.deg2rad(10.0))
     assert not isinstance(bare, ureg.Quantity)
     np.testing.assert_allclose(bare, with_units.to("W m^-1 K^-1").magnitude)
     np.testing.assert_allclose([bare_lower, bare_upper], [lower.magnitude, upper.magnitude])
-    np.testing.assert_allclose(angle, webgm.solar_elevation_albedo_correction(Q(10.0, "degree")).magnitude)
+    np.testing.assert_allclose(angle, ebm_firn.solar_elevation_albedo_correction(Q(10.0, "degree")).magnitude)
     with pytest.raises(TypeError):
-        webgm.snow_grain_diameter(300.0)
+        ebm_firn.snow_grain_diameter(300.0)
 
 
 # -- forcing -----------------------------------------------------------------
@@ -683,14 +683,14 @@ def test_si_values_matches_quantities():
 def test_solar_elevation():
     """Overhead at the equator at an equinox noon, below the horizon in the polar night."""
     noon = pd.DatetimeIndex(["2001-03-20 12:00", "2001-09-22 12:00"])
-    overhead = webgm_forcing.solar_elevation(noon, Q(0.0, "degree"), Q(0.0, "degree"))
+    overhead = ebm_firn_forcing.solar_elevation(noon, Q(0.0, "degree"), Q(0.0, "degree"))
     assert np.all(overhead.pint.dequantify().values > 87.0)
     winter = pd.date_range("2001-12-21", periods=24, freq="1h")
-    dark = webgm_forcing.solar_elevation(winter, Q(80.0, "degree"), Q(0.0, "degree"))
+    dark = ebm_firn_forcing.solar_elevation(winter, Q(80.0, "degree"), Q(0.0, "degree"))
     assert np.all(dark.pint.dequantify().values < 0.0)
     # Solar noon follows longitude: 90 degrees west, six hours later.
     day = pd.date_range("2001-06-21", periods=24, freq="1h")
-    west = webgm_forcing.solar_elevation(day, Q(45.0, "degree"), Q(-90.0, "degree")).pint.dequantify().values
+    west = ebm_firn_forcing.solar_elevation(day, Q(45.0, "degree"), Q(-90.0, "degree")).pint.dequantify().values
     assert int(np.argmax(west)) == 18
     np.testing.assert_allclose(west.max(), 90.0 - 45.0 + 23.44, atol=0.5)
 
@@ -698,16 +698,18 @@ def test_solar_elevation():
 def test_clear_sky_shortwave():
     """Less than at the top of the atmosphere, more at altitude, nothing at night."""
     day = pd.date_range("2001-06-21", periods=24, freq="1h")
-    sun = webgm_forcing.solar_elevation(day, LATITUDE, LONGITUDE)
-    top = webgm_forcing.top_of_atmosphere_shortwave(day, sun).pint.dequantify().values
-    low = webgm_forcing.clear_sky_shortwave(day, sun, Q(0.0, "m")).pint.dequantify().values
-    high = webgm_forcing.clear_sky_shortwave(day, sun, Q(3000.0, "m")).pint.dequantify().values
+    sun = ebm_firn_forcing.solar_elevation(day, LATITUDE, LONGITUDE)
+    top = ebm_firn_forcing.top_of_atmosphere_shortwave(day, sun).pint.dequantify().values
+    low = ebm_firn_forcing.clear_sky_shortwave(day, sun, Q(0.0, "m")).pint.dequantify().values
+    high = ebm_firn_forcing.clear_sky_shortwave(day, sun, Q(3000.0, "m")).pint.dequantify().values
     np.testing.assert_allclose(low, 0.75 * top)
     np.testing.assert_allclose(high, 0.81 * top)
     assert top.max() < 1361.0 * 1.04 and top.max() > 900.0
     winter = pd.date_range("2001-12-21", periods=24, freq="1h")
-    night = webgm_forcing.solar_elevation(winter, Q(80.0, "degree"), Q(0.0, "degree"))
-    np.testing.assert_allclose(webgm_forcing.top_of_atmosphere_shortwave(winter, night).pint.dequantify().values, 0.0)
+    night = ebm_firn_forcing.solar_elevation(winter, Q(80.0, "degree"), Q(0.0, "degree"))
+    np.testing.assert_allclose(
+        ebm_firn_forcing.top_of_atmosphere_shortwave(winter, night).pint.dequantify().values, 0.0
+    )
 
 
 def test_synthetic_forcing(year):
@@ -720,9 +722,9 @@ def test_synthetic_forcing(year):
         The forcing of a year and the model's output for it.
     """
     forcing, _ = year
-    assert set(forcing.data_vars) == set(webgm_forcing.FORCING_UNITS)
+    assert set(forcing.data_vars) == set(ebm_firn_forcing.FORCING_UNITS)
     assert forcing.sizes["time"] == 366 * 8
-    for name, units in webgm_forcing.FORCING_UNITS.items():
+    for name, units in ebm_firn_forcing.FORCING_UNITS.items():
         assert forcing[name].pint.units == ureg.Unit(units), name
     assert forcing["air_temperature"].attrs["source"] == "CARRA2 monthly, disaggregated"
     assert forcing["longwave_down"].attrs["source"] == "synthetic"
@@ -743,12 +745,12 @@ def test_synthetic_forcing(year):
     assert float(shortwave.min()) == 0.0 and 400.0 < float(shortwave.max()) < 1100.0
     assert 150.0 < float(forcing["longwave_down"].pint.dequantify().mean()) < 350.0
 
-    again = webgm_forcing.synthetic_forcing(
+    again = ebm_firn_forcing.synthetic_forcing(
         _monthly_for(forcing), LATITUDE, LONGITUDE, ELEVATION, "2000-03-01", "2000-04-01", step="3h", seed=1
     )
     assert again.sizes["time"] == 31 * 8
     with pytest.raises(ValueError, match="lacks"):
-        webgm_forcing.synthetic_forcing(
+        ebm_firn_forcing.synthetic_forcing(
             _monthly_for(forcing), LATITUDE, LONGITUDE, ELEVATION, "2000-03-01", "2000-06-01", step="3h"
         )
 
@@ -780,32 +782,32 @@ def _monthly_for(forcing: xr.Dataset) -> xr.Dataset:
 def test_carra2_bias():
     """The bias is PISM's formula: by hand at one elevation, held at the ends of its range, one cycle a year."""
     time = pd.DatetimeIndex(["2001-01-01", "2001-04-02 06:00", "2001-07-02 12:00"])  # t = 0, 1/4, 1/2
-    bias = webgm_forcing.carra2_bias(time, Q(2.0, "km")).pint.dequantify().values
+    bias = ebm_firn_forcing.carra2_bias(time, Q(2.0, "km")).pint.dequantify().values
     mean = 2.22 + 3.09 * np.exp(-2000.0 / 1250.0)
     cos, sin = -1.45 + 0.53 * 2.0, -0.57 + 0.12 * 2.0
     np.testing.assert_allclose(bias, [mean + cos, mean + sin, mean - cos], rtol=1e-12)
-    low = webgm_forcing.carra2_bias(time, Q(100.0, "m")).pint.dequantify().values
-    np.testing.assert_allclose(low, webgm_forcing.carra2_bias(time, Q(625.0, "m")).pint.dequantify().values)
-    high = webgm_forcing.carra2_bias(time, Q(6000.0, "m")).pint.dequantify().values
-    np.testing.assert_allclose(high, webgm_forcing.carra2_bias(time, Q(5125.0, "m")).pint.dequantify().values)
+    low = ebm_firn_forcing.carra2_bias(time, Q(100.0, "m")).pint.dequantify().values
+    np.testing.assert_allclose(low, ebm_firn_forcing.carra2_bias(time, Q(625.0, "m")).pint.dequantify().values)
+    high = ebm_firn_forcing.carra2_bias(time, Q(6000.0, "m")).pint.dequantify().values
+    np.testing.assert_allclose(high, ebm_firn_forcing.carra2_bias(time, Q(5125.0, "m")).pint.dequantify().values)
     year = pd.date_range("2001-01-01", "2002-01-01", freq="1D", inclusive="left")
-    flat = webgm_forcing.Carra2Bias(excess=Q(0.0, "delta_degC"))
-    np.testing.assert_allclose(float(webgm_forcing.carra2_bias(year, Q(1500.0, "m"), flat).mean()), 2.22, atol=1e-9)
+    flat = ebm_firn_forcing.Carra2Bias(excess=Q(0.0, "delta_degC"))
+    np.testing.assert_allclose(float(ebm_firn_forcing.carra2_bias(year, Q(1500.0, "m"), flat).mean()), 2.22, atol=1e-9)
 
 
 def test_synthetic_forcing_moves_and_corrects_the_temperature():
     """A source elevation shifts the temperature by the lapse rate, and the bias is added on top."""
     monthly = _monthly_for(xr.Dataset())
     args = (monthly, LATITUDE, LONGITUDE, ELEVATION, "2000-03-16", "2000-04-14")
-    plain = webgm_forcing.synthetic_forcing(*args, step="3h")
-    moved = webgm_forcing.synthetic_forcing(*args, step="3h", source_elevation=Q(1.3, "km"))
-    corrected = webgm_forcing.synthetic_forcing(
-        *args, step="3h", source_elevation=Q(1.3, "km"), bias=webgm_forcing.Carra2Bias()
+    plain = ebm_firn_forcing.synthetic_forcing(*args, step="3h")
+    moved = ebm_firn_forcing.synthetic_forcing(*args, step="3h", source_elevation=Q(1.3, "km"))
+    corrected = ebm_firn_forcing.synthetic_forcing(
+        *args, step="3h", source_elevation=Q(1.3, "km"), bias=ebm_firn_forcing.Carra2Bias()
     )
     shift = (moved["air_temperature"] - plain["air_temperature"]).pint.dequantify().values
     np.testing.assert_allclose(shift, -1.3, rtol=1e-9)
     added = (corrected["air_temperature"] - moved["air_temperature"]).pint.dequantify().values
-    expected = webgm_forcing.carra2_bias(pd.DatetimeIndex(plain["time"].values), ELEVATION).pint.dequantify().values
+    expected = ebm_firn_forcing.carra2_bias(pd.DatetimeIndex(plain["time"].values), ELEVATION).pint.dequantify().values
     np.testing.assert_allclose(added, expected, rtol=1e-9, atol=1e-9)
     for name in ("precipitation", "wind_speed"):
         np.testing.assert_array_equal(corrected[name].values, plain[name].values)
@@ -865,23 +867,23 @@ def test_read_usgs_station(tmp_path):
         Pytest's temporary directory.
     """
     stamps = _station_files(tmp_path)
-    station = webgm_forcing.read_usgs_station(tmp_path)
+    station = ebm_firn_forcing.read_usgs_station(tmp_path)
     assert station.index.equals(pd.DatetimeIndex(stamps - pd.Timedelta(hours=1), name="time"))
     np.testing.assert_allclose(station["air_temperature"], 2.0 + 0.01 * np.arange(96))
     np.testing.assert_allclose(station["relative_humidity"], 0.8)
     np.testing.assert_allclose(station["air_pressure"], 89500.0)
     np.testing.assert_allclose(station["precipitation_weighing"].sum(), 10.0)
     assert "longwave_down" not in station
-    assert webgm_forcing.read_usgs_station(tmp_path, hour_ending=False).index[0] == stamps[0]
+    assert ebm_firn_forcing.read_usgs_station(tmp_path, hour_ending=False).index[0] == stamps[0]
 
     local = tmp_path / "local"
     local.mkdir()
     _station_files(local, utc=False)
     with pytest.raises(ValueError, match="utc_offset"):
-        webgm_forcing.read_usgs_station(local)
-    pd.testing.assert_frame_equal(webgm_forcing.read_usgs_station(local, utc_offset=9), station)
+        ebm_firn_forcing.read_usgs_station(local)
+    pd.testing.assert_frame_equal(ebm_firn_forcing.read_usgs_station(local, utc_offset=9), station)
     with pytest.raises(FileNotFoundError):
-        webgm_forcing.read_usgs_station(tmp_path / "local" / "none")
+        ebm_firn_forcing.read_usgs_station(tmp_path / "local" / "none")
 
 
 def test_station_forcing(tmp_path):
@@ -894,14 +896,14 @@ def test_station_forcing(tmp_path):
         Pytest's temporary directory.
     """
     _station_files(tmp_path)
-    station = webgm_forcing.read_usgs_station(tmp_path)
+    station = ebm_firn_forcing.read_usgs_station(tmp_path)
     station.loc[station.index[10:13], "wind_speed"] = np.nan
     station.loc[station.index[20], "precipitation_weighing"] = np.nan
     args = (LATITUDE, LONGITUDE, ELEVATION, "2018-06-30", "2018-07-04")
-    forcing = webgm_forcing.station_forcing(station, *args)
-    assert set(forcing.data_vars) == set(webgm_forcing.FORCING_UNITS)
+    forcing = ebm_firn_forcing.station_forcing(station, *args)
+    assert set(forcing.data_vars) == set(ebm_firn_forcing.FORCING_UNITS)
     assert forcing.sizes["time"] == 96
-    for name, units in webgm_forcing.FORCING_UNITS.items():
+    for name, units in ebm_firn_forcing.FORCING_UNITS.items():
         assert forcing[name].pint.units == ureg.Unit(units), name
         assert forcing[name].attrs["source"] == ("estimated" if name == "longwave_down" else "measured")
     np.testing.assert_allclose(forcing["air_temperature"].pint.dequantify(), 275.15 + 0.01 * np.arange(96))
@@ -915,13 +917,13 @@ def test_station_forcing(tmp_path):
     longwave = forcing["longwave_down"].pint.dequantify().values
     black = SIGMA * forcing["air_temperature"].pint.dequantify().values ** 4
     assert np.all(longwave > 0.85 * black) and np.all(longwave < black)
-    out = webgm_model.run(forcing, LATITUDE, LONGITUDE, ELEVATION)
+    out = ebm_firn_model.run(forcing, LATITUDE, LONGITUDE, ELEVATION)
     assert out.attrs["steps_not_converged"] == 0 and float(out["surface_melt_flux"].sum()) > 0
 
     # Shortwave from a second station; no barometer; a measured longwave.
     other = station["shortwave_down"] * 2.0
     bare = station.drop(columns=["air_pressure", "shortwave_down"]).assign(longwave_down=300.0)
-    forcing = webgm_forcing.station_forcing(bare, *args, shortwave=other)
+    forcing = ebm_firn_forcing.station_forcing(bare, *args, shortwave=other)
     assert forcing["air_pressure"].attrs["source"] == "estimated"
     np.testing.assert_allclose(forcing["air_pressure"].pint.dequantify(), 101325.0 * np.exp(-1500.0 / 8000.0))
     assert forcing["longwave_down"].attrs["source"] == "measured"
@@ -929,12 +931,12 @@ def test_station_forcing(tmp_path):
     assert float(forcing["shortwave_down"].pint.dequantify().max()) == 200.0
 
     with pytest.raises(ValueError, match="no shortwave_down"):
-        webgm_forcing.station_forcing(bare, *args)
+        ebm_firn_forcing.station_forcing(bare, *args)
     with pytest.raises(ValueError, match="no precipitation_stage"):
-        webgm_forcing.station_forcing(station, *args, precipitation="precipitation_stage")
+        ebm_firn_forcing.station_forcing(station, *args, precipitation="precipitation_stage")
     station.loc[station.index[40:70], "air_temperature"] = np.nan
     with pytest.raises(ValueError, match="air_temperature has a gap of 30 hours"):
-        webgm_forcing.station_forcing(station, *args)
+        ebm_firn_forcing.station_forcing(station, *args)
 
 
 # -- spin-up and the firn aquifer ---------------------------------------------
@@ -943,36 +945,36 @@ def test_station_forcing(tmp_path):
 def test_spin_up_repeats_the_forcing_until_the_column_is_steady():
     """Loop a forcing until the ice stops warming, and hand the column on to a run."""
     forcing = constant_forcing(steps=16, step="3h", air_temperature=263.15)
-    parameters = webgm_model.Parameters(initial_temperature=Q(250.0, "K"))
+    parameters = ebm_firn_model.Parameters(initial_temperature=Q(250.0, "K"))
     site = (LATITUDE, LONGITUDE, ELEVATION)
 
-    column, summary = webgm_model.spin_up(forcing, *site, parameters, maximum_loops=3)
+    column, summary = ebm_firn_model.spin_up(forcing, *site, parameters, maximum_loops=3)
     assert summary.attrs["loops"] == 3 and summary.attrs["converged"] == 0
-    assert set(summary.data_vars) == set(webgm_model.SPIN_UP_UNITS) and summary.sizes["loop"] == 3
+    assert set(summary.data_vars) == set(ebm_firn_model.SPIN_UP_UNITS) and summary.sizes["loop"] == 3
     # The cold ice warms toward the air from loop to loop.
     assert np.all(np.diff(summary["ice_temperature"].values) > 0)
     np.testing.assert_allclose(summary.attrs["years_per_loop"], 2.0 / 365.25)
     # Three loops are one run three times as long.
     long = xr.concat([forcing] * 3, dim="time").assign_coords(time=pd.date_range("2000-01-01", periods=48, freq="3h"))
-    out = webgm_model.run(long, *site, parameters)
+    out = ebm_firn_model.run(long, *site, parameters)
     np.testing.assert_allclose(column.surface_temperature, float(out["surface_temperature"][-1]), rtol=1e-12)
     # The column carries on where the spin-up left it.
-    after = webgm_model.run(forcing, *site, parameters, column=column)
+    after = ebm_firn_model.run(forcing, *site, parameters, column=column)
     assert abs(float(after["surface_temperature"][0]) - float(out["surface_temperature"][-1])) < 1.0
 
-    _, loose = webgm_model.spin_up(forcing, *site, parameters, temperature_tolerance=Q(50.0, "K"))
+    _, loose = ebm_firn_model.spin_up(forcing, *site, parameters, temperature_tolerance=Q(50.0, "K"))
     assert loose.attrs["loops"] == 1 and loose.attrs["converged"] == 1
     with pytest.raises(ValueError, match="maximum_loops"):
-        webgm_model.spin_up(forcing, *site, parameters, maximum_loops=0)
+        ebm_firn_model.spin_up(forcing, *site, parameters, maximum_loops=0)
 
 
 def test_set_snow_replaces_the_snow_and_keeps_the_firn():
     """Put a measured snowpack on a column and take it off again."""
-    parameters = webgm_model.Parameters(initial_firn_depth=Q(3.0, "m"), initial_snow_depth=Q(0.5, "m"))
-    column = webgm_model.initialize(parameters, Q(265.0, "K"))
+    parameters = ebm_firn_model.Parameters(initial_firn_depth=Q(3.0, "m"), initial_snow_depth=Q(0.5, "m"))
+    column = ebm_firn_model.initialize(parameters, Q(265.0, "K"))
     firn = column.mass[column.snow_layers : column.porous].copy()
 
-    webgm_model.set_snow(column, Q(2.0, "m"), Q(400.0, "kg m^-3"))
+    ebm_firn_model.set_snow(column, Q(2.0, "m"), Q(400.0, "kg m^-3"))
     snow = column.snow_layers
     assert snow > 1 and column.firn_layers == 3 and len(column.age) == column.porous
     np.testing.assert_allclose(column.thickness[:snow].sum(), 2.0)
@@ -981,27 +983,27 @@ def test_set_snow_replaces_the_snow_and_keeps_the_firn():
     np.testing.assert_allclose(column.surface_temperature, 265.0)
     assert len(column.mass) == len(column.enthalpy) == len(column.thickness)
 
-    webgm_model.set_snow(column, Q(1.0, "m"), Q(400.0, "kg m^-3"), Q(-6.0, "degC"))
+    ebm_firn_model.set_snow(column, Q(1.0, "m"), Q(400.0, "kg m^-3"), Q(-6.0, "degC"))
     np.testing.assert_allclose(column.surface_temperature, 267.15)
-    webgm_model.set_snow(column, Q(0.0, "m"), Q(400.0, "kg m^-3"))
+    ebm_firn_model.set_snow(column, Q(0.0, "m"), Q(400.0, "kg m^-3"))
     assert column.snow_layers == 0 and column.firn_layers == 3
     np.testing.assert_allclose(column.mass[:3], firn)
 
 
 def test_the_aquifer_fills_from_the_ice_up_and_drains_sideways():
     """Fill four metres of firn with water from the bottom, drain it, and flood it."""
-    parameters = webgm_model.Parameters(
+    parameters = ebm_firn_model.Parameters(
         initial_firn_depth=Q(4.0, "m"), initial_firn_density=Q(800.0, "kg m^-3"), firn_aquifer=True
     )
-    settings = webgm_model._Settings.from_parameters(parameters)  # pylint: disable=protected-access
-    column = webgm_model.initialize(parameters, Q(T_FREEZE, "K"))
+    settings = ebm_firn_model._Settings.from_parameters(parameters)  # pylint: disable=protected-access
+    column = ebm_firn_model.initialize(parameters, Q(T_FREEZE, "K"))
     pores = 1000.0 * (1.0 - 800.0 / 917.0)
     held = 0.03 * 800.0
     # More than the lowest layer has room for.
     column.mass[3] += 200.0
     before = float(column.mass.sum())
-    with webgm.si_values():
-        overflow, drainage, storage, water_table = webgm_model._aquifer(  # pylint: disable=protected-access
+    with ebm_firn.si_values():
+        overflow, drainage, storage, water_table = ebm_firn_model._aquifer(  # pylint: disable=protected-access
             column, settings, 3600.0
         )
     saturated = 1.0 + (200.0 - pores - held) / (pores - held)
@@ -1016,8 +1018,8 @@ def test_the_aquifer_fills_from_the_ice_up_and_drains_sideways():
 
     column.mass[3] += 1000.0
     before = float(column.mass.sum())
-    with webgm.si_values():
-        overflow, drainage, _, water_table = webgm_model._aquifer(  # pylint: disable=protected-access
+    with ebm_firn.si_values():
+        overflow, drainage, _, water_table = ebm_firn_model._aquifer(  # pylint: disable=protected-access
             column, settings, 3600.0
         )
     assert overflow > 0.0 and water_table < 1e-9
@@ -1084,7 +1086,7 @@ def test_melting_snow_darkens_to_the_albedo_of_old_snow_not_of_ice():
     np.testing.assert_allclose(float(old["surface_albedo"][-1] - paper["surface_albedo"][-1]), 0.2, atol=2e-3)
     assert float(old["surface_albedo"].min()) >= 0.5
 
-    column = webgm_model.initialize(webgm_model.Parameters(**start), Q(270.0, "K"))
+    column = ebm_firn_model.initialize(ebm_firn_model.Parameters(**start), Q(270.0, "K"))
     assert column.albedo == 0.7
 
 
@@ -1092,12 +1094,12 @@ def test_mass_fluxes_are_written_per_year():
     """
     Turn mass fluxes from per second to per year for a file, and nothing else.
     """
-    assert webgm_model.saved_units("kg m^-2 s^-1") == ("kg m^-2 year^-1", 31557600.0)
+    assert ebm_firn_model.saved_units("kg m^-2 s^-1") == ("kg m^-2 year^-1", 31557600.0)
     for units in ("K", "1", "m", "kg m^-2", "W m^-2", "m s^-1"):
-        assert webgm_model.saved_units(units) == (units, 1.0)
+        assert ebm_firn_model.saved_units(units) == (units, 1.0)
     names = ("climatic_mass_balance", "surface_melt_flux", "surface_runoff_flux", "surface_accumulation_flux")
-    assert all(webgm_model.OUTPUT_UNITS[name] == "kg m^-2 s^-1" for name in names)
-    assert webgm_model.OUTPUT_UNITS["surface_albedo"] == "1"
+    assert all(ebm_firn_model.OUTPUT_UNITS[name] == "kg m^-2 s^-1" for name in names)
+    assert ebm_firn_model.OUTPUT_UNITS["surface_albedo"] == "1"
 
     time = pd.date_range("2001-01-01", periods=2, freq="1h")
     output = xr.Dataset(
@@ -1110,7 +1112,7 @@ def test_mass_fluxes_are_written_per_year():
         coords={"time": time},
         attrs={"time_step_s": 3600.0},
     )
-    yearly = webgm_model.per_year(output)
+    yearly = ebm_firn_model.per_year(output)
     np.testing.assert_allclose(yearly["climatic_mass_balance"].values, [315.576, -631.152])
     assert yearly["climatic_mass_balance"].attrs == {"units": "kg m^-2 year^-1", "long_name": "balance"}
     for name in ("snow_depth", "wind_speed", "stake"):
@@ -1136,8 +1138,8 @@ def test_files_are_written_compressed(tmp_path):
         },
         coords={"time": time, "stake_id": [1, 2]},
     )
-    assert webgm_model.COMPRESSION_LEVEL == 2
-    webgm_model.write_netcdf(output, tmp_path / "out.nc")
+    assert ebm_firn_model.COMPRESSION_LEVEL == 2
+    ebm_firn_model.write_netcdf(output, tmp_path / "out.nc")
     assert "zlib" not in output["surface_melt_flux"].encoding
     with xr.open_dataset(tmp_path / "out.nc") as saved:
         encoding = saved["surface_melt_flux"].encoding

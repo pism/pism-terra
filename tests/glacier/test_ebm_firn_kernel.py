@@ -17,7 +17,7 @@
 
 
 """
-Tests for the compiled WEB-GM kernel: it is held against the column model.
+Tests for the compiled EBM-Firn kernel: it is held against the column model.
 """
 
 import numpy as np
@@ -25,9 +25,9 @@ import pandas as pd
 import pytest
 import xarray as xr
 
-from pism_terra.glacier import webgm, webgm_cells, webgm_kernel, webgm_model
+from pism_terra.glacier import ebm_firn, ebm_firn_cells, ebm_firn_kernel, ebm_firn_model
 
-ureg = webgm.ureg
+ureg = ebm_firn.ureg
 Q = ureg.Quantity
 POSITION = (Q(62.0, "degree"), Q(-143.0, "degree"), Q(1500.0, "m"))
 
@@ -76,14 +76,14 @@ def weather(steps: int, seed: int = 0, warm: float = 0.0) -> xr.Dataset:
 
 
 def by_the_column_model(
-    parameters: webgm_model.Parameters, forcing: xr.Dataset, temperature: float = 270.0
-) -> tuple[np.ndarray, webgm_model.Column, webgm_model.Column, dict[str, np.ndarray], float]:
+    parameters: ebm_firn_model.Parameters, forcing: xr.Dataset, temperature: float = 270.0
+) -> tuple[np.ndarray, ebm_firn_model.Column, ebm_firn_model.Column, dict[str, np.ndarray], float]:
     """
     Step a column with the column model.
 
     Parameters
     ----------
-    parameters : pism_terra.glacier.webgm_model.Parameters
+    parameters : pism_terra.glacier.ebm_firn_model.Parameters
         The settings.
     forcing : xarray.Dataset
         The forcing.
@@ -96,17 +96,17 @@ def by_the_column_model(
         The diagnostics, ``(steps, len(OUTPUT))``; the column as it started
         and as it ended; the prepared forcing; and the time step, s.
     """
-    settings = webgm_model._Settings.from_parameters(parameters)  # pylint: disable=protected-access
-    series, step = webgm_model.prepare_forcing(forcing, *POSITION)
-    start = webgm_model.initialize(parameters, Q(temperature, "K"))
-    column = webgm_cells.Cells.from_columns([start], settings, step).column(0)
+    settings = ebm_firn_model._Settings.from_parameters(parameters)  # pylint: disable=protected-access
+    series, step = ebm_firn_model.prepare_forcing(forcing, *POSITION)
+    start = ebm_firn_model.initialize(parameters, Q(temperature, "K"))
+    column = ebm_firn_cells.Cells.from_columns([start], settings, step).column(0)
     steps = len(series["air_temperature"])
-    output = np.empty((steps, len(webgm_kernel.OUTPUT)))
-    with webgm.si_values():
+    output = np.empty((steps, len(ebm_firn_kernel.OUTPUT)))
+    with ebm_firn.si_values():
         for index in range(steps):
             current = {name: float(values[index]) for name, values in series.items()}
-            result = webgm_model.step_column(column, current, step, settings)
-            output[index] = [result[name] for name in webgm_kernel.OUTPUT]
+            result = ebm_firn_model.step_column(column, current, step, settings)
+            output[index] = [result[name] for name in ebm_firn_kernel.OUTPUT]
     return output, start, column, series, step
 
 
@@ -119,7 +119,7 @@ def assert_same(kernel: np.ndarray, model: np.ndarray) -> None:
     kernel, model : numpy.ndarray
         ``(steps, len(OUTPUT))``.
     """
-    for index, name in enumerate(webgm_kernel.OUTPUT):
+    for index, name in enumerate(ebm_firn_kernel.OUTPUT):
         ours, theirs = kernel[:, index], model[:, index]
         np.testing.assert_array_equal(np.isfinite(ours), np.isfinite(theirs), err_msg=name)
         if name in LOOSE:
@@ -130,7 +130,7 @@ def assert_same(kernel: np.ndarray, model: np.ndarray) -> None:
         scale = max(float(np.abs(theirs[there]).max()), 1e-12)
         np.testing.assert_allclose(ours[there], theirs[there], rtol=0.0, atol=1e-6 * scale, err_msg=name)
     # The residuals are round-off in both, and both converge.
-    assert np.abs(kernel[:, webgm_kernel.OUTPUT.index("mass_residual")]).max() < 1e-8
+    assert np.abs(kernel[:, ebm_firn_kernel.OUTPUT.index("mass_residual")]).max() < 1e-8
     assert (kernel[:, -1] >= 0).all() and (model[:, -1] >= 0).all()
 
 
@@ -163,16 +163,16 @@ def test_the_kernel_steps_as_the_column_model_does(case):
     case : str
         Key of ``CASES``.
     """
-    parameters = webgm_model.Parameters(**CASES[case])
+    parameters = ebm_firn_model.Parameters(**CASES[case])
     # The aquifer needs meltwater to reach the ice: warm weather on firn at the melting point.
     wet = case == "firn with an aquifer"
     model, start, end, series, step = by_the_column_model(
         parameters, weather(240, warm=6.0 if wet else 0.0), 273.15 if wet else 270.0
     )
-    settings = webgm_model._Settings.from_parameters(parameters)  # pylint: disable=protected-access
-    cells = webgm_cells.Cells.from_columns([start], settings, step)
-    forcing = webgm_cells.forcing_rows(series)
-    kernel = webgm_cells.run_cells(cells, forcing[:, None, :], step, settings)[:, 0, :]
+    settings = ebm_firn_model._Settings.from_parameters(parameters)  # pylint: disable=protected-access
+    cells = ebm_firn_cells.Cells.from_columns([start], settings, step)
+    forcing = ebm_firn_cells.forcing_rows(series)
+    kernel = ebm_firn_cells.run_cells(cells, forcing[:, None, :], step, settings)[:, 0, :]
     assert_same(kernel, model)
 
     ours = cells.column(0)
@@ -183,7 +183,7 @@ def test_the_kernel_steps_as_the_column_model_does(case):
     if case == "few layers, old snow becomes firn":
         assert end.firn_layers > 0 and end.firn_year == 2001
     if case == "firn with an aquifer":
-        assert np.nanmax(model[:, webgm_kernel.OUTPUT.index("aquifer_storage")]) > 0.0
+        assert np.nanmax(model[:, ebm_firn_kernel.OUTPUT.index("aquifer_storage")]) > 0.0
 
 
 def test_trace_snow_on_bare_ice_is_no_layer():
@@ -196,27 +196,27 @@ def test_trace_snow_on_bare_ice_is_no_layer():
     forcing = weather(240, warm=-8.0)
     # A twentieth of a gram per square metre and hour, as snow.
     forcing["precipitation"] = forcing["precipitation"] * 0.0 + Q(1.3e-8, "kg m^-2 s^-1")
-    snow_mass = webgm_kernel.OUTPUT.index("snow_mass")
-    surface = webgm_kernel.OUTPUT.index("surface_temperature")
-    snowfall = webgm_kernel.OUTPUT.index("surface_accumulation_flux")
+    snow_mass = ebm_firn_kernel.OUTPUT.index("snow_mass")
+    surface = ebm_firn_kernel.OUTPUT.index("surface_temperature")
+    snowfall = ebm_firn_kernel.OUTPUT.index("surface_accumulation_flux")
 
-    parameters = webgm_model.Parameters()
+    parameters = ebm_firn_model.Parameters()
     assert parameters.trace_snow_mass.to("kg m^-2").magnitude == 0.01
     model, start, end, series, step = by_the_column_model(parameters, forcing)
     assert model[:, snowfall].min() > 0.0
     assert model[:, snow_mass].max() == 0.0 and end.snow_layers == 0
     assert model[:, surface].min() > 250.0
     # The snow is in the ice: the mass budget of every step closes.
-    assert np.abs(model[:, webgm_kernel.OUTPUT.index("mass_residual")]).max() < 1e-8
+    assert np.abs(model[:, ebm_firn_kernel.OUTPUT.index("mass_residual")]).max() < 1e-8
 
-    settings = webgm_model._Settings.from_parameters(parameters)  # pylint: disable=protected-access
-    cells = webgm_cells.Cells.from_columns([start], settings, step)
-    kernel = webgm_cells.run_cells(cells, webgm_cells.forcing_rows(series)[:, None, :], step, settings)[:, 0, :]
+    settings = ebm_firn_model._Settings.from_parameters(parameters)  # pylint: disable=protected-access
+    cells = ebm_firn_cells.Cells.from_columns([start], settings, step)
+    kernel = ebm_firn_cells.run_cells(cells, ebm_firn_cells.forcing_rows(series)[:, None, :], step, settings)[:, 0, :]
     assert_same(kernel, model)
     assert cells.column(0).snow_layers == 0
 
     # Without the rule the film is a layer of its own.
-    kept = webgm_model.Parameters(trace_snow_mass=Q(0.0, "kg m^-2"))
+    kept = ebm_firn_model.Parameters(trace_snow_mass=Q(0.0, "kg m^-2"))
     film = by_the_column_model(kept, forcing)[0]
     assert 0.0 < film[:, snow_mass].max() < 0.01
 
@@ -230,22 +230,22 @@ def test_trace_snowfall_on_melting_ice_does_not_stop_the_solve():
     """
     forcing = weather(240, warm=2.0)
     forcing["precipitation"] = forcing["precipitation"] * 0.0 + Q(1.3e-12, "kg m^-2 s^-1")
-    iterations = webgm_kernel.OUTPUT.index("iterations")
+    iterations = ebm_firn_kernel.OUTPUT.index("iterations")
 
-    parameters = webgm_model.Parameters()
+    parameters = ebm_firn_model.Parameters()
     model, start, end, series, step = by_the_column_model(parameters, forcing)
-    assert model[:, webgm_kernel.OUTPUT.index("surface_accumulation_flux")].max() > 0.0
-    assert model[:, webgm_kernel.OUTPUT.index("surface_melt_flux")].max() > 0.0
+    assert model[:, ebm_firn_kernel.OUTPUT.index("surface_accumulation_flux")].max() > 0.0
+    assert model[:, ebm_firn_kernel.OUTPUT.index("surface_melt_flux")].max() > 0.0
     assert model[:, iterations].min() > 0 and end.snow_layers == 0
-    assert np.abs(model[:, webgm_kernel.OUTPUT.index("mass_residual")]).max() < 1e-8
+    assert np.abs(model[:, ebm_firn_kernel.OUTPUT.index("mass_residual")]).max() < 1e-8
 
-    settings = webgm_model._Settings.from_parameters(parameters)  # pylint: disable=protected-access
-    cells = webgm_cells.Cells.from_columns([start], settings, step)
-    kernel = webgm_cells.run_cells(cells, webgm_cells.forcing_rows(series)[:, None, :], step, settings)[:, 0, :]
+    settings = ebm_firn_model._Settings.from_parameters(parameters)  # pylint: disable=protected-access
+    cells = ebm_firn_cells.Cells.from_columns([start], settings, step)
+    kernel = ebm_firn_cells.run_cells(cells, ebm_firn_cells.forcing_rows(series)[:, None, :], step, settings)[:, 0, :]
     assert_same(kernel, model)
 
     # Kept as a layer, the snowfall stops the solve on some steps.
-    kept = webgm_model.Parameters(trace_snow_mass=Q(0.0, "kg m^-2"))
+    kept = ebm_firn_model.Parameters(trace_snow_mass=Q(0.0, "kg m^-2"))
     assert by_the_column_model(kept, forcing)[0][:, iterations].min() < 0
 
 
@@ -253,17 +253,20 @@ def test_cells_do_not_see_each_other():
     """
     Run three columns with different weather at once and one by one.
     """
-    parameters = webgm_model.Parameters(initial_snow_depth=Q(0.8, "m"))
-    settings = webgm_model._Settings.from_parameters(parameters)  # pylint: disable=protected-access
+    parameters = ebm_firn_model.Parameters(initial_snow_depth=Q(0.8, "m"))
+    settings = ebm_firn_model._Settings.from_parameters(parameters)  # pylint: disable=protected-access
     runs = [by_the_column_model(parameters, weather(72, seed, warm)) for seed, warm in ((1, 0.0), (2, 3.0), (3, -4.0))]
     step = runs[0][4]
-    cells = webgm_cells.Cells.from_columns([run[1] for run in runs], settings, step)
-    forcing = np.stack([webgm_cells.forcing_rows(run[3]) for run in runs], axis=1)
-    assert forcing.shape == (72, 3, len(webgm_kernel.FORCING)) and np.isnan(forcing[..., webgm_kernel.F_ALBEDO]).all()
-    output = webgm_cells.run_cells(cells, forcing, step, settings)
+    cells = ebm_firn_cells.Cells.from_columns([run[1] for run in runs], settings, step)
+    forcing = np.stack([ebm_firn_cells.forcing_rows(run[3]) for run in runs], axis=1)
+    assert (
+        forcing.shape == (72, 3, len(ebm_firn_kernel.FORCING))
+        and np.isnan(forcing[..., ebm_firn_kernel.F_ALBEDO]).all()
+    )
+    output = ebm_firn_cells.run_cells(cells, forcing, step, settings)
     for index, run in enumerate(runs):
         assert_same(output[:, index, :], run[0])
-    melt = output[..., webgm_kernel.OUTPUT.index("surface_melt_flux")].sum(axis=0)
+    melt = output[..., ebm_firn_kernel.OUTPUT.index("surface_melt_flux")].sum(axis=0)
     assert melt[1] > melt[0] > melt[2]
 
 
@@ -271,18 +274,18 @@ def test_the_settings_and_the_diagnostics_are_those_of_the_column_model():
     """
     Pack the settings and a column, and unpack the column again.
     """
-    parameters = webgm_model.Parameters(minimum_albedo=Q(0.55, "dimensionless"), firn_aquifer=True)
-    settings = webgm_model._Settings.from_parameters(parameters)  # pylint: disable=protected-access
-    packed = webgm_cells.pack_settings(settings)
-    assert packed[webgm_kernel.S_MINIMUM_ALBEDO] == 0.55 and packed[webgm_kernel.S_FIRN_AQUIFER] == 1.0
-    assert packed[webgm_kernel.S_VISCOSITY] == settings.compaction.viscosity
-    assert packed[webgm_kernel.S_AQUIFER_RATE] == settings.aquifer_rate
-    assert webgm_kernel.OUTPUT == tuple(webgm_model.OUTPUT_UNITS)
+    parameters = ebm_firn_model.Parameters(minimum_albedo=Q(0.55, "dimensionless"), firn_aquifer=True)
+    settings = ebm_firn_model._Settings.from_parameters(parameters)  # pylint: disable=protected-access
+    packed = ebm_firn_cells.pack_settings(settings)
+    assert packed[ebm_firn_kernel.S_MINIMUM_ALBEDO] == 0.55 and packed[ebm_firn_kernel.S_FIRN_AQUIFER] == 1.0
+    assert packed[ebm_firn_kernel.S_VISCOSITY] == settings.compaction.viscosity
+    assert packed[ebm_firn_kernel.S_AQUIFER_RATE] == settings.aquifer_rate
+    assert ebm_firn_kernel.OUTPUT == tuple(ebm_firn_model.OUTPUT_UNITS)
 
-    column = webgm_model.initialize(webgm_model.Parameters(initial_firn_depth=Q(3.0, "m")), Q(268.0, "K"))
+    column = ebm_firn_model.initialize(ebm_firn_model.Parameters(initial_firn_depth=Q(3.0, "m")), Q(268.0, "K"))
     column.recent_snow = [1.0, 2.0, 3.0]
-    cells = webgm_cells.Cells.from_columns([column, column], settings, 3600.0)
-    assert cells.mass.shape == (2, 10 + 10 + len(settings.ice_thickness) + webgm_kernel.SPARE_SLOTS)
+    cells = ebm_firn_cells.Cells.from_columns([column, column], settings, 3600.0)
+    assert cells.mass.shape == (2, 10 + 10 + len(settings.ice_thickness) + ebm_firn_kernel.SPARE_SLOTS)
     back = cells.column(1)
     for name in ("enthalpy", "mass", "thickness", "age"):
         np.testing.assert_array_equal(getattr(back, name), getattr(column, name))

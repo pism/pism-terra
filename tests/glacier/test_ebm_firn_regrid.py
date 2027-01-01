@@ -28,8 +28,8 @@ import xarray as xr
 from pyproj import CRS, Transformer
 from rasterio.enums import Resampling
 
-from pism_terra.glacier import webgm_forcing, webgm_regrid
-from pism_terra.glacier.webgm import ureg
+from pism_terra.glacier import ebm_firn_forcing, ebm_firn_regrid
+from pism_terra.glacier.ebm_firn import ureg
 
 CARRA2 = CRS.from_proj4("+proj=stere +lat_0=90 +lat_ts=90 +lon_0=-30 +R=6371229 +units=m +no_defs")
 ALASKA = CRS.from_epsg(5936)
@@ -115,21 +115,21 @@ def test_ice_cells_and_back_to_the_grid():
     List the ice of a grid and put values along the cells back on it.
     """
     target = grid()
-    cells = webgm_regrid.ice_cells(target)
+    cells = ebm_firn_regrid.ice_cells(target)
     ice = target["thickness"].values > 0.0
     assert cells.sizes["cell"] == int(ice.sum()) == 19 * 15
     np.testing.assert_array_equal(cells["surface"].values, target["surface"].values[ice])
     np.testing.assert_array_equal(cells["x"].values, np.broadcast_to(target["x"].values, ice.shape)[ice])
 
-    back = webgm_regrid.to_grid(cells["surface"], cells)
+    back = ebm_firn_regrid.to_grid(cells["surface"], cells)
     assert back.dims == ("y", "x") and back.rio.crs == ALASKA
     np.testing.assert_array_equal(np.isfinite(back.values), ice)
     np.testing.assert_array_equal(back.values[ice], target["surface"].values[ice])
-    stacked = webgm_regrid.to_grid(cells["surface"].expand_dims(time=DAYS), cells)
+    stacked = ebm_firn_regrid.to_grid(cells["surface"].expand_dims(time=DAYS), cells)
     assert stacked.dims == ("time", "y", "x") and stacked.sizes["time"] == 3
 
     with pytest.raises(ValueError, match="no cell has thickness over 500"):
-        webgm_regrid.ice_cells(target, minimum_thickness=500.0)
+        ebm_firn_regrid.ice_cells(target, minimum_thickness=500.0)
 
 
 def test_regrid_is_bilinear_in_the_projection_of_carra2():
@@ -137,8 +137,8 @@ def test_regrid_is_bilinear_in_the_projection_of_carra2():
     Interpolate planes exactly and agree with GDAL's bilinear warp.
     """
     source, target = cutout(), grid()
-    cells = webgm_regrid.ice_cells(target)
-    at = webgm_regrid.regrid(source, cells["x"], cells["y"], ALASKA)
+    cells = ebm_firn_regrid.ice_cells(target)
+    at = ebm_firn_regrid.regrid(source, cells["x"], cells["y"], ALASKA)
     assert at["air_temp"].dims == ("time", "cell") and at["air_temp"].dtype == np.float32
     assert str(at["precipitation"].pint.units) == "kilogram / day / meter ** 2"
 
@@ -154,12 +154,12 @@ def test_regrid_is_bilinear_in_the_projection_of_carra2():
 
     # A grid in place of a list: the points' dimensions are kept.
     xx, yy = xr.broadcast(target["x"], target["y"])
-    on_grid = webgm_regrid.regrid(source, xx.transpose("y", "x"), yy.transpose("y", "x"), ALASKA)
+    on_grid = ebm_firn_regrid.regrid(source, xx.transpose("y", "x"), yy.transpose("y", "x"), ALASKA)
     assert on_grid["air_temp"].dims == ("time", "y", "x")
 
     far = cells["x"] + 50000.0
     with pytest.raises(ValueError, match="285 of 285 points are outside the cut-out"):
-        webgm_regrid.regrid(source, far, cells["y"], ALASKA)
+        ebm_firn_regrid.regrid(source, far, cells["y"], ALASKA)
 
 
 def test_regrid_to_cells_moves_the_weather_to_the_surface_of_the_grid(tmp_path):
@@ -174,16 +174,16 @@ def test_regrid_to_cells_moves_the_weather_to_the_surface_of_the_grid(tmp_path):
     source, target = cutout(), grid()
     path = tmp_path / "carra2_daily.nc"
     source.to_netcdf(path)
-    cells = webgm_regrid.ice_cells(target)
-    raw = webgm_regrid.regrid(source, cells["x"], cells["y"], ALASKA).pint.dequantify()
-    moved = webgm_regrid.regrid_to_cells(
+    cells = ebm_firn_regrid.ice_cells(target)
+    raw = ebm_firn_regrid.regrid(source, cells["x"], cells["y"], ALASKA).pint.dequantify()
+    moved = ebm_firn_regrid.regrid_to_cells(
         path,
         cells,
         lapse_rate=ureg.Quantity(5.0, "delta_degC / km"),
         longwave_gradient=ureg.Quantity(-30.0, "W m^-2 km^-1"),
         precipitation_gradient=ureg.Quantity(0.5, "km^-1"),
     ).pint.dequantify()
-    assert set(webgm_forcing.DAILY_UNITS) <= set(moved.data_vars)
+    assert set(ebm_firn_forcing.DAILY_UNITS) <= set(moved.data_vars)
     rise = (moved["surface"] - raw["orography"]).values
     # The grid is below CARRA2's surface on one side and above it on the other.
     assert rise.min() < -100.0 and rise.max() > 10.0
@@ -205,7 +205,7 @@ def test_regrid_to_cells_moves_the_weather_to_the_surface_of_the_grid(tmp_path):
         np.testing.assert_array_equal(moved[name], raw[name])
 
     # Without gradients the radiation and the precipitation are CARRA2's.
-    plain = webgm_regrid.regrid_to_cells(source, cells).pint.dequantify()
+    plain = ebm_firn_regrid.regrid_to_cells(source, cells).pint.dequantify()
     np.testing.assert_array_equal(plain["longwave_down"], raw["longwave_down"])
     np.testing.assert_array_equal(plain["precipitation"], raw["precipitation"])
     np.testing.assert_allclose(

@@ -17,15 +17,15 @@
 
 
 """
-Daily CARRA2 on the cells of a glacier's grid, for WEB-GM.
+Daily CARRA2 on the cells of a glacier's grid, for EBM-Firn.
 
-A cut-out of :mod:`pism_terra.glacier.webgm_carra2` is on CARRA2's own
+A cut-out of :mod:`pism_terra.glacier.ebm_firn_carra2` is on CARRA2's own
 2.5 km grid; the model runs on the ice of a 100 m grid in another
 projection. This module takes the weather from the one to the other:
 
 - :func:`ice_cells` lists the cells of a grid that carry ice, along a
   ``cell`` dimension, which is how
-  :mod:`pism_terra.glacier.webgm_cells` holds the columns;
+  :mod:`pism_terra.glacier.ebm_firn_cells` holds the columns;
 - :func:`regrid` interpolates the fields of a cut-out to any points, and
   CARRA2's own surface elevation with them. It is
   :meth:`xarray.Dataset.interp` at the points' positions in CARRA2's
@@ -34,7 +34,7 @@ projection. This module takes the weather from the one to the other:
   is ice;
 - :func:`regrid_to_cells` does both and moves the fields from CARRA2's
   surface to the grid's with
-  :func:`pism_terra.glacier.webgm_forcing.move_to_elevation`;
+  :func:`pism_terra.glacier.ebm_firn_forcing.move_to_elevation`;
 - :func:`to_grid` puts values along ``cell`` back on the grid, to look at or to save.
 
 The shortwave radiation is CARRA2's, for its own smooth terrain: no slope,
@@ -51,8 +51,8 @@ import rioxarray  # noqa: F401  # pylint: disable=unused-import
 import xarray as xr
 from pyproj import CRS, Transformer
 
-from pism_terra.glacier import webgm_forcing
-from pism_terra.glacier.webgm import ureg
+from pism_terra.glacier import ebm_firn_forcing
+from pism_terra.glacier.ebm_firn import ureg
 
 
 def ice_cells(
@@ -141,7 +141,7 @@ def regrid(cutout: xr.Dataset, x: xr.DataArray, y: xr.DataArray, crs: CRS | str)
     Parameters
     ----------
     cutout : xarray.Dataset
-        A cut-out of :mod:`pism_terra.glacier.webgm_carra2`, opened with
+        A cut-out of :mod:`pism_terra.glacier.ebm_firn_carra2`, opened with
         ``decode_coords="all"``; with dask chunks the work is put off.
     x, y : xarray.DataArray
         Positions of the points, which share their dimensions: along
@@ -152,7 +152,7 @@ def regrid(cutout: xr.Dataset, x: xr.DataArray, y: xr.DataArray, crs: CRS | str)
     Returns
     -------
     xarray.Dataset
-        The fields of :data:`pism_terra.glacier.webgm_forcing.DAILY_UNITS`,
+        The fields of :data:`pism_terra.glacier.ebm_firn_forcing.DAILY_UNITS`,
         quantified, along ``time`` and the points' dimensions, and CARRA2's
         surface elevation at the points as ``orography``.
 
@@ -171,7 +171,7 @@ def regrid(cutout: xr.Dataset, x: xr.DataArray, y: xr.DataArray, crs: CRS | str)
     )
     if not inside.all():
         raise ValueError(f"{int((~inside).sum())} of {inside.size} points are outside the cut-out")
-    names = list(webgm_forcing.DAILY_UNITS) + ["orography"]
+    names = list(ebm_firn_forcing.DAILY_UNITS) + ["orography"]
     source = cutout[names].drop_vars(["latitude", "longitude", "spatial_ref"], errors="ignore").sortby(["x", "y"])
     at = source.interp(x=xr.DataArray(east, dims=x.dims), y=xr.DataArray(north, dims=x.dims), method="linear")
     at = at.drop_vars(["x", "y"]).assign_coords({name: x.coords[name] for name in x.coords})
@@ -179,7 +179,7 @@ def regrid(cutout: xr.Dataset, x: xr.DataArray, y: xr.DataArray, crs: CRS | str)
         at[name].attrs = {"units": cutout[name].attrs["units"]}
         at[name].encoding.pop("grid_mapping", None)
     at = at.pint.quantify()
-    for name, units in webgm_forcing.DAILY_UNITS.items():
+    for name, units in ebm_firn_forcing.DAILY_UNITS.items():
         at[name] = at[name].pint.to(units)
     return at
 
@@ -197,7 +197,7 @@ def regrid_to_cells(
     Parameters
     ----------
     cutout : xarray.Dataset or Path or str
-        A cut-out of :mod:`pism_terra.glacier.webgm_carra2`, or its file.
+        A cut-out of :mod:`pism_terra.glacier.ebm_firn_carra2`, or its file.
     cells : xarray.Dataset
         The cells, from :func:`ice_cells`.
     lapse_rate : pint.Quantity, optional
@@ -210,7 +210,7 @@ def regrid_to_cells(
     Returns
     -------
     xarray.Dataset
-        The fields of :data:`pism_terra.glacier.webgm_forcing.DAILY_UNITS`,
+        The fields of :data:`pism_terra.glacier.ebm_firn_forcing.DAILY_UNITS`,
         quantified, along ``time`` and ``cell``, moved from CARRA2's surface
         (``orography``) to the grid's (``surface``).
     """
@@ -219,7 +219,7 @@ def regrid_to_cells(
             cutout = opened.load()
     at = regrid(cutout, cells["x"], cells["y"], cells.attrs["crs_wkt"])
     surface = cells["surface"].pint.quantify(cells["surface"].attrs.get("units", "m"))
-    moved = webgm_forcing.move_to_elevation(
+    moved = ebm_firn_forcing.move_to_elevation(
         at, at["orography"], surface, lapse_rate, longwave_gradient, precipitation_gradient
     )
     moved["surface"] = surface

@@ -17,9 +17,9 @@
 
 
 """
-The WEB-GM column step as a compiled kernel, for many columns at once.
+The EBM-Firn column step as a compiled kernel, for many columns at once.
 
-:func:`pism_terra.glacier.webgm_model.step_column` advances one column with
+:func:`pism_terra.glacier.ebm_firn_model.step_column` advances one column with
 NumPy on arrays of a few layers, and most of its time goes into the calls
 and not the arithmetic. This module is the same step written as loops over
 the layers of one column, on arrays of a fixed size, with nothing in it
@@ -28,7 +28,7 @@ runs it over every column of a grid, in parallel where Numba is installed.
 Without Numba the same code runs as plain Python, slowly, which is enough
 to test it.
 
-The physics is that of :mod:`pism_terra.glacier.webgm_model`, statement for
+The physics is that of :mod:`pism_terra.glacier.ebm_firn_model`, statement for
 statement, and the tests hold the two against each other. The one thing done
 differently is the linear solve of the Newton iteration, which here is the
 Thomas algorithm without pivoting.
@@ -49,7 +49,7 @@ A column is a row of each array of the state:
 
 The forcing of a step is ``(cells, len(FORCING))`` and the diagnostics
 ``(cells, len(OUTPUT))``, in the order of those tuples. Everything is in SI
-base units. :mod:`pism_terra.glacier.webgm_cells` packs and unpacks all of this.
+base units. :mod:`pism_terra.glacier.ebm_firn_cells` packs and unpacks all of this.
 """
 
 # The kernel's functions take arrays and numbers only, so that Numba compiles
@@ -126,7 +126,7 @@ FORCING = (
     F_YEAR,
 ) = range(16)
 
-#: Diagnostics of a step, in the order of its columns: the keys of ``webgm_model.OUTPUT_UNITS``.
+#: Diagnostics of a step, in the order of its columns: the keys of ``ebm_firn_model.OUTPUT_UNITS``.
 OUTPUT = (
     "surface_temperature",
     "surface_albedo",
@@ -156,7 +156,7 @@ OUTPUT = (
     "iterations",
 )
 
-#: Settings, in the order of the array :func:`pism_terra.glacier.webgm_cells.pack_settings` makes.
+#: Settings, in the order of the array :func:`pism_terra.glacier.ebm_firn_cells.pack_settings` makes.
 SETTINGS = (
     "ice_albedo",
     "minimum_albedo",
@@ -233,7 +233,7 @@ X_ALBEDO, X_SURFACE_TEMPERATURE, X_EVENT_ALBEDO, X_EVENT_MASS, X_EVENT_DEPTH, X_
 #: layers are merged down to their number.
 SPARE_SLOTS = 2
 
-# The constants of pism_terra.glacier.webgm, as bare numbers.
+# The constants of pism_terra.glacier.ebm_firn, as bare numbers.
 C_ICE = 2117.27
 C_WATER = 4188.0
 L_FUSION = 333600.0
@@ -601,7 +601,7 @@ def _solve_energy(
 
     Newton's method on the enthalpy of every layer, with the step halved
     while it does not reduce the largest residual; see
-    :func:`pism_terra.glacier.webgm_model._solve_energy`.
+    :func:`pism_terra.glacier.ebm_firn_model._solve_energy`.
 
     Parameters
     ----------
@@ -909,7 +909,7 @@ def _aquifer(enthalpy, mass, thickness, porous, squeeze, squeezed, rate, step):
     """
     Let water collect in the firn on the ice, and drain sideways.
 
-    See :func:`pism_terra.glacier.webgm_model._aquifer`.
+    See :func:`pism_terra.glacier.ebm_firn_model._aquifer`.
 
     Parameters
     ----------
@@ -995,7 +995,7 @@ def step_cell(enthalpy, mass, thickness, age, counts, state, recent, forcing, st
     Advance one column by one time step, in place.
 
     The statements are those of
-    :func:`pism_terra.glacier.webgm_model.step_column`, which has the
+    :func:`pism_terra.glacier.ebm_firn_model.step_column`, which has the
     references to the paper.
 
     Parameters
@@ -1093,7 +1093,7 @@ def step_cell(enthalpy, mass, thickness, age, counts, state, recent, forcing, st
     for i in range(porous):
         above += mass[i]
         load = GRAVITY * (above - 0.5 * mass[i])
-        # The water of an aquifer does not stiffen the firn; see webgm_model.
+        # The water of an aquifer does not stiffen the firn; see ebm_firn_model.
         water = liquid[i]
         if aquifer_on and firn_layers > 0:
             water = min(water, _holding_capacity(ice[i] / thickness[i]) * ice[i])

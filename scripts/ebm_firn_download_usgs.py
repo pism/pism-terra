@@ -16,10 +16,10 @@
 # along with PISM; if not, write to the Free Software
 
 """
-Download what the WEB-GM stake scripts need from the USGS Benchmark Glacier Project.
+Download what the EBM-Firn stake scripts need from the USGS Benchmark Glacier Project.
 
 Two ScienceBase releases are fetched into one folder and unpacked where
-``webgm_wolverine_stakes.py`` and ``webgm_gulkana_stakes.py`` look for them:
+``ebm_firn_wolverine_stakes.py`` and ``ebm_firn_gulkana_stakes.py`` look for them:
 
 - the mass-balance data of every benchmark glacier, with the stake
   measurements, to ``<data-dir>/glacier_massBalance_data``;
@@ -28,7 +28,7 @@ Two ScienceBase releases are fetched into one folder and unpacked where
 
 What is already there is not fetched again. Example::
 
-    python scripts/webgm_download_usgs.py --glaciers wolverine gulkana
+    python scripts/ebm_firn_download_usgs.py --glaciers wolverine gulkana
 """
 
 from __future__ import annotations

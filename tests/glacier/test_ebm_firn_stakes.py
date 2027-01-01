@@ -27,8 +27,8 @@ import pytest
 import xarray as xr
 from pyproj import CRS, Transformer
 
-from pism_terra.glacier import webgm_forcing, webgm_model, webgm_stakes
-from pism_terra.glacier.webgm import ureg
+from pism_terra.glacier import ebm_firn_forcing, ebm_firn_model, ebm_firn_stakes
+from pism_terra.glacier.ebm_firn import ureg
 
 START, END = "2018-01-01", "2018-01-11"
 
@@ -89,14 +89,14 @@ def stations() -> dict[int, pd.DataFrame]:
 
 def test_longest_gap():
     """Count the longest run of missing values."""
-    assert webgm_stakes.longest_gap(pd.Series([1.0, 2.0])) == 0
-    assert webgm_stakes.longest_gap(pd.Series([np.nan, 1.0, np.nan, np.nan, np.nan, 2.0, np.nan])) == 3
-    assert webgm_stakes.longest_gap(pd.Series([np.nan, np.nan])) == 2
+    assert ebm_firn_stakes.longest_gap(pd.Series([1.0, 2.0])) == 0
+    assert ebm_firn_stakes.longest_gap(pd.Series([np.nan, 1.0, np.nan, np.nan, np.nan, 2.0, np.nan])) == 3
+    assert ebm_firn_stakes.longest_gap(pd.Series([np.nan, np.nan])) == 2
 
 
 def test_weather_at_takes_each_variable_from_the_station_that_has_it():
     """Interpolate temperature between the stations, and take the rest from the nearest station with a record."""
-    record, sources = webgm_stakes.weather_at(stations(), 1300.0, START, END, options())
+    record, sources = ebm_firn_stakes.weather_at(stations(), 1300.0, START, END, options())
     # 1300 m is nearer the upper station, but that one has a two-day gap: the lower one is the base.
     both = np.r_[0:48, 96:240]
     np.testing.assert_allclose(record["air_temperature"].to_numpy()[both], -7.0)
@@ -110,7 +110,7 @@ def test_weather_at_takes_each_variable_from_the_station_that_has_it():
     # The gauge with the most hours, times the factor.
     np.testing.assert_allclose(record["precipitation"], 1.0)
     assert sources["precipitation"].startswith("1000 m precipitation_weighing, 240 of 240 h")
-    stage, _ = webgm_stakes.weather_at(stations(), 1300.0, START, END, options(gauge="precipitation_stage"))
+    stage, _ = ebm_firn_stakes.weather_at(stations(), 1300.0, START, END, options(gauge="precipitation_stage"))
     np.testing.assert_allclose(stage["precipitation"].to_numpy()[:120], 0.2)
     assert stage["precipitation"].isna().to_numpy()[120:].all()
 
@@ -120,14 +120,14 @@ def test_weather_at_says_what_is_missing():
     records = stations()
     del records[1400]
     with pytest.raises(SystemExit, match="shortwave_down"):
-        webgm_stakes.weather_at(records, 1300.0, START, END, options())
+        ebm_firn_stakes.weather_at(records, 1300.0, START, END, options())
     dry = stations()
     del dry[1000]["relative_humidity"]
-    record, sources = webgm_stakes.weather_at(dry, 1300.0, START, END, options())
+    record, sources = ebm_firn_stakes.weather_at(dry, 1300.0, START, END, options())
     np.testing.assert_allclose(record["relative_humidity"], 0.75)
     assert sources["relative_humidity"].startswith("assumed 0.75")
     with pytest.raises(SystemExit, match="precipitation"):
-        webgm_stakes.weather_at(stations(), 1300.0, START, END, options(gauge="precipitation_disdrometer"))
+        ebm_firn_stakes.weather_at(stations(), 1300.0, START, END, options(gauge="precipitation_disdrometer"))
 
 
 def test_balance_at_and_stake_record(tmp_path):
@@ -141,12 +141,12 @@ def test_balance_at_and_stake_record(tmp_path):
     """
     path = tmp_path / "stakes.csv"
     path.write_text("Year,site_name,spring_date,fall_date,elevation,bw,ba\n2018,B,2018/04/22,,1682,0.95,-0.72\n")
-    row = webgm_stakes.stake_record(path, "B", 2018)
+    row = ebm_firn_stakes.stake_record(path, "B", 2018)
     assert row is not None
     assert row["elevation"] == 1682 and not isinstance(row["fall_date"], str)
-    assert webgm_stakes.stake_record(path, "B", 2017) is None
-    assert np.isnan(webgm_stakes.balance_at(None, row["fall_date"]))
-    assert webgm_stakes.GULKANA.glaciology.name == "Input_Gulkana_Glaciological_Data.csv"
+    assert ebm_firn_stakes.stake_record(path, "B", 2017) is None
+    assert np.isnan(ebm_firn_stakes.balance_at(None, row["fall_date"]))
+    assert ebm_firn_stakes.GULKANA.glaciology.name == "Input_Gulkana_Glaciological_Data.csv"
 
     path.write_text(
         "Year,site_name,spring_date,fall_date,elevation,bw,ba\n"
@@ -156,8 +156,8 @@ def test_balance_at_and_stake_record(tmp_path):
         "2018,T,2018/04/23,2018/09/02,1871,,0.90\n"
         "2017,AU,2017/04/22,2017/09/01,1445,0.5,-2.0\n"
     )
-    assert webgm_stakes.stakes_of(path, 2018) == ["B", "D"]
-    assert not webgm_stakes.stakes_of(path, 2016)
+    assert ebm_firn_stakes.stakes_of(path, 2018) == ["B", "D"]
+    assert not ebm_firn_stakes.stakes_of(path, 2016)
 
 
 def test_combine_stakes():
@@ -175,7 +175,7 @@ def test_combine_stakes():
         attrs={"glacier": "Wolverine", "steps_not_converged": 2},
     )
     table = pd.DataFrame({"stake": ["N", "C"], "elevation": [1001.0, 1294.0], "ba model": [-3.4, -2.1]})
-    combined = webgm_stakes.combine_stakes([first, second], [7, 3], table)
+    combined = ebm_firn_stakes.combine_stakes([first, second], [7, 3], table)
     assert combined["melt"].dims == ("stake_id", "time") and combined.sizes == {"stake_id": 2, "time": 4}
     assert list(combined["stake_id"].values) == [7, 3]
     assert list(combined["stake_name"].values) == ["N", "C"]
@@ -216,32 +216,32 @@ def test_spin_up_and_aquifer_options(tmp_path):
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--lapse-rate", type=float, default=6.5)
-    webgm_stakes.add_spin_up_arguments(parser)
-    webgm_stakes.add_aquifer_arguments(parser)
+    ebm_firn_stakes.add_spin_up_arguments(parser)
+    ebm_firn_stakes.add_aquifer_arguments(parser)
     args = parser.parse_args(
         ["--spin-up", str(path), "--spin-up-years", "1", "--spin-up-loops", "2", "--firn-aquifer"]
         + ["--aquifer-length", "100"]
     )
-    settings = webgm_stakes.aquifer_parameters(args)
+    settings = ebm_firn_stakes.aquifer_parameters(args)
     assert settings["firn_aquifer"] is True and settings["aquifer_length"].to("m").magnitude == 100.0
-    parameters = webgm_model.Parameters(**settings)
+    parameters = ebm_firn_model.Parameters(**settings)
 
     position = (ureg.Quantity(latitude, "degree"), ureg.Quantity(longitude, "degree"), ureg.Quantity(1500.0, "m"))
     # The file ends in 2002: the year before the same day of the last year it reaches is repeated.
-    column, summary = webgm_stakes.spin_up_at(args, position, "2020-05-10 11:00", parameters)
+    column, summary = ebm_firn_stakes.spin_up_at(args, position, "2020-05-10 11:00", parameters)
     assert summary.attrs["spin_up_start"] == "2001-05-10" and summary.attrs["spin_up_end"] == "2002-05-10"
     assert summary.attrs["carra2_cell_elevation_m"] == 1400.0 and summary.attrs["time_step_s"] == 3 * 3600.0
     assert 1 <= summary.attrs["loops"] <= 2 and column.snow_layers > 0
-    row = webgm_stakes.spin_up_row(summary)
+    row = ebm_firn_stakes.spin_up_row(summary)
     assert row["spin up loops"] == summary.attrs["loops"] and row["firn depth"] >= 0.0
 
     elsewhere = (ureg.Quantity(60.4, "degree"), ureg.Quantity(-148.9, "degree"), ureg.Quantity(1000.0, "m"))
     with pytest.raises(SystemExit, match="does not cover 60.400 N, -148.900 E"):
-        webgm_stakes.spin_up_at(args, elsewhere, "2020-05-10", parameters)
+        ebm_firn_stakes.spin_up_at(args, elsewhere, "2020-05-10", parameters)
 
     args.spin_up_years = 5
     with pytest.raises(SystemExit, match="spin-up from 1997-05-10"):
-        webgm_stakes.spin_up_at(args, position, "2020-05-10", parameters)
+        ebm_firn_stakes.spin_up_at(args, position, "2020-05-10", parameters)
 
 
 def test_daily_carra2_is_spread_over_the_hours(tmp_path):
@@ -296,14 +296,14 @@ def test_daily_carra2_is_spread_over_the_hours(tmp_path):
     cut.to_netcdf(path)
 
     site = (ureg.Quantity(latitude, "degree"), ureg.Quantity(longitude, "degree"), ureg.Quantity(1700.0, "m"))
-    daily, _, _, cell = webgm_forcing.carra2_daily_point(path, site[0], site[1])
+    daily, _, _, cell = ebm_firn_forcing.carra2_daily_point(path, site[0], site[1])
     assert cell.to("m").magnitude == 1500.0
     assert float(daily["precipitation"].pint.to("kg m^-2 s^-1").pint.dequantify()[0]) == pytest.approx(1e-4)
     with pytest.raises(ValueError, match="does not cover 60.000 N"):
-        webgm_forcing.carra2_daily_point(path, ureg.Quantity(60.0, "degree"), site[1])
+        ebm_firn_forcing.carra2_daily_point(path, ureg.Quantity(60.0, "degree"), site[1])
 
-    forcing = webgm_forcing.daily_forcing(daily, *site, "2004-06-02", "2004-06-12", source_elevation=cell)
-    assert set(forcing.data_vars) == set(webgm_forcing.FORCING_UNITS)
+    forcing = ebm_firn_forcing.daily_forcing(daily, *site, "2004-06-02", "2004-06-12", source_elevation=cell)
+    assert set(forcing.data_vars) == set(ebm_firn_forcing.FORCING_UNITS)
     frame = forcing.pint.dequantify().to_dataframe()
     assert len(frame) == 240
     by_day = frame.resample("D").mean()
@@ -318,13 +318,13 @@ def test_daily_carra2_is_spread_over_the_hours(tmp_path):
     assert first["shortwave_down"].idxmax().hour in (21, 22) and first["shortwave_down"].max() > 400.0
     assert first["air_temperature"].max() - first["air_temperature"].min() == pytest.approx(6.0, abs=0.1)
     with pytest.raises(ValueError, match="the daily series lacks 2004-07-01"):
-        webgm_forcing.daily_forcing(daily, *site, "2004-06-20", "2004-07-03")
+        ebm_firn_forcing.daily_forcing(daily, *site, "2004-06-20", "2004-07-03")
 
     args = options(carra2_daily=path, diurnal_amplitude=0.0, carra2_bias=True)
-    forcing, sources = webgm_stakes.carra2_daily_at(args, site, "2004-06-02", "2004-06-04")
+    forcing, sources = ebm_firn_stakes.carra2_daily_at(args, site, "2004-06-02", "2004-06-04")
     assert "CARRA2 cell at 1500 m" in sources["shortwave_down"] and "times 2.0" in sources["precipitation"]
     assert "bias corrected" in sources["air_temperature"]
     warmer = forcing["air_temperature"].pint.dequantify().to_series()
     assert (warmer > 274.1 - 1.3 + 1.0).all() and warmer.loc["2004-06-02"].std() < 0.01
     with pytest.raises(SystemExit, match="the daily series lacks"):
-        webgm_stakes.carra2_daily_at(args, site, "2004-06-20", "2004-07-03")
+        ebm_firn_stakes.carra2_daily_at(args, site, "2004-06-20", "2004-07-03")

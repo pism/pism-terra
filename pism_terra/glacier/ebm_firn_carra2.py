@@ -17,7 +17,7 @@
 
 
 """
-Cut daily CARRA2 out around glaciers, for WEB-GM.
+Cut daily CARRA2 out around glaciers, for EBM-Firn.
 
 ``pism-download`` keeps the daily CARRA2 fields as one pan-Arctic file per
 field and year, 4 to 13 GB each. This cuts out of them what a surface
@@ -58,7 +58,7 @@ from pism_terra.domain import create_domain, get_bounds_from_geometry
 from pism_terra.glacier.climate import CARRA2_PROJ, carra2_cutout
 from pism_terra.glacier.s4f_carra2 import load_outline
 
-#: RGI7 complexes of the glaciers WEB-GM is run at: Gulkana, Wolverine and Storglaciären.
+#: RGI7 complexes of the glaciers EBM-Firn is run at: Gulkana, Wolverine and Storglaciären.
 RGI_IDS = ("RGI2000-v7.0-C-01-04024", "RGI2000-v7.0-C-01-05881", "RGI2000-v7.0-C-08-00658")
 
 #: Fields the model cannot run without, by name here: the request of
@@ -348,7 +348,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         Command-line arguments without the program name.
     """
     parser = ArgumentParser(formatter_class=ArgumentDefaultsHelpFormatter)
-    parser.description = "Cut the daily CARRA2 fields WEB-GM needs out around RGI7 glacier complexes."
+    parser.description = "Cut the daily CARRA2 fields EBM-Firn needs out around RGI7 glacier complexes."
     parser.add_argument("--years", type=int, nargs=2, required=True, metavar=("FIRST", "LAST"), help="Inclusive.")
     parser.add_argument("--rgi-ids", nargs="+", default=list(RGI_IDS), help="RGI7 complexes.")
     parser.add_argument(

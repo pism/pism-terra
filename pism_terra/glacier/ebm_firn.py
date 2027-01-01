@@ -20,7 +20,7 @@
 """
 Parameterizations of the Water and Enthalpy Budget-based Glacier mass balance Model.
 
-The physics of WEB-GM (Ding et al., 2017, Water Resources Research 53,
+The physics of EBM-Firn, which is that of WEB-GM (Ding et al., 2017, Water Resources Research 53,
 3146-3178, doi:10.1002/2016WR018865), one function per parameterization.
 Equation numbers in the docstrings are the paper's. This module holds the
 physics only: the implicit energy solve of the paper's Appendix B, the
@@ -138,7 +138,7 @@ _GRAVITY = GRAVITY.magnitude
 _SECONDS_PER_DAY = 86400.0
 
 
-_SI_VALUES: contextvars.ContextVar[bool] = contextvars.ContextVar("webgm_si_values", default=False)
+_SI_VALUES: contextvars.ContextVar[bool] = contextvars.ContextVar("ebm_firn_si_values", default=False)
 
 
 @contextlib.contextmanager
@@ -153,7 +153,7 @@ def si_values() -> Iterator[None]:
     unchanged: a bare value is converted from SI to the units a formula
     expects exactly as a quantity would be.
 
-    This is for the time-stepping loop of :mod:`pism_terra.glacier.webgm_model`,
+    This is for the time-stepping loop of :mod:`pism_terra.glacier.ebm_firn_model`,
     which calls these functions many thousands of times on values whose
     units it has already checked once.
 

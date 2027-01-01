@@ -16,7 +16,7 @@
 # along with PISM; if not, write to the Free Software
 
 """
-Run WEB-GM at mass-balance stakes of a USGS benchmark glacier with its station weather.
+Run EBM-Firn at mass-balance stakes of a USGS benchmark glacier with its station weather.
 
 Each benchmark glacier has two weather stations beside it, and they do not
 measure the same things in every year. For each stake and period the weather
@@ -37,8 +37,8 @@ elevation:
 - longwave down: measured if a station has it, else estimated from
   temperature, humidity and cloud cover.
 
-:func:`main` is what ``scripts/webgm_wolverine_stakes.py`` and
-``scripts/webgm_gulkana_stakes.py`` run. It writes two NetCDF files, the
+:func:`main` is what ``scripts/ebm_firn_wolverine_stakes.py`` and
+``scripts/ebm_firn_gulkana_stakes.py`` run. It writes two NetCDF files, the
 forcing and the model's output, and prints which station each
 variable came from and the modelled balances at the stake's spring and fall
 dates beside the measured ones. The stakes of a run share the two files,
@@ -64,8 +64,8 @@ import pint
 import xarray as xr
 from pyproj import CRS, Transformer
 
-from pism_terra.glacier import webgm_forcing, webgm_model
-from pism_terra.glacier.webgm import ureg
+from pism_terra.glacier import ebm_firn_forcing, ebm_firn_model
+from pism_terra.glacier.ebm_firn import ureg
 
 #: Scale height of the pressure reduction, m.
 SCALE_HEIGHT = 8000.0
@@ -141,7 +141,7 @@ def read_stations(weather: Path, glacier: Glacier) -> dict[int, pd.DataFrame]:
     -------
     dict
         Station elevation to its record, as
-        :func:`pism_terra.glacier.webgm_forcing.read_usgs_station` returns.
+        :func:`pism_terra.glacier.ebm_firn_forcing.read_usgs_station` returns.
         A station whose files have no UTC column is taken to keep Alaska
         Standard Time.
     """
@@ -149,11 +149,11 @@ def read_stations(weather: Path, glacier: Glacier) -> dict[int, pd.DataFrame]:
     for elevation, _, _ in glacier.stations:
         folder = Path(weather).expanduser() / str(elevation) / "LVL2"
         try:
-            records[elevation] = webgm_forcing.read_usgs_station(folder)
+            records[elevation] = ebm_firn_forcing.read_usgs_station(folder)
         except ValueError as error:
             if "utc_offset" not in str(error):
                 raise
-            records[elevation] = webgm_forcing.read_usgs_station(folder, utc_offset=UTC_OFFSET)
+            records[elevation] = ebm_firn_forcing.read_usgs_station(folder, utc_offset=UTC_OFFSET)
         except FileNotFoundError as error:
             raise SystemExit(f"{error}; give the folder that holds the station folders with --weather") from error
     return records
@@ -204,7 +204,7 @@ def weather_at(
     -------
     tuple
         The record over the period, for
-        :func:`pism_terra.glacier.webgm_forcing.station_forcing`, and where
+        :func:`pism_terra.glacier.ebm_firn_forcing.station_forcing`, and where
         each of its columns came from.
     """
     index = pd.date_range(start, end, freq="1h", inclusive="left", name="time")
@@ -303,7 +303,7 @@ def carra2_daily_at(
     Returns
     -------
     tuple
-        The forcing, from :func:`pism_terra.glacier.webgm_forcing.daily_forcing`
+        The forcing, from :func:`pism_terra.glacier.ebm_firn_forcing.daily_forcing`
         of the cell nearest the site, and where each of its variables came from.
 
     Raises
@@ -313,8 +313,8 @@ def carra2_daily_at(
     """
     latitude, longitude, elevation = position
     try:
-        daily, _, _, cell = webgm_forcing.carra2_daily_point(args.carra2_daily, latitude, longitude)
-        forcing = webgm_forcing.daily_forcing(
+        daily, _, _, cell = ebm_firn_forcing.carra2_daily_point(args.carra2_daily, latitude, longitude)
+        forcing = ebm_firn_forcing.daily_forcing(
             daily,
             latitude,
             longitude,
@@ -324,7 +324,7 @@ def carra2_daily_at(
             diurnal_amplitude=ureg.Quantity(args.diurnal_amplitude, "delta_degC"),
             source_elevation=cell,
             lapse_rate=ureg.Quantity(args.lapse_rate, "delta_degC / km"),
-            bias=webgm_forcing.Carra2Bias() if args.carra2_bias else None,
+            bias=ebm_firn_forcing.Carra2Bias() if args.carra2_bias else None,
             precipitation_factor=args.precipitation_factor,
         )
     except ValueError as error:
@@ -487,7 +487,7 @@ def add_aquifer_arguments(parser: argparse.ArgumentParser) -> None:
     parser : argparse.ArgumentParser
         The parser of a stake script.
     """
-    defaults = webgm_model.Parameters()
+    defaults = ebm_firn_model.Parameters()
     group = parser.add_argument_group(
         "firn aquifer", "Let water collect in the firn on the ice and drain sideways, where a stake has firn."
     )
@@ -524,7 +524,7 @@ def aquifer_parameters(args: argparse.Namespace) -> dict[str, Any]:
     Returns
     -------
     dict
-        Keyword arguments of :class:`pism_terra.glacier.webgm_model.Parameters`.
+        Keyword arguments of :class:`pism_terra.glacier.ebm_firn_model.Parameters`.
     """
     return {
         "firn_aquifer": args.firn_aquifer,
@@ -538,13 +538,13 @@ def spin_up_at(
     args: argparse.Namespace,
     position: tuple[pint.Quantity, pint.Quantity, pint.Quantity],
     start: object,
-    parameters: webgm_model.Parameters,
+    parameters: ebm_firn_model.Parameters,
     progress: bool | str = False,
-) -> tuple[webgm_model.Column, xr.Dataset]:
+) -> tuple[ebm_firn_model.Column, xr.Dataset]:
     """
     Spin a column up at a stake with the options of :func:`add_spin_up_arguments`.
 
-    The forcing is :func:`pism_terra.glacier.webgm_forcing.synthetic_forcing`
+    The forcing is :func:`pism_terra.glacier.ebm_firn_forcing.synthetic_forcing`
     of the CARRA2 cell nearest the stake, with the air temperature moved
     from the cell's elevation to the stake's with ``args.lapse_rate``. It
     covers the ``args.spin_up_years`` years that end on the day the run
@@ -558,7 +558,7 @@ def spin_up_at(
         Latitude, longitude and elevation of the stake.
     start : object
         The time the run starts, anything ``pandas.Timestamp`` reads.
-    parameters : pism_terra.glacier.webgm_model.Parameters
+    parameters : pism_terra.glacier.ebm_firn_model.Parameters
         The settings of the model.
     progress : bool or str, optional
         Show a progress bar over the steps of each loop; a string is its label.
@@ -567,7 +567,7 @@ def spin_up_at(
     -------
     tuple
         The column, and the record of the loops as
-        :func:`pism_terra.glacier.webgm_model.spin_up` returns it, with the
+        :func:`pism_terra.glacier.ebm_firn_model.spin_up` returns it, with the
         period in its attributes.
 
     Raises
@@ -590,14 +590,14 @@ def spin_up_at(
             f"{args.spin_up} does not cover {float(latitude.to('degree').magnitude):.3f} N, "
             f"{float(longitude.to('degree').magnitude):.3f} E"
         )
-    monthly, _, _, cell = webgm_forcing.carra2_point(args.spin_up, x, y)
+    monthly, _, _, cell = ebm_firn_forcing.carra2_point(args.spin_up, x, y)
     monthly["precipitation"] = monthly["precipitation"] * args.spin_up_precipitation_factor
     end = pd.Timestamp(start).normalize()
     while end > last:
         end -= pd.DateOffset(years=1)
     begin = end - pd.DateOffset(years=args.spin_up_years)
     try:
-        forcing = webgm_forcing.synthetic_forcing(
+        forcing = ebm_firn_forcing.synthetic_forcing(
             monthly,
             latitude,
             longitude,
@@ -607,11 +607,11 @@ def spin_up_at(
             step=args.spin_up_step,
             source_elevation=cell,
             lapse_rate=ureg.Quantity(args.lapse_rate, "delta_degC / km"),
-            bias=webgm_forcing.Carra2Bias() if args.spin_up_carra2_bias else None,
+            bias=ebm_firn_forcing.Carra2Bias() if args.spin_up_carra2_bias else None,
         )
     except ValueError as error:
         raise SystemExit(f"spin-up from {begin:%Y-%m-%d} to {end:%Y-%m-%d}: {error}") from error
-    column, summary = webgm_model.spin_up(
+    column, summary = ebm_firn_model.spin_up(
         forcing, latitude, longitude, elevation, parameters, maximum_loops=args.spin_up_loops, progress=progress
     )
     summary.attrs.update(
@@ -659,7 +659,7 @@ def main(glacier: Glacier, argv: Sequence[str] | None = None) -> None:
     """
     name = glacier.name.lower()
     parser = argparse.ArgumentParser(
-        description=f"Run WEB-GM at mass-balance stakes of {glacier.name} Glacier with the USGS station weather, "
+        description=f"Run EBM-Firn at mass-balance stakes of {glacier.name} Glacier with the USGS station weather, "
         "and save the forcing and the output of each stake as NetCDF."
     )
     parser.add_argument(
@@ -691,7 +691,7 @@ def main(glacier: Glacier, argv: Sequence[str] | None = None) -> None:
         "--carra2-daily",
         type=Path,
         metavar="FILE",
-        help="Daily CARRA2 cut-out of scripts/webgm_carra2_cutout.py to take the weather from, in place of the "
+        help="Daily CARRA2 cut-out of scripts/ebm_firn_carra2_cutout.py to take the weather from, in place of the "
         "stations: the cell nearest the station nearest the stake in elevation, moved to the stake's elevation.",
     )
     parser.add_argument(
@@ -704,14 +704,14 @@ def main(glacier: Glacier, argv: Sequence[str] | None = None) -> None:
     add_aquifer_arguments(parser)
     parser.add_argument("--weather", type=Path, default=Path(glacier.weather), help="Folder of the station files.")
     parser.add_argument("--glaciology", type=Path, default=glacier.glaciology, help="The glaciological data.")
-    parser.add_argument("--output-dir", type=Path, default=Path(f"webgm_{name}"))
+    parser.add_argument("--output-dir", type=Path, default=Path(f"ebm_firn_{name}"))
     parser.add_argument("--no-progress", action="store_true", help="Show no progress bars.")
     args = parser.parse_args(argv)
     end = args.end or f"{args.year}-10-01"
 
     records = {} if args.carra2_daily else read_stations(args.weather, glacier)
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    parameters = webgm_model.Parameters(
+    parameters = ebm_firn_model.Parameters(
         initial_firn_depth=ureg.Quantity(args.initial_firn_depth, "m"),
         initial_firn_density=ureg.Quantity(args.initial_firn_density, "kg m^-3"),
         minimum_albedo=ureg.Quantity(args.minimum_albedo, "dimensionless"),
@@ -750,7 +750,7 @@ def main(glacier: Glacier, argv: Sequence[str] | None = None) -> None:
                         forcing, sources = carra2_daily_at(args, position, start, end)
                     else:
                         record, sources = weather_at(records, elevation, start, end, args)
-                        forcing = webgm_forcing.station_forcing(
+                        forcing = ebm_firn_forcing.station_forcing(
                             record, *position, start, end, precipitation="precipitation", maximum_gap=args.maximum_gap
                         )
                     break
@@ -766,7 +766,7 @@ def main(glacier: Glacier, argv: Sequence[str] | None = None) -> None:
                 )
                 spin_ups.append(summary)
                 spun = spin_up_row(summary)
-            output = webgm_model.run(
+            output = ebm_firn_model.run(
                 forcing, *position, parameters, column=column, progress=not args.no_progress and f"stake {stake}"
             )
             output.attrs.update(
@@ -812,16 +812,16 @@ def main(glacier: Glacier, argv: Sequence[str] | None = None) -> None:
     # The glaciological data have no number for a site, so the stakes are counted in the order asked for.
     stake_ids = range(len(rows))
     described = table.join(pd.DataFrame(origins))
-    stem = f"webgm_{name}_{args.year}" + ("_carra2" if args.carra2_daily else "")
-    webgm_model.write_netcdf(
+    stem = f"ebm_firn_{name}_{args.year}" + ("_carra2" if args.carra2_daily else "")
+    ebm_firn_model.write_netcdf(
         combine_stakes(forcings, stake_ids, described[["stake", "elevation"]]), args.output_dir / f"{stem}_forcing.nc"
     )
     combined = combine_stakes(outputs, stake_ids, described)
     combined.attrs["stakes_skipped"] = "; ".join(skipped)
-    webgm_model.write_netcdf(webgm_model.per_year(combined), args.output_dir / f"{stem}.nc")
+    ebm_firn_model.write_netcdf(ebm_firn_model.per_year(combined), args.output_dir / f"{stem}.nc")
     if spin_ups:
-        webgm_model.write_netcdf(
-            webgm_model.per_year(combine_stakes(spin_ups, stake_ids, described[["stake", "elevation"]])),
+        ebm_firn_model.write_netcdf(
+            ebm_firn_model.per_year(combine_stakes(spin_ups, stake_ids, described[["stake", "elevation"]])),
             args.output_dir / f"{stem}_spin_up.nc",
         )
     print("m w.e.; winter to the spring date, annual to the fall date of each stake")

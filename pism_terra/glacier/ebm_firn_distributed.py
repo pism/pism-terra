@@ -17,29 +17,29 @@
 
 
 """
-WEB-GM on every ice cell of a glacier's grid, forced with daily CARRA2.
+EBM-Firn on every ice cell of a glacier's grid, forced with daily CARRA2.
 
 :func:`run_distributed` takes a cut-out of
-:mod:`pism_terra.glacier.webgm_carra2` and a grid with a surface elevation
+:mod:`pism_terra.glacier.ebm_firn_carra2` and a grid with a surface elevation
 and an ice thickness, such as a boot file of ``pism-glacier-stage``, and
 runs the model on every cell that carries ice. A day at a time it
 
 1. interpolates the day's CARRA2 to the cells and moves it to the grid's
-   surface (:func:`pism_terra.glacier.webgm_regrid.regrid_to_cells`);
+   surface (:func:`pism_terra.glacier.ebm_firn_regrid.regrid_to_cells`);
 2. spreads the day over the steps and works out what the model needs from
    it (:func:`hourly_rows`), by the rules of
-   :func:`pism_terra.glacier.webgm_forcing.daily_forcing` and
-   :func:`pism_terra.glacier.webgm_model.prepare_forcing`, so a cell gets
+   :func:`pism_terra.glacier.ebm_firn_forcing.daily_forcing` and
+   :func:`pism_terra.glacier.ebm_firn_model.prepare_forcing`, so a cell gets
    what a stake at its place would;
 3. advances every column through the day's steps with the compiled kernel
-   (:mod:`pism_terra.glacier.webgm_kernel`);
+   (:mod:`pism_terra.glacier.ebm_firn_kernel`);
 4. keeps the day's means of the diagnostics, on the grid.
 
 The fields carry the model's names, which are PISM's where PISM has the
 quantity (``climatic_mass_balance``, ``surface_melt_flux``,
 ``surface_runoff_flux``, ``surface_accumulation_flux``, ``surface_albedo``).
 Mass fluxes are saved per year, as PISM writes them (kg m^-2 year^-1;
-:func:`pism_terra.glacier.webgm_model.saved_units`), not per second. An
+:func:`pism_terra.glacier.ebm_firn_model.saved_units`), not per second. An
 output whose name ends in ``.nc`` is written as compressed NetCDF.
 
 The means go to a Zarr store along ``time``, ``y`` and ``x``, a block of
@@ -48,20 +48,20 @@ whole run is ever held: a day of hourly forcing for the 88,621 ice cells
 of the Gulkana complex is 270 MB.
 
 Without a spin-up every column starts as
-:func:`pism_terra.glacier.webgm_model.initialize` makes it, at the mean air
+:func:`pism_terra.glacier.ebm_firn_model.initialize` makes it, at the mean air
 temperature of the run where that is below freezing: no firn, and no snow
 unless the parameters say so. With one (:func:`spin_up_bands`) the cells
 are sorted into bands of elevation, one column per band is run through a
 reference period of the cut-out over and over until its firn and the
 temperature of its ice are steady, as
-:func:`pism_terra.glacier.webgm_model.spin_up` does at a stake, and every
+:func:`pism_terra.glacier.ebm_firn_model.spin_up` does at a stake, and every
 cell starts from the column of its band. A spin-up of every cell would
 cost the run itself once per loop and year; the bands cost next to nothing.
 
 The sun is that of a flat, open surface: slope, aspect and shading do not
 enter.
 
-Run it with ``scripts/webgm_distributed.py``.
+Run it with ``scripts/ebm_firn_distributed.py``.
 """
 
 from __future__ import annotations
@@ -81,11 +81,11 @@ import zarr
 from pyproj import Transformer
 from tqdm.auto import tqdm
 
-from pism_terra.glacier import webgm, webgm_forcing
-from pism_terra.glacier import webgm_kernel as kernel
-from pism_terra.glacier import webgm_model, webgm_regrid
-from pism_terra.glacier.webgm import ureg
-from pism_terra.glacier.webgm_cells import Cells, pack_settings
+from pism_terra.glacier import ebm_firn, ebm_firn_forcing
+from pism_terra.glacier import ebm_firn_kernel as kernel
+from pism_terra.glacier import ebm_firn_model, ebm_firn_regrid
+from pism_terra.glacier.ebm_firn import ureg
+from pism_terra.glacier.ebm_firn_cells import Cells, pack_settings
 
 # pylint: disable=too-many-positional-arguments
 
@@ -118,7 +118,7 @@ def hourly_rows(
     elevation: np.ndarray,
     step: str = "1h",
     diurnal_amplitude: float = 3.0,
-    bias: webgm_forcing.Carra2Bias | None = None,
+    bias: ebm_firn_forcing.Carra2Bias | None = None,
 ) -> tuple[pd.DatetimeIndex, np.ndarray]:
     """
     Spread whole days over the steps, for many cells, as the kernel reads them.
@@ -126,7 +126,7 @@ def hourly_rows(
     Parameters
     ----------
     daily : dict
-        The fields of :data:`pism_terra.glacier.webgm_forcing.DAILY_UNITS`,
+        The fields of :data:`pism_terra.glacier.ebm_firn_forcing.DAILY_UNITS`,
         in those units, ``(days, cells)``, at the cells' own elevation.
     days : pandas.DatetimeIndex
         The days, UTC.
@@ -145,7 +145,7 @@ def hourly_rows(
     -------
     tuple
         The start of every step, and the forcing ``(steps, cells,
-        len(webgm_kernel.FORCING))``; the albedo is NaN, left to the model.
+        len(ebm_firn_kernel.FORCING))``; the albedo is NaN, left to the model.
 
     Raises
     ------
@@ -193,9 +193,9 @@ def hourly_rows(
         return np.broadcast_to(values.mean(axis=1, keepdims=True), shape)
 
     middle = index + pd.Timedelta(step) / 2
-    sun, distance = webgm_forcing.sun_over_cells(middle, latitude, longitude)
+    sun, distance = ebm_firn_forcing.sun_over_cells(middle, latitude, longitude)
     sun = sun.reshape(shape)
-    above = (webgm_forcing.SOLAR_CONSTANT * distance.reshape(len(days), per_day, 1)) * np.maximum(np.sin(sun), 0.0)
+    above = (ebm_firn_forcing.SOLAR_CONSTANT * distance.reshape(len(days), per_day, 1)) * np.maximum(np.sin(sun), 0.0)
     mean_above = above.mean(axis=1, keepdims=True)
     share = np.divide(above, mean_above, out=np.zeros(shape), where=mean_above > 0.0)
     shortwave = of_day("shortwave_down") * share
@@ -204,33 +204,33 @@ def hourly_rows(
     local_hour = middle_hour.reshape(len(days), per_day, 1) + np.asarray(longitude, dtype="float64") / 15.0
     temperature = of_day("air_temp") + diurnal_amplitude * np.cos(2.0 * np.pi * (local_hour - 15.0) / 24.0)
     if bias is not None:
-        temperature = temperature + webgm_forcing.carra2_bias_values(index, elevation, bias).reshape(shape)
+        temperature = temperature + ebm_firn_forcing.carra2_bias_values(index, elevation, bias).reshape(shape)
     humidity = np.clip(of_day("relative_humidity") / 100.0, 0.0, 1.0)
     pressure = of_day("surface_pressure")
     precipitation = of_day("precipitation") / 86400.0
 
     rows = np.full((len(index), cells, len(kernel.FORCING)), np.nan)
-    with webgm.si_values():
-        wet_bulb = webgm.wet_bulb_temperature(temperature, humidity, pressure)
-        snowfall, rainfall = webgm.partition_precipitation(
+    with ebm_firn.si_values():
+        wet_bulb = ebm_firn.wet_bulb_temperature(temperature, humidity, pressure)
+        snowfall, rainfall = ebm_firn.partition_precipitation(
             precipitation, by_day(wet_bulb), by_day(humidity), np.asarray(elevation, dtype="float64")
         )
         clear = above * (0.75 + 2e-5 * np.asarray(elevation, dtype="float64"))
-        cloud = webgm.cloud_fraction(shortwave, clear)
+        cloud = ebm_firn.cloud_fraction(shortwave, clear)
         fields = {
             "air_temperature": temperature,
             "air_pressure": pressure,
             "wind_speed": of_day("wind_speed"),
-            "humidity": webgm.specific_humidity(temperature, humidity, pressure),
-            "air_density": webgm.air_density(pressure, temperature),
+            "humidity": ebm_firn.specific_humidity(temperature, humidity, pressure),
+            "air_density": ebm_firn.air_density(pressure, temperature),
             "shortwave_down": shortwave,
             "longwave_down": of_day("longwave_down"),
             "snowfall": snowfall,
             "rainfall": rainfall,
             "wet_bulb": wet_bulb,
-            "fresh_density": webgm.fresh_snow_density(wet_bulb),
-            "cloud_correction": webgm.cloud_albedo_correction(cloud),
-            "sun_correction": webgm.solar_elevation_albedo_correction(sun),
+            "fresh_density": ebm_firn.fresh_snow_density(wet_bulb),
+            "cloud_correction": ebm_firn.cloud_albedo_correction(cloud),
+            "sun_correction": ebm_firn.solar_elevation_albedo_correction(sun),
         }
     fields["day_of_year"] = np.broadcast_to(
         np.asarray(index.day_of_year, dtype="float64").reshape(-1, per_day, 1), shape
@@ -245,14 +245,14 @@ def hourly_rows(
 
 
 def initial_cells(
-    parameters: webgm_model.Parameters, temperature: np.ndarray, step: float, resolution: float = 0.1
+    parameters: ebm_firn_model.Parameters, temperature: np.ndarray, step: float, resolution: float = 0.1
 ) -> Cells:
     """
     Set up a column for every cell.
 
     Parameters
     ----------
-    parameters : pism_terra.glacier.webgm_model.Parameters
+    parameters : pism_terra.glacier.ebm_firn_model.Parameters
         The settings, with the snow and the firn every column starts with.
     temperature : numpy.ndarray
         Temperature each column starts at, K; above freezing it starts at freezing.
@@ -266,7 +266,7 @@ def initial_cells(
     Cells
         The columns, in the order of the temperatures.
     """
-    settings = webgm_model._Settings.from_parameters(parameters)  # pylint: disable=protected-access
+    settings = ebm_firn_model._Settings.from_parameters(parameters)  # pylint: disable=protected-access
     kelvin = np.asarray(temperature, dtype="float64")
     # Cells at or above freezing share the level above it, which is then made at freezing.
     rounded = np.where(kelvin >= _FREEZING, np.ceil(_FREEZING / resolution), np.round(kelvin / resolution)).astype(
@@ -274,7 +274,7 @@ def initial_cells(
     )
     levels, which = np.unique(rounded, return_inverse=True)
     columns = [
-        webgm_model.initialize(parameters, ureg.Quantity(min(float(level) * resolution, _FREEZING), "K"))
+        ebm_firn_model.initialize(parameters, ureg.Quantity(min(float(level) * resolution, _FREEZING), "K"))
         for level in levels
     ]
     return Cells.from_columns(columns, settings, step).take(which)
@@ -295,7 +295,7 @@ def _daily_at(
     cutout : xarray.Dataset
         The daily CARRA2 cut-out, its times at midnight.
     cells : xarray.Dataset
-        The cells, from :func:`pism_terra.glacier.webgm_regrid.ice_cells`.
+        The cells, from :func:`pism_terra.glacier.ebm_firn_regrid.ice_cells`.
     days : pandas.DatetimeIndex
         The days.
     corrections : dict
@@ -308,8 +308,8 @@ def _daily_at(
     dict
         The daily fields, ``(days, cells)``, at the cells' surface.
     """
-    moved = webgm_regrid.regrid_to_cells(cutout.sel(time=days), cells, **corrections).pint.dequantify()
-    fields = {name: moved[name].transpose("time", "cell").values for name in webgm_forcing.DAILY_UNITS}
+    moved = ebm_firn_regrid.regrid_to_cells(cutout.sel(time=days), cells, **corrections).pint.dequantify()
+    fields = {name: moved[name].transpose("time", "cell").values for name in ebm_firn_forcing.DAILY_UNITS}
     fields["precipitation"] = fields["precipitation"] * precipitation_factor
     return fields
 
@@ -319,7 +319,7 @@ def _mean_air_temperature(
     cells: xr.Dataset,
     days: pd.DatetimeIndex,
     lapse_rate: pint.Quantity,
-    bias: webgm_forcing.Carra2Bias | None,
+    bias: ebm_firn_forcing.Carra2Bias | None,
 ) -> np.ndarray:
     """
     Average the air temperature of the days at each cell.
@@ -345,10 +345,10 @@ def _mean_air_temperature(
     # Interpolation and the move to the surface are linear in the temperature.
     mean = cutout.sel(time=days[:1]).copy()
     mean["air_temp"] = mean["air_temp"].copy(data=cutout["air_temp"].sel(time=days).mean("time").values[None])
-    kelvin = webgm_regrid.regrid_to_cells(mean, cells, lapse_rate=lapse_rate)["air_temp"].pint.dequantify().values[0]
+    kelvin = ebm_firn_regrid.regrid_to_cells(mean, cells, lapse_rate=lapse_rate)["air_temp"].pint.dequantify().values[0]
     if bias is not None:
         elevation = np.asarray(cells["surface"].values, dtype="float64")
-        kelvin = kelvin + webgm_forcing.carra2_bias_values(days, elevation, bias).mean(axis=0)
+        kelvin = kelvin + ebm_firn_forcing.carra2_bias_values(days, elevation, bias).mean(axis=0)
     return kelvin
 
 
@@ -376,7 +376,7 @@ def _firn_and_ice(state: Cells) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         mass[index] = state.mass[index, first:porous].sum()
         depth[index] = state.thickness[index, first:porous].sum()
         layers = slice(porous, porous + state.ice_layers)
-        ice[index] = webgm_model._phases(  # pylint: disable=protected-access
+        ice[index] = ebm_firn_model._phases(  # pylint: disable=protected-access
             state.enthalpy[index, layers], state.mass[index, layers]
         )[2]
     return mass, depth, ice
@@ -387,7 +387,7 @@ def spin_up_bands(
     cells: xr.Dataset,
     start: str,
     end: str,
-    parameters: webgm_model.Parameters | None = None,
+    parameters: ebm_firn_model.Parameters | None = None,
     step: str = "1h",
     band_width: pint.Quantity = ureg.Quantity(25.0, "m"),
     lapse_rate: pint.Quantity = ureg.Quantity(6.5, "delta_degC / km"),
@@ -395,7 +395,7 @@ def spin_up_bands(
     precipitation_gradient: pint.Quantity = ureg.Quantity(0.0, "km^-1"),
     precipitation_factor: float = 1.0,
     diurnal_amplitude: pint.Quantity = ureg.Quantity(3.0, "delta_degC"),
-    bias: webgm_forcing.Carra2Bias | None = None,
+    bias: ebm_firn_forcing.Carra2Bias | None = None,
     maximum_loops: int = 30,
     firn_tolerance: float = 0.01,
     temperature_tolerance: pint.Quantity = ureg.Quantity(0.05, "K"),
@@ -412,7 +412,7 @@ def spin_up_bands(
     are far apart, on a wet and a dry side of a range, so start alike. The loops stop when, from the end of one to
     the end of the next, the mass of the firn and the temperature of every
     ice layer have stopped changing in every band, as in
-    :func:`pism_terra.glacier.webgm_model.spin_up`.
+    :func:`pism_terra.glacier.ebm_firn_model.spin_up`.
 
     The period should be whole years and end at the time of year the run
     that follows starts.
@@ -422,7 +422,7 @@ def spin_up_bands(
     cutout : xarray.Dataset
         A daily CARRA2 cut-out, its times at midnight.
     cells : xarray.Dataset
-        The cells, from :func:`pism_terra.glacier.webgm_regrid.ice_cells`.
+        The cells, from :func:`pism_terra.glacier.ebm_firn_regrid.ice_cells`.
     start, end : str
         First day of the reference period and the day after its last, UTC.
     parameters : Parameters or None, optional
@@ -477,8 +477,8 @@ def spin_up_bands(
     width = float(band_width.to("m").magnitude)
     if width <= 0.0:
         raise ValueError(f"the bands have to have a height, got {width} m")
-    parameters = webgm_model.Parameters() if parameters is None else parameters
-    settings = webgm_model._Settings.from_parameters(parameters)  # pylint: disable=protected-access
+    parameters = ebm_firn_model.Parameters() if parameters is None else parameters
+    settings = ebm_firn_model._Settings.from_parameters(parameters)  # pylint: disable=protected-access
     days = pd.date_range(pd.Timestamp(start).normalize(), pd.Timestamp(end).normalize(), freq="D", inclusive="left")
     missing = days.difference(pd.DatetimeIndex(cutout["time"].values))
     if len(days) == 0 or len(missing):
@@ -527,7 +527,7 @@ def spin_up_bands(
 
     kelvin = np.concatenate([fields["air_temp"] for fields in daily]).mean(axis=0)
     if bias is not None:
-        kelvin = kelvin + webgm_forcing.carra2_bias_values(days, heights, bias).mean(axis=0)
+        kelvin = kelvin + ebm_firn_forcing.carra2_bias_values(days, heights, bias).mean(axis=0)
     if parameters.initial_temperature is not None:
         kelvin = np.full(len(levels), float(parameters.initial_temperature.to("K").magnitude))
     state = initial_cells(parameters, kelvin, seconds)
@@ -594,7 +594,7 @@ def spin_up_bands(
         },
         coords={"band": np.arange(len(levels))},
         attrs={
-            "title": "WEB-GM spin-up by bands of elevation",
+            "title": "EBM-Firn spin-up by bands of elevation",
             "loops": loops,
             "converged": int(steady.all()),
             "years_per_loop": len(days) / 365.25,
@@ -640,7 +640,7 @@ def state_block(state: Cells, when: pd.Timestamp, cells: xr.Dataset) -> xr.Datas
     """
     Put the state of every column on the grid, ready to write.
 
-    Everything :class:`pism_terra.glacier.webgm_cells.Cells` holds is
+    Everything :class:`pism_terra.glacier.ebm_firn_cells.Cells` holds is
     there, with the temperature, liquid water, density, depth and kind of
     each layer worked out from it.
 
@@ -651,7 +651,7 @@ def state_block(state: Cells, when: pd.Timestamp, cells: xr.Dataset) -> xr.Datas
     when : pandas.Timestamp
         The time the state is of.
     cells : xarray.Dataset
-        The cells, from :func:`pism_terra.glacier.webgm_regrid.ice_cells`.
+        The cells, from :func:`pism_terra.glacier.ebm_firn_regrid.ice_cells`.
 
     Returns
     -------
@@ -669,7 +669,7 @@ def state_block(state: Cells, when: pd.Timestamp, cells: xr.Dataset) -> xr.Datas
     used = index < porous + state.ice_layers
     mass = np.where(used, state.mass, 1.0)
     thickness = np.where(used, state.thickness, 1.0)
-    phases = webgm_model._phases  # pylint: disable=protected-access
+    phases = ebm_firn_model._phases  # pylint: disable=protected-access
     _, liquid, temperature, _ = phases(np.where(used, state.enthalpy, 0.0), mass)
     layers = {
         "layer_temperature": temperature,
@@ -712,7 +712,7 @@ def state_block(state: Cells, when: pd.Timestamp, cells: xr.Dataset) -> xr.Datas
             dims=("state_time",) + along + ("cell",),
             coords={"state_time": time},
         )
-        field = webgm_regrid.to_grid(array, cells)
+        field = ebm_firn_regrid.to_grid(array, cells)
         field.attrs = {"units": units, "long_name": long_name}
         field.encoding["chunks"] = (1,) * (field.ndim - 2) + (rows, across)
         return field
@@ -742,7 +742,7 @@ def _grid_block(
     days : pandas.DatetimeIndex
         The days.
     cells : xarray.Dataset
-        The cells, from :func:`pism_terra.glacier.webgm_regrid.ice_cells`.
+        The cells, from :func:`pism_terra.glacier.ebm_firn_regrid.ice_cells`.
     variables : sequence of str
         Names of the variables.
     chunk : int
@@ -755,20 +755,20 @@ def _grid_block(
     """
     block = xr.Dataset(coords={"time": days})
     for position, name in enumerate(variables):
-        units, factor = webgm_model.saved_units(webgm_model.OUTPUT_UNITS[name])
+        units, factor = ebm_firn_model.saved_units(ebm_firn_model.OUTPUT_UNITS[name])
         along = xr.DataArray(
             (means[:, :, position] * factor).astype("float32"), dims=("time", "cell"), coords={"time": days}
         )
-        gridded = webgm_regrid.to_grid(along, cells)
+        gridded = ebm_firn_regrid.to_grid(along, cells)
         gridded.attrs = {
             "units": units,
-            "long_name": webgm_model._LONG_NAMES[name],  # pylint: disable=protected-access
+            "long_name": ebm_firn_model._LONG_NAMES[name],  # pylint: disable=protected-access
             "cell_methods": "time: mean",
         }
         gridded.encoding["chunks"] = (chunk, cells.sizes["grid_y"], cells.sizes["grid_x"])
         block[name] = gridded
     along = xr.DataArray(means[:, :, -1].astype("float32"), dims=("time", "cell"), coords={"time": days})
-    gridded = webgm_regrid.to_grid(along, cells)
+    gridded = ebm_firn_regrid.to_grid(along, cells)
     gridded.attrs = {
         "units": "1",
         "long_name": "steps of the day in which the energy solve did not converge",
@@ -785,7 +785,7 @@ def run_distributed(
     start: str,
     end: str,
     store: Path | str,
-    parameters: webgm_model.Parameters | None = None,
+    parameters: ebm_firn_model.Parameters | None = None,
     step: str = "1h",
     variables: Sequence[str] = VARIABLES,
     lapse_rate: pint.Quantity = ureg.Quantity(6.5, "delta_degC / km"),
@@ -793,7 +793,7 @@ def run_distributed(
     precipitation_gradient: pint.Quantity = ureg.Quantity(0.0, "km^-1"),
     precipitation_factor: float = 1.0,
     diurnal_amplitude: pint.Quantity = ureg.Quantity(3.0, "delta_degC"),
-    bias: webgm_forcing.Carra2Bias | None = None,
+    bias: ebm_firn_forcing.Carra2Bias | None = None,
     write_days: int = 30,
     progress: bool | str = False,
     spin_up: tuple[str, str] | None = None,
@@ -802,12 +802,12 @@ def run_distributed(
     save_state: bool = False,
 ) -> xr.Dataset:
     """
-    Run WEB-GM on the ice of a grid and save daily means as Zarr.
+    Run EBM-Firn on the ice of a grid and save daily means as Zarr.
 
     Parameters
     ----------
     cutout : xarray.Dataset or Path or str
-        A daily CARRA2 cut-out of :mod:`pism_terra.glacier.webgm_carra2`, or its file.
+        A daily CARRA2 cut-out of :mod:`pism_terra.glacier.ebm_firn_carra2`, or its file.
     grid : xarray.Dataset or Path or str
         A grid with ``surface`` and ``thickness`` along ``y`` and ``x`` and a
         reference system, or its file.
@@ -822,7 +822,7 @@ def run_distributed(
     step : str, optional
         Time step, as a pandas frequency that divides the day; three hours at most.
     variables : sequence of str, optional
-        Diagnostics to save, from :data:`pism_terra.glacier.webgm_model.OUTPUT_UNITS`.
+        Diagnostics to save, from :data:`pism_terra.glacier.ebm_firn_model.OUTPUT_UNITS`.
     lapse_rate : pint.Quantity, optional
         Decrease of air temperature with elevation.
     longwave_gradient : pint.Quantity, optional
@@ -869,8 +869,8 @@ def run_distributed(
     unknown = [name for name in variables if name not in kernel.OUTPUT]
     if unknown:
         raise ValueError(f"no output called {unknown}; there are {list(kernel.OUTPUT)}")
-    parameters = webgm_model.Parameters() if parameters is None else parameters
-    settings = webgm_model._Settings.from_parameters(parameters)  # pylint: disable=protected-access
+    parameters = ebm_firn_model.Parameters() if parameters is None else parameters
+    settings = ebm_firn_model._Settings.from_parameters(parameters)  # pylint: disable=protected-access
     if not isinstance(cutout, xr.Dataset):
         with xr.open_dataset(cutout, decode_coords="all") as opened:
             cutout = opened.load()
@@ -884,7 +884,7 @@ def run_distributed(
         raise ValueError(f"the cut-out lacks {len(missing)} of the {len(days)} days from {start} to {end}")
     seconds = pd.Timedelta(step).total_seconds()
 
-    cells = webgm_regrid.ice_cells(grid)
+    cells = ebm_firn_regrid.ice_cells(grid)
     count = cells.sizes["cell"]
     east, north = Transformer.from_crs(cells.attrs["crs_wkt"], "EPSG:4326", always_xy=True).transform(
         cells["x"].values, cells["y"].values
@@ -947,7 +947,7 @@ def run_distributed(
     if store.exists():
         shutil.rmtree(store)
     described = {
-        "title": "WEB-GM, daily means on the ice of the grid",
+        "title": "EBM-Firn, daily means on the ice of the grid",
         "time_step_s": seconds,
         "cells": count,
         "precipitation_factor": precipitation_factor,
@@ -972,9 +972,9 @@ def run_distributed(
         if written:
             block.drop_vars("spatial_ref").to_zarr(store, append_dim="time")
         else:
-            block["surface"] = webgm_regrid.to_grid(cells["surface"], cells)
+            block["surface"] = ebm_firn_regrid.to_grid(cells["surface"], cells)
             if firn_at_start is not None:
-                block["firn_depth_at_start"] = webgm_regrid.to_grid(firn_at_start, cells).assign_attrs(
+                block["firn_depth_at_start"] = ebm_firn_regrid.to_grid(firn_at_start, cells).assign_attrs(
                     firn_at_start.attrs
                 )
             block.to_zarr(store, mode="w")
@@ -987,7 +987,7 @@ def run_distributed(
         held.clear()
         held_days.clear()
 
-    label = progress if isinstance(progress, str) else "WEB-GM"
+    label = progress if isinstance(progress, str) else "EBM-Firn"
     for day in tqdm(days, desc=label, unit="day", disable=not progress):
         _, rows = hourly_rows(
             _daily_at(cutout, cells, pd.DatetimeIndex([day]), corrections, precipitation_factor),
@@ -1030,7 +1030,7 @@ def run_distributed(
         packing = {
             name: {
                 "zlib": True,
-                "complevel": webgm_model.COMPRESSION_LEVEL,
+                "complevel": ebm_firn_model.COMPRESSION_LEVEL,
                 "shuffle": True,
                 "chunksizes": (1,) * (gathered[name].ndim - 2) + gathered[name].shape[-2:],
                 "grid_mapping": "spatial_ref",
@@ -1046,7 +1046,7 @@ def run_distributed(
 
 def main(argv: Sequence[str] | None = None) -> None:
     """
-    Run WEB-GM on a glacier's grid from the command line.
+    Run EBM-Firn on a glacier's grid from the command line.
 
     Parameters
     ----------
@@ -1054,17 +1054,17 @@ def main(argv: Sequence[str] | None = None) -> None:
         Arguments; ``sys.argv`` by default.
     """
     parser = argparse.ArgumentParser(
-        description="Run WEB-GM on every ice cell of a grid with daily CARRA2, and save daily means as Zarr. "
+        description="Run EBM-Firn on every ice cell of a grid with daily CARRA2, and save daily means as Zarr. "
         "Without --spin-up every column starts as bare ice at the run's mean air temperature."
     )
-    parser.add_argument("cutout", type=Path, help="Daily CARRA2 cut-out of scripts/webgm_carra2_cutout.py.")
+    parser.add_argument("cutout", type=Path, help="Daily CARRA2 cut-out of scripts/ebm_firn_carra2_cutout.py.")
     parser.add_argument("grid", type=Path, help="NetCDF with surface and thickness, e.g. a boot file.")
     parser.add_argument("--start", required=True, help="First day, UTC.")
     parser.add_argument("--end", required=True, help="Day after the last, UTC.")
     parser.add_argument(
         "--output",
         type=Path,
-        help="Zarr store, or a NetCDF file if it ends in .nc; webgm_<grid's name>_<start>_<end>.zarr by default.",
+        help="Zarr store, or a NetCDF file if it ends in .nc; ebm_firn_<grid's name>_<start>_<end>.zarr by default.",
     )
     parser.add_argument("--step", default="1h", help="Time step, a pandas frequency that divides the day.")
     parser.add_argument("--variables", nargs="+", default=list(VARIABLES), help="Diagnostics to save.")
@@ -1100,8 +1100,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--no-progress", action="store_true", help="Show no progress bar.")
     args = parser.parse_args(argv)
 
-    output = args.output or Path(f"webgm_{args.grid.stem}_{args.start}_{args.end}.zarr")
-    parameters = webgm_model.Parameters(
+    output = args.output or Path(f"ebm_firn_{args.grid.stem}_{args.start}_{args.end}.zarr")
+    parameters = ebm_firn_model.Parameters(
         minimum_albedo=ureg.Quantity(args.minimum_albedo, "dimensionless"),
         initial_snow_depth=ureg.Quantity(args.initial_snow_depth, "m"),
         initial_snow_density=ureg.Quantity(args.initial_snow_density, "kg m^-3"),
@@ -1121,7 +1121,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             precipitation_gradient=ureg.Quantity(args.precipitation_gradient, "km^-1"),
             precipitation_factor=args.precipitation_factor,
             diurnal_amplitude=ureg.Quantity(args.diurnal_amplitude, "delta_degC"),
-            bias=webgm_forcing.Carra2Bias() if args.carra2_bias else None,
+            bias=ebm_firn_forcing.Carra2Bias() if args.carra2_bias else None,
             write_days=args.write_days,
             progress=not args.no_progress,
             spin_up=tuple(args.spin_up) if args.spin_up else None,

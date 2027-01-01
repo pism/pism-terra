@@ -16,15 +16,17 @@
 # along with PISM; if not, write to the Free Software
 
 """
-Download what ``webgm_gulkana_2024.py`` needs.
+Download what ``ebm_firn_storglaciaren_stakes.py`` needs.
 
-The field data of the 2024 melt season on Gulkana Glacier of Wilson et al.
-(2026): the on-ice weather station, surface height, snow temperature and
-albedo (https://doi.org/10.5281/zenodo.17912539, CC BY 4.0, 11 MB), to
-``gulkana_2024/data``. The stake balance comes from the USGS benchmark data,
-which ``webgm_download_usgs.py`` fetches.
+- The records of the weather station on Storglaciaren, from the Bolin Centre
+  Database (https://doi.org/10.17043/tarfala-storglaciaren-meteorological-3,
+  7 MB), to ``tarfala/weather/storglaciaren``.
+- The *Fluctuations of Glaciers* database of the World Glacier Monitoring
+  Service (https://doi.org/10.5904/wgms-fog-2026-02-10, 39 MB), of which the
+  mass-balance tables are unpacked to ``wgms/DOI-WGMS-FoG-<version>/data``.
 
-What is already there is not fetched again.
+What is already there is not fetched again. Both are open data that ask to
+be cited; see the two addresses.
 """
 
 from __future__ import annotations
@@ -34,7 +36,7 @@ import logging
 from collections.abc import Sequence
 from pathlib import Path
 
-from pism_terra.download import download_gulkana_2024
+from pism_terra.download import WGMS_VERSION, download_tarfala_weather, download_wgms
 
 
 def main(argv: Sequence[str] | None = None) -> None:
@@ -47,11 +49,17 @@ def main(argv: Sequence[str] | None = None) -> None:
         Arguments; ``sys.argv`` by default.
     """
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--data-dir", type=Path, default=Path("gulkana_2024"), help="Folder the data go to.")
+    parser.add_argument("--weather-dir", type=Path, default=Path("tarfala"), help="Folder the weather goes to.")
+    parser.add_argument("--wgms-dir", type=Path, default=Path("wgms"), help="Folder the WGMS database goes to.")
+    parser.add_argument("--wgms-version", default=WGMS_VERSION, help="Version of the database, as in its DOI.")
     parser.add_argument("--force-overwrite", action="store_true", help="Download and unpack again what is there.")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(message)s")
-    print(f"field data: {download_gulkana_2024(args.data_dir, force_overwrite=args.force_overwrite)}")
+
+    weather = download_tarfala_weather(args.weather_dir, force_overwrite=args.force_overwrite)
+    print(f"weather: {weather}, {len(list(weather.glob('*.csv')))} season files")
+    tables = download_wgms(args.wgms_dir, version=args.wgms_version, force_overwrite=args.force_overwrite)
+    print(f"WGMS tables: {tables}")
 
 
 if __name__ == "__main__":

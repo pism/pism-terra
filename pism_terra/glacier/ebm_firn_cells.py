@@ -17,19 +17,19 @@
 
 
 """
-Many WEB-GM columns at once: the state as arrays, for the compiled kernel.
+Many EBM-Firn columns at once: the state as arrays, for the compiled kernel.
 
-:mod:`pism_terra.glacier.webgm_kernel` advances the columns of a grid in
+:mod:`pism_terra.glacier.ebm_firn_kernel` advances the columns of a grid in
 parallel and knows nothing but arrays of bare numbers. This module is what
-stands between it and :mod:`pism_terra.glacier.webgm_model`: it packs
+stands between it and :mod:`pism_terra.glacier.ebm_firn_model`: it packs
 columns and settings into those arrays, unpacks them again, and runs the
 time loop. Example, for columns that all start alike::
 
-    settings = webgm_model._Settings.from_parameters(parameters)
+    settings = ebm_firn_model._Settings.from_parameters(parameters)
     cells = Cells.from_columns([column] * count, settings, step)
     output = run_cells(cells, forcing, step, settings)
 
-with ``forcing`` of shape ``(steps, cells, len(webgm_kernel.FORCING))``,
+with ``forcing`` of shape ``(steps, cells, len(ebm_firn_kernel.FORCING))``,
 from :func:`forcing_rows` for each cell.
 """
 
@@ -41,8 +41,8 @@ from dataclasses import dataclass
 import numpy as np
 from tqdm.auto import tqdm
 
-from pism_terra.glacier import webgm_kernel as kernel
-from pism_terra.glacier.webgm_model import (  # pylint: disable=protected-access
+from pism_terra.glacier import ebm_firn_kernel as kernel
+from pism_terra.glacier.ebm_firn_model import (  # pylint: disable=protected-access
     Column,
     _Settings,
 )
@@ -54,13 +54,13 @@ def pack_settings(settings: _Settings) -> np.ndarray:
 
     Parameters
     ----------
-    settings : pism_terra.glacier.webgm_model._Settings
+    settings : pism_terra.glacier.ebm_firn_model._Settings
         The settings, in SI base units.
 
     Returns
     -------
     numpy.ndarray
-        In the order of :data:`pism_terra.glacier.webgm_kernel.SETTINGS`.
+        In the order of :data:`pism_terra.glacier.ebm_firn_kernel.SETTINGS`.
     """
     values = {name: getattr(settings, name) for name in kernel.SETTINGS if hasattr(settings, name)}
     values.update({name: getattr(settings.compaction, name) for name in kernel.SETTINGS if name not in values})
@@ -73,7 +73,7 @@ def recent_steps(settings: _Settings, step: float) -> int:
 
     Parameters
     ----------
-    settings : pism_terra.glacier.webgm_model._Settings
+    settings : pism_terra.glacier.ebm_firn_model._Settings
         The settings.
     step : float
         Time step, s.
@@ -93,7 +93,7 @@ def forcing_rows(series: dict[str, np.ndarray]) -> np.ndarray:
     Parameters
     ----------
     series : dict
-        What :func:`pism_terra.glacier.webgm_model.prepare_forcing` returns.
+        What :func:`pism_terra.glacier.ebm_firn_model.prepare_forcing` returns.
 
     Returns
     -------
@@ -155,9 +155,9 @@ class Cells:  # pylint: disable=too-many-instance-attributes
 
         Parameters
         ----------
-        columns : sequence of pism_terra.glacier.webgm_model.Column
+        columns : sequence of pism_terra.glacier.ebm_firn_model.Column
             The columns; the same one may be given many times.
-        settings : pism_terra.glacier.webgm_model._Settings
+        settings : pism_terra.glacier.ebm_firn_model._Settings
             The settings.
         step : float
             Time step, s.
@@ -243,7 +243,7 @@ class Cells:  # pylint: disable=too-many-instance-attributes
 
         Returns
         -------
-        pism_terra.glacier.webgm_model.Column
+        pism_terra.glacier.ebm_firn_model.Column
             A copy of its state.
         """
         snow_layers, firn_layers, in_event, firn_year, steps = (int(value) for value in self.counts[index])
@@ -324,7 +324,7 @@ def run_cells(
         ``(steps, cells, len(FORCING))``.
     step : float
         Time step, s.
-    settings : pism_terra.glacier.webgm_model._Settings
+    settings : pism_terra.glacier.ebm_firn_model._Settings
         The settings.
     progress : bool or str, optional
         Show a progress bar, labelled with the string if one is given.
@@ -337,7 +337,7 @@ def run_cells(
     packed = pack_settings(settings)
     ice_thickness = np.ascontiguousarray(settings.ice_thickness, dtype="float64")
     output = np.empty((forcing.shape[0], cells.size, len(kernel.OUTPUT)))
-    label = progress if isinstance(progress, str) else "WEB-GM"
+    label = progress if isinstance(progress, str) else "EBM-Firn"
     for index in tqdm(range(forcing.shape[0]), desc=label, unit="step", disable=not progress):
         output[index] = cells.step(forcing[index], step, packed, ice_thickness)
     return output
