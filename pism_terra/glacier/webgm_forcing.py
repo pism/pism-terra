@@ -32,6 +32,9 @@ module supplies what the model needs around them:
   model adds to CARRA2's 2 m air temperature;
 - :func:`synthetic_forcing`, which turns that monthly series into a
   complete sub-daily forcing;
+- :func:`carra2_daily_point` and :func:`daily_forcing`, which read one cell
+  of a daily CARRA2 cut-out (:mod:`pism_terra.glacier.webgm_carra2`) and
+  spread its days over the hours;
 - :func:`read_usgs_station` and :func:`station_forcing`, which build the
   forcing from the hourly records of a USGS glacier-adjacent weather
   station (https://doi.org/10.5066/P9EUXIPE). No station measures all
@@ -557,6 +560,203 @@ def synthetic_forcing(
         disaggregated = name in ("air_temperature", "precipitation")
         forcing[name].attrs["source"] = "CARRA2 monthly, disaggregated" if disaggregated else "synthetic"
     forcing.attrs["seed"] = seed
+    return forcing
+
+
+#: Fields of a daily CARRA2 cut-out the forcing is made from, and the units they are read in.
+DAILY_UNITS = {
+    "air_temp": "K",
+    "relative_humidity": "percent",
+    "surface_pressure": "Pa",
+    "wind_speed": "m s^-1",
+    "precipitation": "kg m^-2 day^-1",
+    "shortwave_down": "W m^-2",
+    "longwave_down": "W m^-2",
+}
+
+
+def carra2_daily_point(
+    path: Path | str, latitude: pint.Quantity, longitude: pint.Quantity
+) -> tuple[xr.Dataset, pint.Quantity, pint.Quantity, pint.Quantity]:
+    """
+    Read the cell nearest a site of a daily CARRA2 cut-out.
+
+    Parameters
+    ----------
+    path : Path or str
+        A file ``scripts/webgm_carra2_cutout.py`` wrote, with the fields of
+        :data:`DAILY_UNITS` and ``orography`` on CARRA2's projected grid.
+    latitude, longitude : pint.Quantity
+        Position of the site.
+
+    Returns
+    -------
+    tuple
+        The cell's daily series as a quantified dataset, and its latitude,
+        longitude and elevation.
+
+    Raises
+    ------
+    ValueError
+        If the file does not cover the site.
+    """
+    north, east = float(latitude.to("degree").magnitude), float(longitude.to("degree").magnitude)
+    with xr.open_dataset(path, decode_coords="all") as ds:
+        crs = CRS.from_wkt(ds["spatial_ref"].attrs["crs_wkt"])
+        x, y = Transformer.from_crs("EPSG:4326", crs, always_xy=True).transform(east, north)
+        grid_x, grid_y = ds["x"].values, ds["y"].values
+        half = 0.5 * abs(float(grid_x[1] - grid_x[0]))
+        if not (grid_x.min() - half <= x <= grid_x.max() + half and grid_y.min() - half <= y <= grid_y.max() + half):
+            raise ValueError(f"{path} does not cover {north:.3f} N, {east:.3f} E")
+        point = ds.sel(x=x, y=y, method="nearest").load()
+    cell_east, cell_north = Transformer.from_crs(crs, "EPSG:4326", always_xy=True).transform(
+        float(point["x"]), float(point["y"])
+    )
+    daily = xr.Dataset(coords={"time": point["time"].values})
+    for name, units in DAILY_UNITS.items():
+        # The units are CF's ("W m-2") and the CDS's ("m s**-1", "%"), which cf_xarray teaches pint to read.
+        daily[name] = ("time", point[name].values.astype("float64"), {"units": point[name].attrs["units"]})
+    daily = daily.pint.quantify()
+    for name, units in DAILY_UNITS.items():
+        daily[name] = daily[name].pint.to(units)
+    elevation = ureg.Quantity(float(point["orography"]), point["orography"].attrs.get("units", "m"))
+    return daily, ureg.Quantity(cell_north, "degree"), ureg.Quantity(cell_east, "degree"), elevation
+
+
+def daily_forcing(
+    daily: xr.Dataset,
+    latitude: pint.Quantity,
+    longitude: pint.Quantity,
+    elevation: pint.Quantity,
+    start: str,
+    end: str,
+    step: str = "1h",
+    diurnal_amplitude: pint.Quantity = ureg.Quantity(3.0, "delta_degC"),
+    source_elevation: pint.Quantity | None = None,
+    lapse_rate: pint.Quantity = ureg.Quantity(6.5, "delta_degC / km"),
+    bias: Carra2Bias | None = None,
+    precipitation_factor: float = 1.0,
+) -> xr.Dataset:
+    """
+    Spread daily means over the hours to make a sub-daily forcing.
+
+    Every step takes the values of its day, in UTC as the daily means are. The rules:
+
+    - **Shortwave down**: the day's mean is spread as the radiation at the
+      top of the atmosphere is, at the middle of each step, so the sun
+      rises and sets and the day's total is kept.
+    - **Air temperature**: the day's mean plus a cycle that peaks at 15:00
+      local solar time, as in :func:`synthetic_forcing`; its mean over a
+      day is zero. With ``source_elevation`` the means are first moved from
+      there to the site with a constant lapse rate, and with ``bias``
+      :func:`carra2_bias` at the site's elevation is added.
+    - **Air pressure**: moved from ``source_elevation`` to the site with a
+      scale height of 8 km.
+    - **Precipitation**: the day's total at an even rate, times ``precipitation_factor``.
+    - **Relative humidity, wind speed, longwave down**: the day's mean in
+      every step, at the site as at ``source_elevation``.
+
+    Parameters
+    ----------
+    daily : xarray.Dataset
+        Quantified daily fields of :data:`DAILY_UNITS` along ``time``, as
+        :func:`carra2_daily_point` returns.
+    latitude, longitude : pint.Quantity
+        Position of the site.
+    elevation : pint.Quantity
+        Surface elevation of the site.
+    start, end : str
+        First time and the time after the last step, UTC.
+    step : str, optional
+        Time step, as a pandas frequency; three hours at most.
+    diurnal_amplitude : pint.Quantity, optional
+        Half the daily temperature range.
+    source_elevation : pint.Quantity or None, optional
+        Elevation the daily fields refer to, e.g. that of the CARRA2 cell;
+        the site's elevation when None.
+    lapse_rate : pint.Quantity, optional
+        Decrease of air temperature with elevation, used with ``source_elevation``.
+    bias : Carra2Bias or None, optional
+        Coefficients of the correction to CARRA2's 2 m temperature; none is
+        applied when None.
+    precipitation_factor : float, optional
+        Multiplier of the precipitation.
+
+    Returns
+    -------
+    xarray.Dataset
+        The variables of :data:`FORCING_UNITS`, quantified, along ``time``
+        (the start of each step, UTC), each with a ``source``.
+
+    Raises
+    ------
+    ValueError
+        If the daily series does not cover the requested period.
+    """
+    index = pd.date_range(start, end, freq=step, inclusive="left")
+    step_seconds = pd.Timedelta(step).total_seconds()
+    days = pd.DatetimeIndex(daily["time"].values).normalize()
+    day_of_step = days.get_indexer(index.normalize())
+    if (day_of_step < 0).any():
+        missing = index.normalize()[day_of_step < 0]
+        raise ValueError(f"the daily series lacks {missing[0]:%Y-%m-%d} .. {missing[-1]:%Y-%m-%d}")
+
+    def of_day(name: str) -> np.ndarray:
+        """
+        Give every step the value of its day.
+
+        Parameters
+        ----------
+        name : str
+            A field of :data:`DAILY_UNITS`.
+
+        Returns
+        -------
+        numpy.ndarray
+            The values, in the units of :data:`DAILY_UNITS`.
+        """
+        return daily[name].pint.to(DAILY_UNITS[name]).pint.dequantify().values[day_of_step]
+
+    rise = 0.0 if source_elevation is None else float((source_elevation - elevation).to("m").magnitude)
+    kelvin = of_day("air_temp") + lapse_rate.to("delta_degC / m").magnitude * rise
+    if bias is not None:
+        kelvin = kelvin + carra2_bias(index, elevation, bias).pint.dequantify().values
+    middle_hour = index.hour + index.minute / 60.0 + step_seconds / 7200.0
+    local_hour = np.asarray(middle_hour) + longitude.to("degree").magnitude / 15.0
+    kelvin = kelvin + diurnal_amplitude.to("delta_degC").magnitude * np.cos(2.0 * np.pi * (local_hour - 15.0) / 24.0)
+
+    # The sun over whole days, so that a first or last day that is cut keeps its share.
+    whole = pd.date_range(
+        index[0].normalize(), index[-1].normalize() + pd.Timedelta(days=1), freq=step, inclusive="left"
+    )
+    sun = solar_elevation(whole + pd.Timedelta(step) / 2, latitude, longitude)
+    above = pd.Series(top_of_atmosphere_shortwave(whole, sun).pint.dequantify().values, index=whole)
+    mean_of_day = above.groupby(whole.normalize()).transform("mean")
+    share = (above / mean_of_day.where(mean_of_day > 0.0)).fillna(0.0).reindex(index).to_numpy()
+
+    forcing = xr.Dataset(
+        {
+            "air_temperature": _time_array(kelvin, index, "K"),
+            "relative_humidity": _time_array(
+                np.clip(of_day("relative_humidity") / 100.0, 0.0, 1.0), index, "dimensionless"
+            ),
+            "air_pressure": _time_array(of_day("surface_pressure") * np.exp(rise / 8000.0), index, "Pa"),
+            "wind_speed": _time_array(of_day("wind_speed"), index, "m s^-1"),
+            "precipitation": _time_array(
+                of_day("precipitation") * precipitation_factor / 86400.0, index, "kg m^-2 s^-1"
+            ),
+            "shortwave_down": _time_array(of_day("shortwave_down") * share, index, "W m^-2"),
+            "longwave_down": _time_array(of_day("longwave_down"), index, "W m^-2"),
+        }
+    )
+    sources = {
+        "air_temperature": "daily mean, moved to the site, with a daily cycle",
+        "air_pressure": "daily mean, moved to the site",
+        "precipitation": "daily total at an even rate",
+        "shortwave_down": "daily mean, spread as the sun at the top of the atmosphere",
+    }
+    for name in forcing.data_vars:
+        forcing[name].attrs["source"] = sources.get(str(name), "daily mean")
     return forcing
 
 

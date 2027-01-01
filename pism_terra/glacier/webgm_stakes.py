@@ -281,6 +281,61 @@ def weather_at(
     return record, sources
 
 
+def carra2_daily_at(
+    args: argparse.Namespace,
+    position: tuple[pint.Quantity, pint.Quantity, pint.Quantity],
+    start: str,
+    end: str,
+) -> tuple[xr.Dataset, dict[str, str]]:
+    """
+    Make the forcing of a site from a daily CARRA2 cut-out.
+
+    Parameters
+    ----------
+    args : argparse.Namespace
+        ``carra2_daily`` (the file), ``lapse_rate`` (K km^-1),
+        ``precipitation_factor``, ``diurnal_amplitude`` (K) and ``carra2_bias``.
+    position : tuple of pint.Quantity
+        Latitude, longitude and elevation of the site.
+    start, end : str
+        First hour and the hour after the last, UTC.
+
+    Returns
+    -------
+    tuple
+        The forcing, from :func:`pism_terra.glacier.webgm_forcing.daily_forcing`
+        of the cell nearest the site, and where each of its variables came from.
+
+    Raises
+    ------
+    SystemExit
+        If the file does not cover the site or the period.
+    """
+    latitude, longitude, elevation = position
+    try:
+        daily, _, _, cell = webgm_forcing.carra2_daily_point(args.carra2_daily, latitude, longitude)
+        forcing = webgm_forcing.daily_forcing(
+            daily,
+            latitude,
+            longitude,
+            elevation,
+            start,
+            end,
+            diurnal_amplitude=ureg.Quantity(args.diurnal_amplitude, "delta_degC"),
+            source_elevation=cell,
+            lapse_rate=ureg.Quantity(args.lapse_rate, "delta_degC / km"),
+            bias=webgm_forcing.Carra2Bias() if args.carra2_bias else None,
+            precipitation_factor=args.precipitation_factor,
+        )
+    except ValueError as error:
+        raise SystemExit(f"{args.carra2_daily}: {error}") from error
+    where = f"CARRA2 cell at {float(cell.to('m').magnitude):.0f} m"
+    sources = {str(name): f"{where}, {forcing[name].attrs['source']}" for name in forcing.data_vars}
+    sources["air_temperature"] += f", {args.lapse_rate} K/km" + (", bias corrected" if args.carra2_bias else "")
+    sources["precipitation"] += f", times {args.precipitation_factor}"
+    return forcing, sources
+
+
 def stake_record(glaciology: Path, stake: str, year: int) -> pd.Series | None:
     """
     Return a stake's row of the glaciological data.
@@ -632,6 +687,19 @@ def main(glacier: Glacier, argv: Sequence[str] | None = None) -> None:
     parser.add_argument(
         "--minimum-albedo", type=float, default=0.5, help="Lowest albedo ageing snow decays to; the ice's if below it."
     )
+    parser.add_argument(
+        "--carra2-daily",
+        type=Path,
+        metavar="FILE",
+        help="Daily CARRA2 cut-out of scripts/webgm_carra2_cutout.py to take the weather from, in place of the "
+        "stations: the cell nearest the station nearest the stake in elevation, moved to the stake's elevation.",
+    )
+    parser.add_argument(
+        "--diurnal-amplitude", type=float, default=3.0, help="Half the daily range of air temperature, K, with CARRA2."
+    )
+    parser.add_argument(
+        "--carra2-bias", action="store_true", help="Add the S4F correction to CARRA2's 2 m temperature."
+    )
     add_spin_up_arguments(parser)
     add_aquifer_arguments(parser)
     parser.add_argument("--weather", type=Path, default=Path(glacier.weather), help="Folder of the station files.")
@@ -641,7 +709,7 @@ def main(glacier: Glacier, argv: Sequence[str] | None = None) -> None:
     args = parser.parse_args(argv)
     end = args.end or f"{args.year}-10-01"
 
-    records = read_stations(args.weather, glacier)
+    records = {} if args.carra2_daily else read_stations(args.weather, glacier)
     args.output_dir.mkdir(parents=True, exist_ok=True)
     parameters = webgm_model.Parameters(
         initial_firn_depth=ureg.Quantity(args.initial_firn_depth, "m"),
@@ -678,10 +746,13 @@ def main(glacier: Glacier, argv: Sequence[str] | None = None) -> None:
                 starts.insert(0, pd.Timestamp(before["fall_date"]).strftime("%Y-%m-%d"))
             for attempt, start in enumerate(starts):
                 try:
-                    record, sources = weather_at(records, elevation, start, end, args)
-                    forcing = webgm_forcing.station_forcing(
-                        record, *position, start, end, precipitation="precipitation", maximum_gap=args.maximum_gap
-                    )
+                    if args.carra2_daily:
+                        forcing, sources = carra2_daily_at(args, position, start, end)
+                    else:
+                        record, sources = weather_at(records, elevation, start, end, args)
+                        forcing = webgm_forcing.station_forcing(
+                            record, *position, start, end, precipitation="precipitation", maximum_gap=args.maximum_gap
+                        )
                     break
                 except (SystemExit, ValueError) as error:
                     if attempt == len(starts) - 1:
@@ -741,7 +812,7 @@ def main(glacier: Glacier, argv: Sequence[str] | None = None) -> None:
     # The glaciological data have no number for a site, so the stakes are counted in the order asked for.
     stake_ids = range(len(rows))
     described = table.join(pd.DataFrame(origins))
-    stem = f"webgm_{name}_{args.year}"
+    stem = f"webgm_{name}_{args.year}" + ("_carra2" if args.carra2_daily else "")
     combine_stakes(forcings, stake_ids, described[["stake", "elevation"]]).to_netcdf(
         args.output_dir / f"{stem}_forcing.nc"
     )

@@ -69,6 +69,9 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any, TypeAlias
 
+# Before pint_xarray and before any quantity is made: it replaces pint's registry
+# with one that reads the units of CF and the CDS ("W m-2", "m s**-1", "%").
+import cf_xarray.units  # noqa: F401  # pylint: disable=unused-import
 import numpy as np
 import pint
 import pint_xarray

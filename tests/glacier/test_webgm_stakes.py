@@ -27,7 +27,7 @@ import pytest
 import xarray as xr
 from pyproj import CRS, Transformer
 
-from pism_terra.glacier import webgm_model, webgm_stakes
+from pism_terra.glacier import webgm_forcing, webgm_model, webgm_stakes
 from pism_terra.glacier.webgm import ureg
 
 START, END = "2018-01-01", "2018-01-11"
@@ -242,3 +242,89 @@ def test_spin_up_and_aquifer_options(tmp_path):
     args.spin_up_years = 5
     with pytest.raises(SystemExit, match="spin-up from 1997-05-10"):
         webgm_stakes.spin_up_at(args, position, "2020-05-10", parameters)
+
+
+def test_daily_carra2_is_spread_over_the_hours(tmp_path):
+    """
+    Read a cell of a daily cut-out and make the forcing of a site above it.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Pytest's temporary directory.
+    """
+    crs = CRS.from_proj4("+proj=stere +lat_0=90 +lat_ts=90 +lon_0=-30 +R=6371229 +units=m +no_defs")
+    longitude, latitude = -145.4, 63.3
+    x, y = Transformer.from_crs("EPSG:4326", crs, always_xy=True).transform(longitude, latitude)
+    time = pd.date_range("2004-06-01", periods=30, freq="D")
+    shape = (len(time), 2, 2)
+    day = np.arange(len(time), dtype="float64")
+
+    def field(values: np.ndarray, units: str) -> tuple:
+        """
+        Put a daily series on every cell.
+
+        Parameters
+        ----------
+        values : numpy.ndarray
+            One value per day.
+        units : str
+            Units, as the cut-out writes them.
+
+        Returns
+        -------
+        tuple
+            Dimensions, values and attributes of the variable.
+        """
+        return (("time", "y", "x"), np.broadcast_to(values[:, None, None], shape).copy(), {"units": units})
+
+    cut = xr.Dataset(
+        {
+            "air_temp": field(274.0 + 0.1 * day, "K"),
+            "relative_humidity": field(np.full(len(time), 80.0), "%"),
+            "surface_pressure": field(np.full(len(time), 82000.0), "Pa"),
+            "wind_speed": field(4.0 + 0.0 * day, "m s**-1"),
+            "precipitation": field(np.where(day % 5 == 0, 8.64, 0.0), "kg m-2 day-1"),
+            "shortwave_down": field(200.0 + 2.0 * day, "W m-2"),
+            "longwave_down": field(np.full(len(time), 290.0), "W m-2"),
+            "orography": (("y", "x"), np.full((2, 2), 1500.0), {"units": "m"}),
+            "spatial_ref": ((), 0, {"crs_wkt": crs.to_wkt()}),
+        },
+        coords={"time": time, "y": [y - 1250.0, y + 1250.0], "x": [x - 1250.0, x + 1250.0]},
+    )
+    path = tmp_path / "carra2_daily.nc"
+    cut.to_netcdf(path)
+
+    site = (ureg.Quantity(latitude, "degree"), ureg.Quantity(longitude, "degree"), ureg.Quantity(1700.0, "m"))
+    daily, _, _, cell = webgm_forcing.carra2_daily_point(path, site[0], site[1])
+    assert cell.to("m").magnitude == 1500.0
+    assert float(daily["precipitation"].pint.to("kg m^-2 s^-1").pint.dequantify()[0]) == pytest.approx(1e-4)
+    with pytest.raises(ValueError, match="does not cover 60.000 N"):
+        webgm_forcing.carra2_daily_point(path, ureg.Quantity(60.0, "degree"), site[1])
+
+    forcing = webgm_forcing.daily_forcing(daily, *site, "2004-06-02", "2004-06-12", source_elevation=cell)
+    assert set(forcing.data_vars) == set(webgm_forcing.FORCING_UNITS)
+    frame = forcing.pint.dequantify().to_dataframe()
+    assert len(frame) == 240
+    by_day = frame.resample("D").mean()
+    # The day's means are kept: the sun's share and the daily cycle average to one and to nothing.
+    np.testing.assert_allclose(by_day["shortwave_down"], 200.0 + 2.0 * np.arange(1, 11), rtol=1e-12)
+    np.testing.assert_allclose(by_day["air_temperature"], 274.0 + 0.1 * np.arange(1, 11) - 6.5 * 0.2, atol=1e-9)
+    np.testing.assert_allclose(by_day["precipitation"], np.where(np.arange(1, 11) % 5 == 0, 1e-4, 0.0), atol=1e-15)
+    np.testing.assert_allclose(frame["relative_humidity"], 0.8)
+    np.testing.assert_allclose(frame["air_pressure"], 82000.0 * np.exp(-200.0 / 8000.0))
+    first = frame.loc["2004-06-02"]
+    # Local solar time is almost ten hours behind UTC: the sun is highest near 22 UTC and the air warmest near 01.
+    assert first["shortwave_down"].idxmax().hour in (21, 22) and first["shortwave_down"].max() > 400.0
+    assert first["air_temperature"].max() - first["air_temperature"].min() == pytest.approx(6.0, abs=0.1)
+    with pytest.raises(ValueError, match="the daily series lacks 2004-07-01"):
+        webgm_forcing.daily_forcing(daily, *site, "2004-06-20", "2004-07-03")
+
+    args = options(carra2_daily=path, diurnal_amplitude=0.0, carra2_bias=True)
+    forcing, sources = webgm_stakes.carra2_daily_at(args, site, "2004-06-02", "2004-06-04")
+    assert "CARRA2 cell at 1500 m" in sources["shortwave_down"] and "times 2.0" in sources["precipitation"]
+    assert "bias corrected" in sources["air_temperature"]
+    warmer = forcing["air_temperature"].pint.dequantify().to_series()
+    assert (warmer > 274.1 - 1.3 + 1.0).all() and warmer.loc["2004-06-02"].std() < 0.01
+    with pytest.raises(SystemExit, match="the daily series lacks"):
+        webgm_stakes.carra2_daily_at(args, site, "2004-06-20", "2004-07-03")
