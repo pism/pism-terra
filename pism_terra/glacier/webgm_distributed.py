@@ -35,6 +35,13 @@ runs the model on every cell that carries ice. A day at a time it
    (:mod:`pism_terra.glacier.webgm_kernel`);
 4. keeps the day's means of the diagnostics, on the grid.
 
+The fields carry the model's names, which are PISM's where PISM has the
+quantity (``climatic_mass_balance``, ``surface_melt_flux``,
+``surface_runoff_flux``, ``surface_accumulation_flux``, ``surface_albedo``).
+Mass fluxes are saved per year, as PISM writes them (kg m^-2 year^-1;
+:func:`pism_terra.glacier.webgm_model.saved_units`), not per second. An
+output whose name ends in ``.nc`` is written as compressed NetCDF.
+
 The means go to a Zarr store along ``time``, ``y`` and ``x``, a block of
 days at a time, so neither the hourly forcing nor the hourly output of the
 whole run is ever held: a day of hourly forcing for the 88,621 ice cells
@@ -83,16 +90,19 @@ from pism_terra.glacier.webgm_cells import Cells, pack_settings
 # pylint: disable=too-many-positional-arguments
 
 
+#: Endings of an output that is written as NetCDF.
+_NETCDF = (".nc", ".nc4")
+
 #: Diagnostics saved by default.
 VARIABLES = (
-    "surface_mass_balance",
-    "melt",
+    "climatic_mass_balance",
+    "surface_melt_flux",
     "refreeze",
-    "runoff",
-    "snowfall",
+    "surface_runoff_flux",
+    "surface_accumulation_flux",
     "rainfall",
     "sublimation",
-    "albedo",
+    "surface_albedo",
     "surface_temperature",
     "snow_depth",
 )
@@ -451,7 +461,7 @@ def spin_up_bands(
     tuple
         A column for every cell, and a summary along ``band``: ``elevation``,
         ``cells``, ``firn_depth``, ``firn_mass``, ``ice_temperature`` and
-        ``surface_mass_balance`` (mean of the last loop), and ``steady`` (0
+        ``climatic_mass_balance`` (mean of the last loop), and ``steady`` (0
         or 1), with the index of each cell's band as ``band_of_cell`` along
         ``cell`` and the attributes ``loops``, ``converged`` (0 or 1),
         ``years_per_loop`` and ``steps_not_converged``.
@@ -523,7 +533,7 @@ def spin_up_bands(
     state = initial_cells(parameters, kelvin, seconds)
     packed = pack_settings(settings)
     ice_thickness = np.ascontiguousarray(settings.ice_thickness, dtype="float64")
-    balance_at = kernel.OUTPUT.index("surface_mass_balance")
+    balance_at = kernel.OUTPUT.index("climatic_mass_balance")
     iterations = kernel.OUTPUT.index("iterations")
     tolerance = float(temperature_tolerance.to("delta_degC").magnitude)
     amplitude = float(diurnal_amplitude.to("delta_degC").magnitude)
@@ -574,7 +584,7 @@ def spin_up_bands(
                 np.average(ice, weights=settings.ice_thickness, axis=1),
                 {"units": "K", "long_name": "mean temperature of the ice layers"},
             ),
-            "surface_mass_balance": (
+            "climatic_mass_balance": (
                 "band",
                 balance / steps,
                 {"units": "kg m^-2 s^-1", "long_name": "surface mass balance, mean of the last loop"},
@@ -594,6 +604,128 @@ def spin_up_bands(
         },
     )
     return state.take(band_of_cell), summary
+
+
+#: The state saved of each layer, with its units and what it is.
+STATE_LAYERS = {
+    "layer_temperature": ("K", "temperature of the layer"),
+    "layer_liquid_water": ("kg m^-2", "liquid water in the layer"),
+    "layer_mass": ("kg m^-2", "mass of the layer, ice and liquid"),
+    "layer_thickness": ("m", "thickness of the layer"),
+    "layer_density": ("kg m^-3", "mass of the layer over its thickness"),
+    "layer_depth": ("m", "depth of the middle of the layer below the surface"),
+    "layer_type": ("1", "kind of layer: 0 snow, 1 firn, 2 ice"),
+    "layer_age": ("s", "age of the snow or firn of the layer"),
+    "layer_enthalpy": ("J m^-2", "enthalpy of the layer relative to liquid water at the freezing point"),
+}
+
+#: The state saved of each column beside its layers, with its units and what it is.
+STATE_COLUMNS = {
+    "state_snow_layers": ("1", "number of snow layers"),
+    "state_firn_layers": ("1", "number of firn layers"),
+    "state_in_event": ("1", "whether a snowfall event is under way"),
+    "state_firn_year": ("1", "year in which snow was last turned to firn; -1 before the first"),
+    "state_recent_steps": ("1", "steps of recent snowfall kept"),
+    "state_albedo": ("1", "albedo of the snow, before the corrections for cloud and sun"),
+    "state_surface_temperature": ("K", "temperature of the surface layer"),
+    "state_event_albedo": ("1", "albedo under the snow of the snowfall event"),
+    "state_event_mass": ("kg m^-2", "snow of the snowfall event"),
+    "state_event_depth": ("m", "depth of the snow of the snowfall event"),
+    "state_dry_time": ("s", "time since the last snowfall"),
+    "state_surface_height": ("m", "height of the surface above where it was at the start of the run"),
+}
+
+
+def state_block(state: Cells, when: pd.Timestamp, cells: xr.Dataset) -> xr.Dataset:
+    """
+    Put the state of every column on the grid, ready to write.
+
+    Everything :class:`pism_terra.glacier.webgm_cells.Cells` holds is
+    there, with the temperature, liquid water, density, depth and kind of
+    each layer worked out from it.
+
+    Parameters
+    ----------
+    state : Cells
+        The columns.
+    when : pandas.Timestamp
+        The time the state is of.
+    cells : xarray.Dataset
+        The cells, from :func:`pism_terra.glacier.webgm_regrid.ice_cells`.
+
+    Returns
+    -------
+    xarray.Dataset
+        The variables of :data:`STATE_LAYERS` along ``state_time``,
+        ``layer`` (from the surface down; NaN below a column's last
+        layer), ``y`` and ``x``, those of :data:`STATE_COLUMNS` along
+        ``state_time``, ``y`` and ``x``, and ``state_recent_snowfall``
+        along ``state_time``, ``recent_step``, ``y`` and ``x``.
+    """
+    slots = state.mass.shape[1]
+    snow = state.counts[:, kernel.N_SNOW][:, None]
+    porous = snow + state.counts[:, kernel.N_FIRN][:, None]
+    index = np.arange(slots)[None, :]
+    used = index < porous + state.ice_layers
+    mass = np.where(used, state.mass, 1.0)
+    thickness = np.where(used, state.thickness, 1.0)
+    phases = webgm_model._phases  # pylint: disable=protected-access
+    _, liquid, temperature, _ = phases(np.where(used, state.enthalpy, 0.0), mass)
+    layers = {
+        "layer_temperature": temperature,
+        "layer_liquid_water": liquid,
+        "layer_mass": mass,
+        "layer_thickness": thickness,
+        "layer_density": mass / thickness,
+        "layer_depth": np.cumsum(thickness, axis=1) - 0.5 * thickness,
+        "layer_type": np.where(index < snow, 0.0, np.where(index < porous, 1.0, 2.0)),
+        "layer_age": np.where(index < porous, state.age, np.nan),
+        "layer_enthalpy": state.enthalpy,
+    }
+    columns = dict(zip(list(STATE_COLUMNS)[:5], state.counts.T.astype("float64")))
+    columns.update(zip(list(STATE_COLUMNS)[5:], state.state.T))
+    time = pd.DatetimeIndex([when])
+    rows, across = cells.sizes["grid_y"], cells.sizes["grid_x"]
+
+    def gridded(values: np.ndarray, along: tuple[str, ...], units: str, long_name: str) -> xr.DataArray:
+        """
+        Put values along ``cell`` on the grid at the state's time.
+
+        Parameters
+        ----------
+        values : numpy.ndarray
+            ``(cells,)`` or ``(cells, n)``.
+        along : tuple of str
+            Name of the second dimension, if there is one.
+        units : str
+            Units.
+        long_name : str
+            What it is.
+
+        Returns
+        -------
+        xarray.DataArray
+            Along ``state_time``, the second dimension, ``y`` and ``x``.
+        """
+        array = xr.DataArray(
+            np.asarray(values, dtype="float32").T[None],
+            dims=("state_time",) + along + ("cell",),
+            coords={"state_time": time},
+        )
+        field = webgm_regrid.to_grid(array, cells)
+        field.attrs = {"units": units, "long_name": long_name}
+        field.encoding["chunks"] = (1,) * (field.ndim - 2) + (rows, across)
+        return field
+
+    block = xr.Dataset(coords={"state_time": time})
+    for name, (units, long_name) in STATE_LAYERS.items():
+        block[name] = gridded(np.where(used, layers[name], np.nan), ("layer",), units, long_name)
+    for name, (units, long_name) in STATE_COLUMNS.items():
+        block[name] = gridded(columns[name], (), units, long_name)
+    block["state_recent_snowfall"] = gridded(
+        state.recent, ("recent_step",), "kg m^-2", "snowfall of the latest steps, in the order the model keeps it"
+    )
+    return block
 
 
 def _grid_block(
@@ -623,10 +755,13 @@ def _grid_block(
     """
     block = xr.Dataset(coords={"time": days})
     for position, name in enumerate(variables):
-        along = xr.DataArray(means[:, :, position].astype("float32"), dims=("time", "cell"), coords={"time": days})
+        units, factor = webgm_model.saved_units(webgm_model.OUTPUT_UNITS[name])
+        along = xr.DataArray(
+            (means[:, :, position] * factor).astype("float32"), dims=("time", "cell"), coords={"time": days}
+        )
         gridded = webgm_regrid.to_grid(along, cells)
         gridded.attrs = {
-            "units": webgm_model.OUTPUT_UNITS[name],
+            "units": units,
             "long_name": webgm_model._LONG_NAMES[name],  # pylint: disable=protected-access
             "cell_methods": "time: mean",
         }
@@ -664,6 +799,7 @@ def run_distributed(
     spin_up: tuple[str, str] | None = None,
     spin_up_loops: int = 30,
     band_width: pint.Quantity = ureg.Quantity(25.0, "m"),
+    save_state: bool = False,
 ) -> xr.Dataset:
     """
     Run WEB-GM on the ice of a grid and save daily means as Zarr.
@@ -678,7 +814,9 @@ def run_distributed(
     start, end : str
         First day and the day after the last, UTC.
     store : Path or str
-        The Zarr store to write; one that is there is replaced.
+        The Zarr store to write, or, if it ends in ``.nc``, the NetCDF
+        file; what is there is replaced. A NetCDF file is made from a
+        Zarr store beside it that is removed afterwards.
     parameters : Parameters or None, optional
         The settings; the defaults when None.
     step : str, optional
@@ -709,11 +847,15 @@ def run_distributed(
         Most loops of the spin-up.
     band_width : pint.Quantity, optional
         Height of the spin-up's bands of elevation.
+    save_state : bool, optional
+        Also save the state of every column, layer by layer
+        (:func:`state_block`), each time the days held are written: every
+        ``write_days`` days and at the end of the run, along ``state_time``.
 
     Returns
     -------
     xarray.Dataset
-        The store, opened: the daily means of ``variables`` along ``time``
+        The store or file, opened: the daily means of ``variables`` along ``time``
         (the day), ``y`` and ``x``, NaN where there is no ice, the number of
         steps of each day whose energy solve failed at each cell as
         ``steps_not_converged``, the grid's ``surface`` and, after a
@@ -799,7 +941,9 @@ def run_distributed(
     ice_thickness = np.ascontiguousarray(settings.ice_thickness, dtype="float64")
     picked = [kernel.OUTPUT.index(name) for name in variables]
     iterations = kernel.OUTPUT.index("iterations")
-    store = Path(store)
+    target = Path(store)
+    # NetCDF cannot be appended to a block at a time as simply: gather in Zarr, convert at the end.
+    store = target.with_name(target.name + ".zarr") if target.suffix in _NETCDF else target
     if store.exists():
         shutil.rmtree(store)
     described = {
@@ -814,6 +958,7 @@ def run_distributed(
     }
     held: list[np.ndarray] = []
     held_days: list[pd.Timestamp] = []
+    states: list[pd.Timestamp] = []
     failed, written, began = 0, False, clock.time()
 
     def flush() -> None:
@@ -834,6 +979,11 @@ def run_distributed(
                 )
             block.to_zarr(store, mode="w")
             written = True
+        if save_state:
+            snapshot = state_block(state, held_days[-1] + pd.Timedelta(days=1), cells).drop_vars("spatial_ref")
+            snapshot.attrs = described
+            snapshot.to_zarr(store, **({"append_dim": "state_time"} if states else {"mode": "a"}))
+            states.append(held_days[-1])
         held.clear()
         held_days.clear()
 
@@ -870,7 +1020,28 @@ def run_distributed(
     }
     zarr.open_group(store, mode="r+").attrs.update(summary)
     zarr.consolidate_metadata(store)
-    return xr.open_zarr(store, decode_coords="all")
+    if store == target:
+        return xr.open_zarr(store, decode_coords="all")
+    with xr.open_zarr(store, decode_coords="all") as gathered:
+        for name in gathered.variables:
+            gathered[name].encoding.pop("chunks", None)
+            gathered[name].encoding.pop("preferred_chunks", None)
+        # A chunk is one field on the grid: a day, or a layer of a state.
+        packing = {
+            name: {
+                "zlib": True,
+                "complevel": webgm_model.COMPRESSION_LEVEL,
+                "shuffle": True,
+                "chunksizes": (1,) * (gathered[name].ndim - 2) + gathered[name].shape[-2:],
+                "grid_mapping": "spatial_ref",
+            }
+            for name in gathered.data_vars
+            if gathered[name].dims[-2:] == ("y", "x")
+        }
+        target.unlink(missing_ok=True)
+        gathered.to_netcdf(target, encoding=packing)
+    shutil.rmtree(store)
+    return xr.open_dataset(target, decode_coords="all")
 
 
 def main(argv: Sequence[str] | None = None) -> None:
@@ -890,7 +1061,11 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("grid", type=Path, help="NetCDF with surface and thickness, e.g. a boot file.")
     parser.add_argument("--start", required=True, help="First day, UTC.")
     parser.add_argument("--end", required=True, help="Day after the last, UTC.")
-    parser.add_argument("--output", type=Path, help="Zarr store; webgm_<grid's name>_<start>_<end>.zarr by default.")
+    parser.add_argument(
+        "--output",
+        type=Path,
+        help="Zarr store, or a NetCDF file if it ends in .nc; webgm_<grid's name>_<start>_<end>.zarr by default.",
+    )
     parser.add_argument("--step", default="1h", help="Time step, a pandas frequency that divides the day.")
     parser.add_argument("--variables", nargs="+", default=list(VARIABLES), help="Diagnostics to save.")
     parser.add_argument("--lapse-rate", type=float, default=6.5, help="K per km.")
@@ -907,6 +1082,12 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--initial-snow-depth", type=float, default=0.0, help="Metres of snow on every cell.")
     parser.add_argument("--initial-snow-density", type=float, default=400.0, help="Density of that snow, kg m^-3.")
     parser.add_argument("--write-days", type=int, default=30, help="Days held in memory between writes.")
+    parser.add_argument(
+        "--save-state",
+        action="store_true",
+        help="Also save the state of every column, layer by layer (temperature, liquid water, density, ...), "
+        "at each write: every --write-days days and at the end of the run.",
+    )
     parser.add_argument(
         "--spin-up",
         nargs=2,
@@ -946,6 +1127,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             spin_up=tuple(args.spin_up) if args.spin_up else None,
             spin_up_loops=args.spin_up_loops,
             band_width=ureg.Quantity(args.spin_up_band, "m"),
+            save_state=args.save_state,
         )
     except ValueError as error:
         raise SystemExit(str(error)) from error
@@ -960,7 +1142,13 @@ def main(argv: Sequence[str] | None = None) -> None:
             f"spin-up of {attrs['spin_up_bands']} bands: {steady} after {attrs['spin_up_loops']} loops "
             f"in {attrs['spin_up_time_s']:.0f} s"
         )
-    if "surface_mass_balance" in result:
-        balance = float(result["surface_mass_balance"].mean(("y", "x")).sum()) * 86400.0 / 1000.0
+    if "climatic_mass_balance" in result:
+        balance_units = result["climatic_mass_balance"].attrs["units"]
+        # Daily means of a rate, each lasting a day; a metre of water is 1000 kg m^-2.
+        rate = ureg.Quantity(float(result["climatic_mass_balance"].mean(("y", "x")).sum()), balance_units)
+        balance = float((rate * ureg.Quantity(1.0, "day")).to("kg m^-2").magnitude) / 1000.0
         print(f"mean surface mass balance of the ice over the run: {balance:+.2f} m w.e.")
-    print(f"daily means of {', '.join(args.variables)} in {output}")
+    saved = [name for name in result.data_vars if result[name].dims == ("time", "y", "x")]
+    print(f"daily means of {', '.join(saved)} in {output}")
+    if "state_time" in result.dims:
+        print(f"the state of every column at {result.sizes['state_time']} times along state_time")

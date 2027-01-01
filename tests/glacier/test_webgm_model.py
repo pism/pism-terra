@@ -171,15 +171,15 @@ def test_temperate_ice_melts_at_the_rate_the_sensible_heat_flux_sets():
     np.testing.assert_allclose(out["longwave_net"].values, 0.0, atol=1e-9)
     # Specific humidity is not exactly linear in relative humidity, so the latent flux is small, not zero.
     assert np.abs(out["latent_heat_flux"].values).max() < 0.02 * float(flux.to("W m^-2").magnitude)
-    np.testing.assert_allclose(out["melt"].values, expected, rtol=0.02)
+    np.testing.assert_allclose(out["surface_melt_flux"].values, expected, rtol=0.02)
     # The melt runs off; the residual latent flux adds a trace of sublimation to the loss.
-    lost = out["runoff"].values + out["sublimation"].values
-    np.testing.assert_allclose(lost, out["melt"].values, rtol=1e-3)
+    lost = out["surface_runoff_flux"].values + out["sublimation"].values
+    np.testing.assert_allclose(lost, out["surface_melt_flux"].values, rtol=1e-3)
     np.testing.assert_allclose(out["surface_temperature"].values, T_FREEZE)
-    np.testing.assert_allclose(out["albedo"].values[0], 0.3 + 0.00449 + 0.229)
+    np.testing.assert_allclose(out["surface_albedo"].values[0], 0.3 + 0.00449 + 0.229)
     # The ice column keeps its depth: what melts at the top is supplied at the bottom.
     np.testing.assert_allclose(out["ice_supply"].values, lost, rtol=1e-6)
-    np.testing.assert_allclose(out["surface_mass_balance"].values, -lost, rtol=1e-6)
+    np.testing.assert_allclose(out["climatic_mass_balance"].values, -lost, rtol=1e-6)
 
 
 def test_a_column_in_equilibrium_stays_put():
@@ -190,7 +190,7 @@ def test_a_column_in_equilibrium_stays_put():
     )
     out = run(forcing, initial_temperature=Q(cold, "K"))
     np.testing.assert_allclose(out["surface_temperature"].values, cold, atol=1e-3)
-    for name in ("melt", "runoff", "refreeze", "snowfall", "rainfall"):
+    for name in ("surface_melt_flux", "surface_runoff_flux", "refreeze", "surface_accumulation_flux", "rainfall"):
         np.testing.assert_allclose(out[name].values, 0.0, atol=1e-12)
     assert np.abs(out["sublimation"].values).max() < 1e-8
     assert np.abs(out["sensible_heat_flux"].values).max() < 1e-2
@@ -208,9 +208,9 @@ def test_snow_accumulates_on_cold_ice_and_brightens_it():
         longwave_down=SIGMA * cold**4,
     )
     out = run(forcing, initial_temperature=Q(cold, "K"))
-    np.testing.assert_allclose(out["snowfall"].values, rate)
+    np.testing.assert_allclose(out["surface_accumulation_flux"].values, rate)
     np.testing.assert_allclose(out["rainfall"].values, 0.0, atol=1e-15)
-    np.testing.assert_allclose(out["runoff"].values, 0.0, atol=1e-12)
+    np.testing.assert_allclose(out["surface_runoff_flux"].values, 0.0, atol=1e-12)
     sublimed = float(out["sublimation"].sum()) * 3600.0
     np.testing.assert_allclose(out["snow_mass"].values[-1], rate * 72 * 3600.0 - sublimed, rtol=1e-9)
     assert abs(sublimed) < 0.05 * rate * 72 * 3600.0
@@ -228,10 +228,10 @@ def test_snow_accumulates_on_cold_ice_and_brightens_it():
     cover = webgm.snow_cover_fraction(fallen / density)
     expected = float(webgm.snowfall_basic_albedo(new, Q(0.3, ""), cover).magnitude)
     assert 0.6 < expected < 0.8
-    np.testing.assert_allclose(out["albedo"].values[10], expected + 0.229 + 0.00449, rtol=1e-9)
+    np.testing.assert_allclose(out["surface_albedo"].values[10], expected + 0.229 + 0.00449, rtol=1e-9)
     # A day later the snow is deep, and with the night correction the albedo reaches its ceiling.
-    np.testing.assert_allclose(out["albedo"].values[34], 1.0)
-    assert float(out["albedo"].min()) > 0.3
+    np.testing.assert_allclose(out["surface_albedo"].values[34], 1.0)
+    assert float(out["surface_albedo"].min()) > 0.3
 
 
 def test_rain_on_cold_ice_freezes():
@@ -240,7 +240,7 @@ def test_rain_on_cold_ice_freezes():
     forcing = constant_forcing(steps=6, air_temperature=278.15, relative_humidity=0.6, precipitation=2e-4)
     out = run(forcing, initial_temperature=Q(cold, "K"))
     np.testing.assert_allclose(out["rainfall"].values, 2e-4)
-    np.testing.assert_allclose(out["runoff"].values[0], 0.0, atol=1e-12)
+    np.testing.assert_allclose(out["surface_runoff_flux"].values[0], 0.0, atol=1e-12)
     assert out["refreeze"].values[0] > 0
     assert out["surface_temperature"].values[0] > cold
     assert out["ice_supply"].values[0] < 0  # the thickened ice is trimmed at the bottom
@@ -257,9 +257,9 @@ def test_meltwater_is_held_and_refrozen_by_snow():
     forcing["longwave_down"] = xr.DataArray(sky, dims="time", coords={"time": time}).pint.quantify("W m^-2")
     out = run(forcing, initial_temperature=Q(258.15, "K"), initial_snow_depth=Q(1.0, "m"))
     step = 3600.0
-    melt = float(out["melt"].sum()) * step
+    melt = float(out["surface_melt_flux"].sum()) * step
     refreeze = float(out["refreeze"].sum()) * step
-    runoff = float(out["runoff"].sum()) * step
+    runoff = float(out["surface_runoff_flux"].sum()) * step
     assert melt > 1.0
     assert refreeze > 0.5 * melt
     assert runoff < 0.5 * melt
@@ -348,15 +348,21 @@ def test_a_year_closes_its_budgets(year):
     _, out = year
     step = out.attrs["time_step_s"]
     assert step == 3 * 3600
-    assert float(out["snowfall"].sum()) > 0 and float(out["rainfall"].sum()) > 0
-    assert float(out["melt"].sum()) > 0 and float(out["refreeze"].sum()) > 0
+    assert float(out["surface_accumulation_flux"].sum()) > 0 and float(out["rainfall"].sum()) > 0
+    assert float(out["surface_melt_flux"].sum()) > 0 and float(out["refreeze"].sum()) > 0
     assert float(out["snow_depth"].max()) > 0.2 and float(out["snow_depth"].min()) == 0.0
     assert out.attrs["steps_not_converged"] == 0
     np.testing.assert_allclose(out["mass_residual"].values, 0.0, atol=1e-9)
     # Fluxes of order 1e6 J m^-2 a step; the solve stops at 1 J m^-2 a layer.
     assert np.abs(out["energy_residual"].values).max() < 30.0
     total = step * float(
-        (out["snowfall"] + out["rainfall"] - out["sublimation"] - out["runoff"] - out["surface_mass_balance"]).sum()
+        (
+            out["surface_accumulation_flux"]
+            + out["rainfall"]
+            - out["sublimation"]
+            - out["surface_runoff_flux"]
+            - out["climatic_mass_balance"]
+        ).sum()
     )
     np.testing.assert_allclose(total, 0.0, atol=1e-6)
 
@@ -373,8 +379,17 @@ def test_a_year_stays_physical(year):
     _, out = year
     assert float(out["surface_temperature"].max()) <= T_FREEZE + 1e-9
     assert float(out["surface_temperature"].min()) > 200.0
-    assert 0.0 <= float(out["albedo"].min()) and float(out["albedo"].max()) <= 1.0
-    for name in ("snow_depth", "snow_mass", "melt", "refreeze", "runoff", "snowfall", "rainfall", "shortwave_net"):
+    assert 0.0 <= float(out["surface_albedo"].min()) and float(out["surface_albedo"].max()) <= 1.0
+    for name in (
+        "snow_depth",
+        "snow_mass",
+        "surface_melt_flux",
+        "refreeze",
+        "surface_runoff_flux",
+        "surface_accumulation_flux",
+        "rainfall",
+        "shortwave_net",
+    ):
         assert float(out[name].min()) >= -1e-12, name
     # There is no water table without a firn aquifer.
     names = [name for name in webgm_model.OUTPUT_UNITS if name != "water_table_depth"]
@@ -450,7 +465,7 @@ def test_old_snow_becomes_firn_when_the_accumulation_season_starts():
     forcing = late_summer_forcing()
     out = run(forcing, initial_snow_depth=Q(1.0, "m"))
     firn = out["firn_mass"].values
-    fallen = np.cumsum(out["snowfall"].values) * out.attrs["time_step_s"]
+    fallen = np.cumsum(out["surface_accumulation_flux"].values) * out.attrs["time_step_s"]
     assert out.attrs["steps_not_converged"] == 0
     np.testing.assert_allclose(out["mass_residual"].values, 0.0, atol=1e-9)
     assert np.abs(out["energy_residual"].values).max() < 30.0
@@ -504,7 +519,7 @@ def test_firn_compacts_and_joins_the_ice_at_the_density_of_ice():
     assert len(thickness) == 5 and np.all(np.diff(thickness) < 0)
     # At the surface firn has its own albedo.
     ice = run(forcing, ice_albedo=Q(0.4, "dimensionless"), initial_temperature=Q(-2.0, "degC"))
-    np.testing.assert_allclose(out["albedo"].values, ice["albedo"].values)
+    np.testing.assert_allclose(out["surface_albedo"].values, ice["surface_albedo"].values)
 
     dense = run(
         forcing.isel(time=slice(0, 4)), initial_firn_depth=Q(2.0, "m"), initial_firn_density=Q(905.0, "kg m^-3")
@@ -543,8 +558,8 @@ def test_a_given_albedo_replaces_the_modelled_one():
     given[12:] = np.nan
     forcing["albedo"] = ("time", given, {"units": "1"})
     out = run(forcing)
-    np.testing.assert_allclose(out["albedo"][:12], 0.8)
-    np.testing.assert_allclose(out["albedo"][12:], own["albedo"][12:])
+    np.testing.assert_allclose(out["surface_albedo"][:12], 0.8)
+    np.testing.assert_allclose(out["surface_albedo"][12:], own["surface_albedo"][12:])
     shortwave = forcing["shortwave_down"].pint.dequantify().to_numpy()
     np.testing.assert_allclose(out["shortwave_net"][:12], 0.2 * shortwave[:12], atol=1e-9)
     assert np.abs(out["energy_residual"]).max() < 1.0
@@ -565,8 +580,8 @@ def test_output_carries_units(year):
     """
     _, out = year
     quantified = out.pint.quantify()
-    assert quantified["melt"].pint.units == ureg.Unit("kg m^-2 s^-1")
-    balance = (quantified["surface_mass_balance"].mean() / webgm.RHO_WATER).pint.to("m / year")
+    assert quantified["surface_melt_flux"].pint.units == ureg.Unit("kg m^-2 s^-1")
+    balance = (quantified["climatic_mass_balance"].mean() / webgm.RHO_WATER).pint.to("m / year")
     assert np.isfinite(float(balance.pint.dequantify()))
 
 
@@ -587,7 +602,9 @@ def test_forcing_with_units_attributes_runs_like_a_quantified_one():
     plain["air_temperature"].attrs["units"] = "degC"
     plain["air_pressure"] = plain["air_pressure"] / 100.0
     plain["air_pressure"].attrs["units"] = "hPa"
-    np.testing.assert_allclose(run(plain)["melt"].values, run(forcing)["melt"].values, rtol=1e-12, atol=1e-18)
+    np.testing.assert_allclose(
+        run(plain)["surface_melt_flux"].values, run(forcing)["surface_melt_flux"].values, rtol=1e-12, atol=1e-18
+    )
     np.testing.assert_allclose(
         run(plain)["surface_temperature"].values, run(forcing)["surface_temperature"].values, rtol=1e-12
     )
@@ -899,7 +916,7 @@ def test_station_forcing(tmp_path):
     black = SIGMA * forcing["air_temperature"].pint.dequantify().values ** 4
     assert np.all(longwave > 0.85 * black) and np.all(longwave < black)
     out = webgm_model.run(forcing, LATITUDE, LONGITUDE, ELEVATION)
-    assert out.attrs["steps_not_converged"] == 0 and float(out["melt"].sum()) > 0
+    assert out.attrs["steps_not_converged"] == 0 and float(out["surface_melt_flux"].sum()) > 0
 
     # Shortwave from a second station; no barometer; a measured longwave.
     other = station["shortwave_down"] * 2.0
@@ -1020,14 +1037,16 @@ def test_firn_with_an_aquifer_keeps_the_meltwater_the_ice_stops():
     assert len(table) > 100 and table[-1] < table[0] < 5.0
     assert float(kept["aquifer_storage"][-1]) > 10.0
     drained = float(kept["aquifer_drainage"].sum()) * step
-    assert 0.0 < drained <= float(kept["runoff"].sum()) * step
-    assert float(kept["runoff"].sum()) < float(shed["runoff"].sum())
+    assert 0.0 < drained <= float(kept["surface_runoff_flux"].sum()) * step
+    assert float(kept["surface_runoff_flux"].sum()) < float(shed["surface_runoff_flux"].sum())
     for out in (shed, kept):
         np.testing.assert_allclose(out["mass_residual"].values, 0.0, atol=1e-9)
         np.testing.assert_allclose(out["energy_residual"].values, 0.0, atol=50.0)
     # Snow on bare ice sheds its water along the ice, aquifer or not.
     snow = {"initial_snow_depth": Q(1.0, "m"), "initial_temperature": Q(T_FREEZE, "K")}
-    np.testing.assert_allclose(run(forcing, firn_aquifer=True, **snow)["runoff"], run(forcing, **snow)["runoff"])
+    np.testing.assert_allclose(
+        run(forcing, firn_aquifer=True, **snow)["surface_runoff_flux"], run(forcing, **snow)["surface_runoff_flux"]
+    )
 
 
 def test_the_surface_height_follows_snow_and_ice():
@@ -1036,7 +1055,7 @@ def test_the_surface_height_follows_snow_and_ice():
     melting = run(warm, initial_temperature=Q(T_FREEZE, "K"))
     step = 3600.0
     # Bare ice keeps no water: the surface falls by the ice that ran off and sublimated.
-    gone = float(melting["runoff"].sum() + melting["sublimation"].sum()) * step
+    gone = float(melting["surface_runoff_flux"].sum() + melting["sublimation"].sum()) * step
     assert gone > 10.0
     np.testing.assert_allclose(float(melting["surface_height"][-1]), -gone / 917.0, rtol=1e-6)
     assert np.all(np.diff(melting["surface_height"].values) <= 1e-12)
@@ -1060,10 +1079,69 @@ def test_melting_snow_darkens_to_the_albedo_of_old_snow_not_of_ice():
     paper = run(forcing, minimum_albedo=None, **start)
     assert float(old["snow_depth"][-1]) > 1.0 and float(paper["snow_depth"][-1]) > 1.0
     # The corrections for cloud and sun are the same in both, and so is the start.
-    np.testing.assert_allclose(float(old["albedo"][0]), float(paper["albedo"][0]), atol=2e-3)
+    np.testing.assert_allclose(float(old["surface_albedo"][0]), float(paper["surface_albedo"][0]), atol=2e-3)
     # exp(-0.24 * 21) of the way is left: the two end at their minima, 0.5 and the ice's 0.3.
-    np.testing.assert_allclose(float(old["albedo"][-1] - paper["albedo"][-1]), 0.2, atol=2e-3)
-    assert float(old["albedo"].min()) >= 0.5
+    np.testing.assert_allclose(float(old["surface_albedo"][-1] - paper["surface_albedo"][-1]), 0.2, atol=2e-3)
+    assert float(old["surface_albedo"].min()) >= 0.5
 
     column = webgm_model.initialize(webgm_model.Parameters(**start), Q(270.0, "K"))
     assert column.albedo == 0.7
+
+
+def test_mass_fluxes_are_written_per_year():
+    """
+    Turn mass fluxes from per second to per year for a file, and nothing else.
+    """
+    assert webgm_model.saved_units("kg m^-2 s^-1") == ("kg m^-2 year^-1", 31557600.0)
+    for units in ("K", "1", "m", "kg m^-2", "W m^-2", "m s^-1"):
+        assert webgm_model.saved_units(units) == (units, 1.0)
+    names = ("climatic_mass_balance", "surface_melt_flux", "surface_runoff_flux", "surface_accumulation_flux")
+    assert all(webgm_model.OUTPUT_UNITS[name] == "kg m^-2 s^-1" for name in names)
+    assert webgm_model.OUTPUT_UNITS["surface_albedo"] == "1"
+
+    time = pd.date_range("2001-01-01", periods=2, freq="1h")
+    output = xr.Dataset(
+        {
+            "climatic_mass_balance": ("time", [1e-5, -2e-5], {"units": "kg m^-2 s^-1", "long_name": "balance"}),
+            "snow_depth": ("time", [0.5, 0.4], {"units": "m"}),
+            "wind_speed": ("time", [3.0, 4.0], {"units": "m s^-1"}),
+            "stake": ("time", ["A", "B"]),
+        },
+        coords={"time": time},
+        attrs={"time_step_s": 3600.0},
+    )
+    yearly = webgm_model.per_year(output)
+    np.testing.assert_allclose(yearly["climatic_mass_balance"].values, [315.576, -631.152])
+    assert yearly["climatic_mass_balance"].attrs == {"units": "kg m^-2 year^-1", "long_name": "balance"}
+    for name in ("snow_depth", "wind_speed", "stake"):
+        assert yearly[name].identical(output[name])
+    assert yearly.attrs == output.attrs and output["climatic_mass_balance"].attrs["units"] == "kg m^-2 s^-1"
+
+
+def test_files_are_written_compressed(tmp_path):
+    """
+    Deflate the numbers of a NetCDF file at level 2 and leave text and the dataset alone.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Pytest's temporary directory.
+    """
+    time = pd.date_range("2001-01-01", periods=500, freq="1h")
+    output = xr.Dataset(
+        {
+            "surface_melt_flux": ("time", np.linspace(0.0, 1.0, 500), {"units": "kg m^-2 s^-1"}),
+            "stake_name": ("stake_id", np.array(["A", "B"], dtype=object)),
+            "elevation": ((), 1000.0),
+        },
+        coords={"time": time, "stake_id": [1, 2]},
+    )
+    assert webgm_model.COMPRESSION_LEVEL == 2
+    webgm_model.write_netcdf(output, tmp_path / "out.nc")
+    assert "zlib" not in output["surface_melt_flux"].encoding
+    with xr.open_dataset(tmp_path / "out.nc") as saved:
+        encoding = saved["surface_melt_flux"].encoding
+        assert encoding["zlib"] and encoding["complevel"] == 2 and encoding["shuffle"]
+        assert not saved["stake_name"].encoding.get("zlib", False)
+        np.testing.assert_allclose(saved["surface_melt_flux"].values, output["surface_melt_flux"].values)
+        assert list(saved["stake_name"].values) == ["A", "B"] and float(saved["elevation"]) == 1000.0

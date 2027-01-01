@@ -270,7 +270,7 @@ def daily_albedo(output: xr.Dataset) -> pd.Series:
     pandas.Series
         Albedo by local day, the mean of 10:00 to 14:00 local time.
     """
-    albedo = output["albedo"].to_series()
+    albedo = output["surface_albedo"].to_series()
     albedo.index = albedo.index - pd.Timedelta(hours=LOCAL_OFFSET)
     midday = albedo[(albedo.index.hour >= 10) & (albedo.index.hour < 14)]
     return midday.groupby(midday.index.normalize()).mean()
@@ -427,11 +427,11 @@ def main(argv: Sequence[str] | None = None) -> None:
     args.output_dir.mkdir(parents=True, exist_ok=True)
     stem = "webgm_gulkana_B_2024" + ("_measured_albedo" if args.measured_albedo else "")
     stem += "_spin_up" if spun is not None else ""
-    output.to_netcdf(args.output_dir / f"{stem}.nc")
-    forcing.to_netcdf(args.output_dir / f"{stem}_forcing.nc")
-    observed.to_netcdf(args.output_dir / "gulkana_B_2024_observations.nc")
+    webgm_model.write_netcdf(webgm_model.per_year(output), args.output_dir / f"{stem}.nc")
+    webgm_model.write_netcdf(forcing, args.output_dir / f"{stem}_forcing.nc")
+    webgm_model.write_netcdf(observed, args.output_dir / "gulkana_B_2024_observations.nc")
     if spun is not None:
-        spun.to_netcdf(args.output_dir / f"{stem}_spin_up.nc")
+        webgm_model.write_netcdf(webgm_model.per_year(spun), args.output_dir / f"{stem}_spin_up.nc")
 
     print(f"site B, {SITE_B[2]:.0f} m, {time[0]} to {time[-1]}, {depth:.2f} m of snow at {density:.0f} kg m^-3")
     print(

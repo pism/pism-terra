@@ -127,6 +127,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -164,10 +165,11 @@ _ICE_GRAIN = 2.796e-3
 #: Mass below which a layer is treated as empty, kg m^-2.
 _EMPTY = 1e-9
 
-#: Units of what :func:`run` returns.
+#: Units of what :func:`run` returns. The mass fluxes carry PISM's names; files hold them per
+#: year (:func:`per_year`).
 OUTPUT_UNITS = {
     "surface_temperature": "K",
-    "albedo": "1",
+    "surface_albedo": "1",
     "snow_depth": "m",
     "snow_mass": "kg m^-2",
     "firn_depth": "m",
@@ -178,13 +180,13 @@ OUTPUT_UNITS = {
     "sensible_heat_flux": "W m^-2",
     "latent_heat_flux": "W m^-2",
     "precipitation_heat_flux": "W m^-2",
-    "snowfall": "kg m^-2 s^-1",
+    "surface_accumulation_flux": "kg m^-2 s^-1",
     "rainfall": "kg m^-2 s^-1",
     "sublimation": "kg m^-2 s^-1",
-    "melt": "kg m^-2 s^-1",
+    "surface_melt_flux": "kg m^-2 s^-1",
     "refreeze": "kg m^-2 s^-1",
-    "runoff": "kg m^-2 s^-1",
-    "surface_mass_balance": "kg m^-2 s^-1",
+    "surface_runoff_flux": "kg m^-2 s^-1",
+    "climatic_mass_balance": "kg m^-2 s^-1",
     "ice_supply": "kg m^-2 s^-1",
     "aquifer_storage": "kg m^-2",
     "aquifer_drainage": "kg m^-2 s^-1",
@@ -213,7 +215,7 @@ _LAYER_LONG_NAMES = {
 
 _LONG_NAMES = {
     "surface_temperature": "temperature of the surface layer at the end of the step",
-    "albedo": "surface albedo",
+    "surface_albedo": "surface albedo",
     "snow_depth": "depth of snow over the firn or ice at the end of the step",
     "snow_mass": "mass of the snow layers, ice and liquid, at the end of the step",
     "firn_depth": "depth of firn over the ice at the end of the step",
@@ -224,13 +226,13 @@ _LONG_NAMES = {
     "sensible_heat_flux": "sensible heat flux, positive downward",
     "latent_heat_flux": "latent heat flux, positive downward",
     "precipitation_heat_flux": "enthalpy of precipitation relative to liquid water at the freezing point",
-    "snowfall": "solid precipitation",
+    "surface_accumulation_flux": "solid precipitation",
     "rainfall": "liquid precipitation",
     "sublimation": "sublimation and evaporation, negative for deposition and condensation",
-    "melt": "ice turned to liquid water, summed over the layers that lost ice",
+    "surface_melt_flux": "ice turned to liquid water, summed over the layers that lost ice",
     "refreeze": "liquid water turned to ice, summed over the layers that gained ice",
-    "runoff": "liquid water leaving the column",
-    "surface_mass_balance": "snowfall plus rainfall less sublimation and runoff",
+    "surface_runoff_flux": "liquid water leaving the column",
+    "climatic_mass_balance": "snowfall plus rainfall less sublimation and runoff",
     "ice_supply": "ice added at the bottom to keep the ice column's depth; not part of the mass balance",
     "aquifer_storage": "liquid water of the firn aquifer beyond what the firn holds by itself, at the end of the step",
     "aquifer_drainage": "liquid water leaving the firn aquifer sideways; part of the runoff",
@@ -1434,7 +1436,7 @@ def step_column(column: Column, forcing: dict[str, float], step: float, settings
     mass_in = snow + rain - sublimed - runoff + supply
     return {
         "surface_temperature": column.surface_temperature,
-        "albedo": albedo,
+        "surface_albedo": albedo,
         "snow_depth": float(column.thickness[:snow_layers].sum()),
         "snow_mass": float(column.mass[:snow_layers].sum()),
         "firn_depth": float(column.thickness[snow_layers:porous].sum()),
@@ -1445,13 +1447,13 @@ def step_column(column: Column, forcing: dict[str, float], step: float, settings
         "sensible_heat_flux": fluxes["sensible"],
         "latent_heat_flux": fluxes["latent"],
         "precipitation_heat_flux": (snow_enthalpy + rain_enthalpy) / step,
-        "snowfall": snow / step,
+        "surface_accumulation_flux": snow / step,
         "rainfall": rain / step,
         "sublimation": sublimed / step,
-        "melt": melt / step,
+        "surface_melt_flux": melt / step,
         "refreeze": refreeze / step,
-        "runoff": runoff / step,
-        "surface_mass_balance": (snow + rain - sublimed - runoff) / step,
+        "surface_runoff_flux": runoff / step,
+        "climatic_mass_balance": (snow + rain - sublimed - runoff) / step,
         "ice_supply": supply / step,
         "aquifer_storage": storage,
         "aquifer_drainage": drainage / step,
@@ -1697,6 +1699,80 @@ def run(
     return result
 
 
+def saved_units(units: str) -> tuple[str, float]:
+    """
+    Find the units a diagnostic is written to a file in, and the factor that takes it there.
+
+    The model works per second. Mass fluxes are written per year, as PISM
+    writes them; a year is pint's, of 365.25 days. Everything else is
+    written as it is.
+
+    Parameters
+    ----------
+    units : str
+        The units the model gives the diagnostic in.
+
+    Returns
+    -------
+    tuple
+        The units written, and what the model's numbers are multiplied by.
+    """
+    if ureg.Quantity(1.0, units).dimensionality != ureg.Quantity(1.0, "kg m^-2 s^-1").dimensionality:
+        return units, 1.0
+    yearly = units.replace("s^-1", "year^-1")
+    return yearly, float(ureg.Quantity(1.0, units).to(yearly).magnitude)
+
+
+def per_year(dataset: xr.Dataset) -> xr.Dataset:
+    """
+    Turn the mass fluxes of an output from per second to per year, for writing.
+
+    Parameters
+    ----------
+    dataset : xarray.Dataset
+        Output of :func:`run` or :func:`spin_up`, or several of them combined.
+
+    Returns
+    -------
+    xarray.Dataset
+        A copy whose mass fluxes are in kg m^-2 year^-1 (:func:`saved_units`).
+    """
+    yearly = dataset.copy()
+    for name in dataset.data_vars:
+        units = dataset[name].attrs.get("units")
+        if not isinstance(units, str):
+            continue
+        written, factor = saved_units(units)
+        if written != units:
+            yearly[name] = (dataset[name] * factor).assign_attrs({**dataset[name].attrs, "units": written})
+    return yearly
+
+
+#: Level of the deflate compression of the NetCDF files written.
+COMPRESSION_LEVEL = 2
+
+
+def write_netcdf(dataset: xr.Dataset, path: Path | str, level: int = COMPRESSION_LEVEL) -> None:
+    """
+    Write a dataset as NetCDF with its numbers compressed.
+
+    Parameters
+    ----------
+    dataset : xarray.Dataset
+        What to write; it is left as it is.
+    path : Path or str
+        The file.
+    level : int, optional
+        Level of the deflate compression, 1 to 9.
+    """
+    packed = dataset.copy()
+    for name in packed.data_vars:
+        if packed[name].ndim and packed[name].dtype.kind in "fiu":
+            # Added to the encoding, which may name a grid mapping; one passed to to_netcdf would replace it.
+            packed[name].encoding.update(zlib=True, complevel=level, shuffle=True)
+    packed.to_netcdf(path)
+
+
 #: What :func:`spin_up` records of each loop, and its units.
 SPIN_UP_UNITS = {
     "firn_depth": "m",
@@ -1704,10 +1780,10 @@ SPIN_UP_UNITS = {
     "firn_layers": "1",
     "snow_mass": "kg m^-2",
     "ice_temperature": "K",
-    "surface_mass_balance": "kg m^-2 s^-1",
-    "melt": "kg m^-2 s^-1",
+    "climatic_mass_balance": "kg m^-2 s^-1",
+    "surface_melt_flux": "kg m^-2 s^-1",
     "refreeze": "kg m^-2 s^-1",
-    "runoff": "kg m^-2 s^-1",
+    "surface_runoff_flux": "kg m^-2 s^-1",
     "steps_not_converged": "1",
 }
 
@@ -1717,10 +1793,10 @@ _SPIN_UP_LONG_NAMES = {
     "firn_layers": "firn layers at the end of the loop",
     "snow_mass": "mass of the snow layers, ice and liquid, at the end of the loop",
     "ice_temperature": "mean temperature of the ice layers at the end of the loop",
-    "surface_mass_balance": "snowfall plus rainfall less sublimation and runoff, mean of the loop",
-    "melt": "ice turned to liquid water, mean of the loop",
+    "climatic_mass_balance": "snowfall plus rainfall less sublimation and runoff, mean of the loop",
+    "surface_melt_flux": "ice turned to liquid water, mean of the loop",
     "refreeze": "liquid water turned to ice, mean of the loop",
-    "runoff": "liquid water leaving the column, mean of the loop",
+    "surface_runoff_flux": "liquid water leaving the column, mean of the loop",
     "steps_not_converged": "steps of the loop in which the energy solve did not converge",
 }
 
@@ -1812,7 +1888,9 @@ def spin_up(
             ice_before = _phases(column.enthalpy[-ice_layers:], column.mass[-ice_layers:])[2]
             # The years come round again: let this loop's autumns make firn.
             column.firn_year = -1
-            totals = {name: 0.0 for name in ("surface_mass_balance", "melt", "refreeze", "runoff")}
+            totals = {
+                name: 0.0 for name in ("climatic_mass_balance", "surface_melt_flux", "refreeze", "surface_runoff_flux")
+            }
             failed = 0
             steps_bar = tqdm(
                 range(steps),

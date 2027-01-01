@@ -535,7 +535,7 @@ def main(site: Site, argv: Sequence[str] | None = None) -> None:
                     "ba model": measured["winter"] + summer,
                     "ba stake": measured["annual"],
                     "snow gone": bare.index[0].strftime("%m-%d") if len(bare) else "never",
-                    "albedo model": mean_albedo(shortwave, output["albedo"].to_numpy() * shortwave),
+                    "albedo model": mean_albedo(shortwave, output["surface_albedo"].to_numpy() * shortwave),
                     "albedo station": mean_albedo(shortwave, seen),
                     "not converged": output.attrs["steps_not_converged"],
                     **spun,
@@ -556,12 +556,14 @@ def main(site: Site, argv: Sequence[str] | None = None) -> None:
     stake_ids = extra.pop("stake_id")
     stem = f"webgm_{name}_{args.year}" + ("_measured_albedo" if args.measured_albedo else "")
     position = table[["stake", "elevation"]].join(extra[["latitude", "longitude"]])
-    combine_stakes(forcings, stake_ids, position).to_netcdf(args.output_dir / f"{stem}_forcing.nc")
+    webgm_model.write_netcdf(combine_stakes(forcings, stake_ids, position), args.output_dir / f"{stem}_forcing.nc")
     combined = combine_stakes(outputs, stake_ids, table.join(extra))
     combined.attrs["stakes_skipped"] = "; ".join(skipped)
-    combined.to_netcdf(args.output_dir / f"{stem}.nc")
+    webgm_model.write_netcdf(webgm_model.per_year(combined), args.output_dir / f"{stem}.nc")
     if spin_ups:
-        combine_stakes(spin_ups, stake_ids, position).to_netcdf(args.output_dir / f"{stem}_spin_up.nc")
+        webgm_model.write_netcdf(
+            webgm_model.per_year(combine_stakes(spin_ups, stake_ids, position)), args.output_dir / f"{stem}_spin_up.nc"
+        )
     print(table.set_index("stake").round(2).to_string())
     if skipped:
         print(f"skipped {len(skipped)} of {len(stakes)} stakes: " + ", ".join(entry.split(":")[0] for entry in skipped))

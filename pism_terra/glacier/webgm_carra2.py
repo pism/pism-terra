@@ -380,7 +380,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         path = args.output_dir / f"carra2_daily_{rgi_id}_{years[0]}_{years[-1]}.nc"
         for name in ds.data_vars:
             # Added to the encoding, which names the grid mapping; one passed to to_netcdf would replace it.
-            ds[name].encoding.update(zlib=True, complevel=4, shuffle=True)
+            ds[name].encoding.update(zlib=True, complevel=2, shuffle=True)
         ds.to_netcdf(path, unlimited_dims=["time"])
         print(f"{path}: {ds.sizes['time']} days, {', '.join(str(name) for name in ds.data_vars)}")
 

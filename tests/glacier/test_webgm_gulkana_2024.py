@@ -111,7 +111,7 @@ def test_model_and_measurements_are_put_side_by_side():
             "firn_depth": ("time", np.zeros(len(time))),
             "layer_depth": (("time", "layer"), depth),
             "layer_temperature": (("time", "layer"), kelvin),
-            "albedo": ("time", np.r_[np.full(4, 0.8), np.full(4, 0.6)]),
+            "surface_albedo": ("time", np.r_[np.full(4, 0.8), np.full(4, 0.6)]),
         },
         coords={"time": time, "layer": np.arange(layers)},
     )

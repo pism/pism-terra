@@ -198,7 +198,7 @@ def test_trace_snow_on_bare_ice_is_no_layer():
     forcing["precipitation"] = forcing["precipitation"] * 0.0 + Q(1.3e-8, "kg m^-2 s^-1")
     snow_mass = webgm_kernel.OUTPUT.index("snow_mass")
     surface = webgm_kernel.OUTPUT.index("surface_temperature")
-    snowfall = webgm_kernel.OUTPUT.index("snowfall")
+    snowfall = webgm_kernel.OUTPUT.index("surface_accumulation_flux")
 
     parameters = webgm_model.Parameters()
     assert parameters.trace_snow_mass.to("kg m^-2").magnitude == 0.01
@@ -234,8 +234,8 @@ def test_trace_snowfall_on_melting_ice_does_not_stop_the_solve():
 
     parameters = webgm_model.Parameters()
     model, start, end, series, step = by_the_column_model(parameters, forcing)
-    assert model[:, webgm_kernel.OUTPUT.index("snowfall")].max() > 0.0
-    assert model[:, webgm_kernel.OUTPUT.index("melt")].max() > 0.0
+    assert model[:, webgm_kernel.OUTPUT.index("surface_accumulation_flux")].max() > 0.0
+    assert model[:, webgm_kernel.OUTPUT.index("surface_melt_flux")].max() > 0.0
     assert model[:, iterations].min() > 0 and end.snow_layers == 0
     assert np.abs(model[:, webgm_kernel.OUTPUT.index("mass_residual")]).max() < 1e-8
 
@@ -263,7 +263,7 @@ def test_cells_do_not_see_each_other():
     output = webgm_cells.run_cells(cells, forcing, step, settings)
     for index, run in enumerate(runs):
         assert_same(output[:, index, :], run[0])
-    melt = output[..., webgm_kernel.OUTPUT.index("melt")].sum(axis=0)
+    melt = output[..., webgm_kernel.OUTPUT.index("surface_melt_flux")].sum(axis=0)
     assert melt[1] > melt[0] > melt[2]
 
 

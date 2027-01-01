@@ -228,6 +228,7 @@ def test_run_distributed_writes_daily_means_that_match_the_column_model(tmp_path
     assert result.attrs["steps_not_converged"] == 0 and result.attrs["carra2_bias"] == 1
     assert result.rio.crs == ALASKA
     ice = target["thickness"].values > 0.0
+    assert "climatic_mass_balance" in webgm_distributed.VARIABLES
     for name in webgm_distributed.VARIABLES:
         assert result[name].dtype == np.float32 and result[name].attrs["cell_methods"] == "time: mean"
         np.testing.assert_array_equal(np.isfinite(result[name].values), np.broadcast_to(ice, (3,) + ice.shape))
@@ -236,10 +237,13 @@ def test_run_distributed_writes_daily_means_that_match_the_column_model(tmp_path
     assert lost.dims == ("time", "y", "x") and lost.attrs["cell_methods"] == "time: sum"
     assert float(lost.sum()) == result.attrs["steps_not_converged"] == 0 and np.isnan(lost.values[0, 0, 0])
     # Lower cells are warmer and melt more; it snowed or rained on the second day only.
-    melt = result["melt"].mean("time").values
+    melt = result["surface_melt_flux"].mean("time").values
     assert melt[2, 0] > melt[2, 5] > 0.0
-    wet = (result["snowfall"] + result["rainfall"]).values[:, ice]
-    np.testing.assert_allclose(wet[1], 12.0 / 86400.0, rtol=1e-5)
+    wet = (result["surface_accumulation_flux"] + result["rainfall"]).values[:, ice]
+    # Rates are saved per year: 12 kg m^-2 in a day is 365.25 times that in a year.
+    assert result["climatic_mass_balance"].attrs["units"] == "kg m^-2 year^-1"
+    assert result["snow_depth"].attrs["units"] == "m" and result["surface_temperature"].attrs["units"] == "K"
+    np.testing.assert_allclose(wet[1], 12.0 * 365.25, rtol=1e-5)
     assert wet[0].max() == 0.0 and wet[2].max() == 0.0
 
     cells = webgm_regrid.ice_cells(target)
@@ -249,8 +253,9 @@ def test_run_distributed_writes_daily_means_that_match_the_column_model(tmp_path
         reference = webgm_model.run(forcing, position[0], position[1], position[2], parameters)
         row, column = int(cells["row"][cell]), int(cells["column"][cell])
         for name in webgm_distributed.VARIABLES:
-            expected = reference[name].resample(time="1D").mean().values
-            scale = max(float(np.ptp(reference[name].values)), 1e-12)
+            factor = webgm_model.saved_units(webgm_model.OUTPUT_UNITS[name])[1]
+            expected = factor * reference[name].resample(time="1D").mean().values
+            scale = factor * max(float(np.ptp(reference[name].values)), 1e-12)
             np.testing.assert_allclose(result[name].values[:, row, column], expected, atol=1e-4 * scale, err_msg=name)
 
     with pytest.raises(ValueError, match="no output called \\['smb'\\]"):
@@ -296,7 +301,7 @@ def test_spin_up_by_bands_matches_the_column_model_and_fills_the_cells():
         assert np.ptp(state.enthalpy[same], axis=0).max() == 0.0 and np.ptp(state.mass[same], axis=0).max() == 0.0
     # Higher bands are colder and lose less.
     assert (np.diff(summary["ice_temperature"].values) < 0.0).all()
-    assert (np.diff(summary["surface_mass_balance"].values) > 0.0).all()
+    assert (np.diff(summary["climatic_mass_balance"].values) > 0.0).all()
 
     # A band of one column of the grid, all at one height, is a stake at its middle cell:
     # the cut-out's fields are planes, so their mean over the column is their value there.
@@ -305,7 +310,7 @@ def test_spin_up_by_bands_matches_the_column_model_and_fills_the_cells():
     _, reference = webgm_model.spin_up(
         forcing, position[0], position[1], position[2], parameters, maximum_loops=2, temperature_tolerance=never
     )
-    for name in ("ice_temperature", "surface_mass_balance", "firn_mass"):
+    for name in ("ice_temperature", "climatic_mass_balance", "firn_mass"):
         expected = float(reference[name].values[-1])
         np.testing.assert_allclose(float(summary[name].values[2]), expected, rtol=1e-5, atol=1e-12, err_msg=name)
 
@@ -325,7 +330,7 @@ def test_run_distributed_starts_from_the_spin_up(tmp_path):
         Pytest's temporary directory.
     """
     source, target = cutout(), grid()
-    picked = ["surface_temperature", "melt"]
+    picked = ["surface_temperature", "surface_melt_flux"]
     plain = webgm_distributed.run_distributed(
         source, target, "2004-06-01", "2004-06-03", tmp_path / "plain.zarr", step="3h", variables=picked
     ).load()
@@ -351,7 +356,64 @@ def test_run_distributed_starts_from_the_spin_up(tmp_path):
     assert firn.dims == ("y", "x") and firn.attrs["units"] == "m"
     np.testing.assert_array_equal(np.isfinite(firn.values), ice)
     # Eight summer days behind it, the ice is no longer where the mean air temperature put it.
-    assert not np.allclose(plain["melt"].values[0][ice], spun["melt"].values[0][ice])
+    assert not np.allclose(plain["surface_melt_flux"].values[0][ice], spun["surface_melt_flux"].values[0][ice])
+
+
+def test_the_state_is_saved_at_each_write(tmp_path):
+    """
+    Save the state of every column when the days held are written, and a column reads as the model's.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Pytest's temporary directory.
+    """
+    source, target = cutout(), grid()
+    parameters = webgm_model.Parameters(
+        initial_snow_depth=ureg.Quantity(0.3, "m"), initial_temperature=ureg.Quantity(272.0, "K")
+    )
+    plain = webgm_distributed.run_distributed(
+        source, target, "2004-06-01", "2004-06-04", tmp_path / "a.zarr", parameters, bias=BIAS, write_days=2
+    )
+    assert "state_time" not in plain.dims and "layer_temperature" not in plain
+    file = tmp_path / "b.nc"
+    result = webgm_distributed.run_distributed(
+        source, target, "2004-06-01", "2004-06-04", file, parameters, bias=BIAS, write_days=2, save_state=True
+    ).load()
+    # Two days, then the third: a state after each write, at the end of its last day.
+    np.testing.assert_array_equal(result["state_time"].values, pd.to_datetime(["2004-06-03", "2004-06-04"]).values)
+    assert dict(result.sizes)["time"] == 3 and result.sizes["layer"] > 10
+    for name, (units, _) in webgm_distributed.STATE_LAYERS.items():
+        assert result[name].dims == ("state_time", "layer", "y", "x") and result[name].attrs["units"] == units
+        assert result[name].encoding["zlib"] and result[name].encoding["complevel"] == 2
+    for name in webgm_distributed.STATE_COLUMNS:
+        assert result[name].dims == ("state_time", "y", "x")
+    assert result["state_recent_snowfall"].dims == ("state_time", "recent_step", "y", "x")
+    assert result["climatic_mass_balance"].encoding["complevel"] == 2
+    ice = target["thickness"].values > 0.0
+    np.testing.assert_array_equal(np.isfinite(result["state_snow_layers"].values[-1]), ice)
+    np.testing.assert_allclose(result["climatic_mass_balance"].values, plain["climatic_mass_balance"].values)
+
+    # A cell's last state is the column a stake at its place ends with.
+    cells = webgm_regrid.ice_cells(target)
+    cell = 20
+    forcing, position = at_stake(cells, cell, source.assign_coords(time=DAYS), "2004-06-01", "2004-06-04", BIAS)
+    reference = webgm_model.run(forcing, position[0], position[1], position[2], parameters).isel(time=-1)
+    here = result.isel(state_time=-1, y=int(cells["row"][cell]), x=int(cells["column"][cell]))
+    layers = int(np.isfinite(here["layer_mass"]).sum())
+    assert layers == int(np.isfinite(reference["layer_thickness"]).sum())
+    assert int(here["state_snow_layers"]) == int((reference["layer_type"] == 0).sum())
+    # The model's output keeps the ice at the same layers and is empty above the snow; the state starts at the surface.
+    there = np.isfinite(reference["layer_thickness"].values)
+    for name in ("layer_temperature", "layer_thickness", "layer_depth", "layer_liquid_water", "layer_type"):
+        np.testing.assert_allclose(
+            here[name].values[:layers], reference[name].values[there], rtol=1e-4, atol=1e-5, err_msg=name
+        )
+    np.testing.assert_allclose(
+        here["layer_density"].values[:layers], (here["layer_mass"] / here["layer_thickness"]).values[:layers], rtol=1e-5
+    )
+    assert np.isnan(here["layer_temperature"].values[layers:]).all()
+    np.testing.assert_allclose(float(here["state_surface_height"]), float(reference["surface_height"]), atol=1e-5)
 
 
 def test_the_script_runs_from_files(tmp_path, capsys):
@@ -369,13 +431,23 @@ def test_the_script_runs_from_files(tmp_path, capsys):
     grid().to_netcdf(tmp_path / "boot.nc")
     store = tmp_path / "out.zarr"
     arguments = [str(tmp_path / "carra2_daily.nc"), str(tmp_path / "boot.nc"), "--start", "2004-06-01"]
-    arguments += ["--end", "2004-06-03", "--output", str(store), "--step", "3h", "--variables", "melt", "albedo"]
+    arguments += [
+        "--end",
+        "2004-06-03",
+        "--output",
+        str(store),
+        "--step",
+        "3h",
+        "--variables",
+        "surface_melt_flux",
+        "surface_albedo",
+    ]
     webgm_distributed.main(arguments + ["--initial-snow-depth", "0.2", "--no-progress"])
     printed = capsys.readouterr().out
     assert "28 cells, 2 days" in printed and "of 448 cell-steps" in printed
     result = xr.open_zarr(store, decode_coords="all")
     assert (
-        set(result.data_vars) == {"melt", "albedo", "surface", "steps_not_converged"}
+        set(result.data_vars) == {"surface_melt_flux", "surface_albedo", "surface", "steps_not_converged"}
         and result.attrs["time_step_s"] == 10800.0
     )
     webgm_distributed.main(
@@ -385,5 +457,19 @@ def test_the_script_runs_from_files(tmp_path, capsys):
     )
     assert "spin-up of 4 bands" in capsys.readouterr().out
     assert xr.open_zarr(store, decode_coords="all").attrs["spin_up_loops"] == 1
+    # An output that ends in .nc is one NetCDF file with the same content, and no store is left behind.
+    file = tmp_path / "out.nc"
+    webgm_distributed.main(arguments[:6] + ["--output", str(file), "--step", "3h", "--no-progress"])
+    assert f"in {file}" in capsys.readouterr().out and file.is_file() and not (tmp_path / "out.nc.zarr").exists()
+    with xr.open_dataset(file, decode_coords="all") as saved:
+        assert dict(saved.sizes) == {"time": 2, "y": 5, "x": 6} and saved.rio.crs == ALASKA
+        assert {"climatic_mass_balance", "surface_runoff_flux", "surface_accumulation_flux"} <= set(saved.data_vars)
+        assert saved["climatic_mass_balance"].encoding["grid_mapping"] == "spatial_ref"
+        assert saved["climatic_mass_balance"].attrs["units"] == "kg m^-2 year^-1" and saved.attrs["cell_steps"] == 448
+        assert (
+            saved["climatic_mass_balance"].encoding["zlib"] and np.isfinite(saved["surface_albedo"].values).sum() == 56
+        )
+    webgm_distributed.main(arguments[:6] + ["--output", str(file), "--step", "3h", "--no-progress", "--save-state"])
+    assert "the state of every column at 1 times along state_time" in capsys.readouterr().out
     with pytest.raises(SystemExit, match="lacks 1 of the 1 days"):
         webgm_distributed.main(arguments[:3] + ["2004-07-01", "--end", "2004-07-02", "--output", str(store)])

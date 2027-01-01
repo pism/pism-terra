@@ -399,7 +399,7 @@ def balance_at(output: xr.Dataset, date: object) -> float:
     """
     if not isinstance(date, str):
         return float("nan")
-    rate = output["surface_mass_balance"].sel(time=slice(None, pd.Timestamp(date) + pd.Timedelta(hours=23)))
+    rate = output["climatic_mass_balance"].sel(time=slice(None, pd.Timestamp(date) + pd.Timedelta(hours=23)))
     return float(rate.sum()) * output.attrs["time_step_s"] / WATER_DENSITY
 
 
@@ -813,15 +813,16 @@ def main(glacier: Glacier, argv: Sequence[str] | None = None) -> None:
     stake_ids = range(len(rows))
     described = table.join(pd.DataFrame(origins))
     stem = f"webgm_{name}_{args.year}" + ("_carra2" if args.carra2_daily else "")
-    combine_stakes(forcings, stake_ids, described[["stake", "elevation"]]).to_netcdf(
-        args.output_dir / f"{stem}_forcing.nc"
+    webgm_model.write_netcdf(
+        combine_stakes(forcings, stake_ids, described[["stake", "elevation"]]), args.output_dir / f"{stem}_forcing.nc"
     )
     combined = combine_stakes(outputs, stake_ids, described)
     combined.attrs["stakes_skipped"] = "; ".join(skipped)
-    combined.to_netcdf(args.output_dir / f"{stem}.nc")
+    webgm_model.write_netcdf(webgm_model.per_year(combined), args.output_dir / f"{stem}.nc")
     if spin_ups:
-        combine_stakes(spin_ups, stake_ids, described[["stake", "elevation"]]).to_netcdf(
-            args.output_dir / f"{stem}_spin_up.nc"
+        webgm_model.write_netcdf(
+            webgm_model.per_year(combine_stakes(spin_ups, stake_ids, described[["stake", "elevation"]])),
+            args.output_dir / f"{stem}_spin_up.nc",
         )
     print("m w.e.; winter to the spring date, annual to the fall date of each stake")
     print(table.set_index("stake").round(2).to_string())
