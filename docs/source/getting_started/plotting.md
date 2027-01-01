@@ -12,6 +12,8 @@ mystnb:
   execution_mode: force
 ---
 
+# Plotting
+
 ```{code-cell} ipython3
 :tags: [remove-cell]
 

@@ -49,6 +49,7 @@ Every public function, grouped by subpackage.
 getting_started/about
 getting_started/installation
 getting_started/quick_start
+getting_started/plotting
 getting_started/citing
 ```
 

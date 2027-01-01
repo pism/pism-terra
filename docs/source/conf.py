@@ -155,7 +155,7 @@ intersphinx_mapping = {
     "geopandas": ("https://geopandas.org/en/stable", None),
     "scipy": ("https://docs.scipy.org/doc/scipy", None),
     "rasterio": ("https://rasterio.readthedocs.io/en/stable", None),
-    "rioxarray": ("https://corteva.github.io/rioxarray/stable", None),
+    "rioxarray": ("https://vylor.github.io/rioxarray/stable", None),
     "pyproj": ("https://pyproj4.github.io/pyproj/stable", None),
 }
 
