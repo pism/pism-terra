@@ -132,6 +132,9 @@ TOTAL_REGION = "GIS_GIS"
 #: Units the regional fluxes are reported in.
 FLUX_UNITS = "Gt year-1"
 
+#: The bins a series can be averaged on (:func:`on_frequency`), as pandas offsets.
+FREQUENCIES = {"yearly": "YS", "monthly": "MS"}
+
 #: Ice mass per millimetre of global mean sea level, as ``(magnitude, units)``.
 GT_PER_MM_SLE = (362.5, "Gt mm^-1")
 
@@ -826,6 +829,113 @@ def to_units(ds: xr.Dataset, target: str = FLUX_UNITS) -> xr.Dataset:
     return out.assign({v: ds[v] for v in ds.data_vars if v not in convertible})
 
 
+def record_lengths(time: xr.DataArray) -> xr.DataArray:
+    """
+    The time each record of a series stands for, in days.
+
+    The files carry no time bounds this far down, so the length is read off
+    the spacing of the stamps: a record about a month from the next stands
+    for the calendar month it is stamped in, one a year or more from the
+    next for its calendar year, and any other for the time to the next
+    record. That is exact for monthly and yearly means wherever in their
+    period they are stamped (a mid-month stamp is 29.5 days from the next
+    after a 28-day February), and for daily records.
+
+    Parameters
+    ----------
+    time : xarray.DataArray
+        Time stamps, ascending.
+
+    Returns
+    -------
+    xarray.DataArray
+        Days per record on ``time``; the last record takes the spacing of
+        the one before it, and a lone record counts 1.
+    """
+    stamps = time.values
+    if stamps.size < 2:
+        days = np.ones(stamps.size)
+    else:
+        gaps = (np.diff(stamps) / np.timedelta64(1, "D")).astype(float)
+        gaps = np.append(gaps, gaps[-1])
+        in_month = time.dt.days_in_month.values.astype(float)
+        in_year = np.where(time.dt.is_leap_year.values, 366.0, 365.0)
+        days = np.where(gaps >= 360, in_year, np.where((gaps >= 27) & (gaps <= 32), in_month, gaps))
+    return xr.DataArray(days, dims="time", coords={"time": stamps})
+
+
+def _bin_mean(series: xr.DataArray, offset: str) -> xr.DataArray:
+    """
+    Average one series on bins, each record weighted by its length.
+
+    Parameters
+    ----------
+    series : xarray.DataArray
+        Series; one without a ``time`` dimension is returned as it is.
+    offset : str
+        Pandas offset of the bins, e.g. ``"YS"``.
+
+    Returns
+    -------
+    xarray.DataArray
+        The weighted means, attributes kept. Missing records carry no
+        weight; a bin without a valid record is missing.
+    """
+    if "time" not in series.dims:
+        return series
+    days = record_lengths(series["time"])
+    total = (series * days).resample(time=offset).sum(skipna=True)
+    weight = days.where(series.notnull()).resample(time=offset).sum(skipna=True)
+    mean = (total / weight.where(weight > 0)).transpose(*series.dims)
+    mean.attrs = dict(series.attrs)
+    return mean.rename(series.name)
+
+
+def on_frequency(data: Any, frequency: str | None) -> Any:
+    """
+    Average series on yearly or monthly bins, each stamped at its start.
+
+    The model series and the observations both come through here
+    (:func:`mass_balance_series`, :func:`load_mankoff`), so they are binned
+    the same way: a mean over the records in a bin, each weighted by the time
+    it stands for (:func:`record_lengths`). Monthly fluxes thus go into a
+    year by the days of each month. Records that all series lack are dropped
+    before the lengths are read, so a run padded onto a longer time axis is
+    weighted by its own spacing; series of different cadence on one time
+    axis are not told apart and should be binned one by one.
+
+    Parameters
+    ----------
+    data : xarray.Dataset or xarray.DataArray
+        Series with a ``time`` dimension.
+    frequency : {"yearly", "monthly"} or None
+        The bins (:data:`FREQUENCIES`); None leaves the series as they are.
+
+    Returns
+    -------
+    xarray.Dataset or xarray.DataArray
+        The binned series, attributes kept. Bins without a record are left
+        out rather than filled, so bins finer than the records change
+        nothing but the time stamps.
+
+    Raises
+    ------
+    ValueError
+        If ``frequency`` is neither None nor one of :data:`FREQUENCIES`.
+    """
+    if frequency is None:
+        return data
+    if frequency not in FREQUENCIES:
+        raise ValueError(f"frequency is {frequency!r}; it has to be one of {sorted(FREQUENCIES)}")
+    offset = FREQUENCIES[frequency]
+    data = data.dropna("time", how="all")
+    if isinstance(data, xr.Dataset):
+        binned = data.map(_bin_mean, keep_attrs=True, offset=offset)
+    else:
+        binned = _bin_mean(data, offset)
+    return binned.dropna("time", how="all")
+
+
 def compute_regions(
     ds: xr.Dataset,
     outline: gpd.GeoDataFrame | str,
@@ -833,6 +943,7 @@ def compute_regions(
     variables: Sequence[str] = DEFAULT_VARIABLES,
     reference_year: str = DEFAULT_REFERENCE_YEAR,
     splice: bool = True,
+    frequency: str | None = None,
     **kwargs: Any,
 ) -> xr.Dataset:
     """
@@ -860,6 +971,9 @@ def compute_regions(
     splice : bool, optional
         Prepend the historical run to each projection and drop it as a pathway
         of its own. False keeps the pathways as they were run.
+    frequency : {"yearly", "monthly"} or None, optional
+        Bins the fluxes are averaged on (:func:`mass_balance_series`); None
+        keeps the records as they were written.
     **kwargs : Any
         Passed to :func:`regional_sums`.
 
@@ -891,7 +1005,9 @@ def compute_regions(
     lazy = [name for name in sums.data_vars if sums[name].chunks is not None]
     for name in lazy:
         (sums[name],) = compute(sums[name], desc=f"Integrating {name} over the basins")
-    return mass_balance_series(sums, variables=variables, reference_year=reference_year, splice=splice)
+    return mass_balance_series(
+        sums, variables=variables, reference_year=reference_year, splice=splice, frequency=frequency
+    )
 
 
 def mass_balance_series(
@@ -900,6 +1016,7 @@ def mass_balance_series(
     variables: Sequence[str] = MASS_BALANCE_FLUXES,
     reference_year: str = DEFAULT_REFERENCE_YEAR,
     splice: bool = True,
+    frequency: str | None = None,
 ) -> xr.Dataset:
     """
     Build the mass balance series from fluxes already summed over the basins.
@@ -926,6 +1043,10 @@ def mass_balance_series(
         Prepend the historical run to each projection and drop it as a pathway
         of its own (:func:`splice_historical`). False keeps the pathways as
         they were run.
+    frequency : {"yearly", "monthly"} or None, optional
+        Bins the fluxes are averaged on before they are summed and
+        accumulated (:func:`on_frequency`), as :func:`load_mankoff` does for
+        the observations. None keeps the records as they are.
 
     Returns
     -------
@@ -936,7 +1057,8 @@ def mass_balance_series(
     Raises
     ------
     ValueError
-        If one of ``variables`` has no units or units that are no mass flux.
+        If one of ``variables`` has no units or units that are no mass flux,
+        or ``frequency`` is not one of :data:`FREQUENCIES`.
     """
     states = [v for v in STATE_VARIABLES if v in sums]
     if states:
@@ -947,6 +1069,9 @@ def mass_balance_series(
     regions = to_units(sums)
     if splice and "ssp_id" in regions.dims:
         regions = splice_historical(regions)
+    # Bin the rates, then accumulate: the cumulative series is the integral
+    # of the binned fluxes, not a mean of a finer cumulative series.
+    regions = on_frequency(regions, frequency)
     fluxes = [v for v in variables if v not in STATE_VARIABLES]
     present = [v for v in fluxes if v in regions]
     if len(present) < len(fluxes):
@@ -966,20 +1091,43 @@ def mass_balance_series(
         "long_name": "mass balance",
         "components": " + ".join(present),
     }
+    regions["cumulative_mass_balance"] = accumulate(regions["mass_balance"], reference_year)
+    return regions
+
+
+def accumulate(rate: xr.DataArray, reference_year: str) -> xr.DataArray:
+    """
+    Accumulate a mass balance from a reference year.
+
+    The model series and the observations both get their cumulative mass
+    balance here (:func:`mass_balance_series`, :func:`load_mankoff`), so the
+    two are built alike: each record of the rate is held until the next one
+    and the sum is stamped like the rate, a record holding what had
+    accumulated when it began.
+
+    Parameters
+    ----------
+    rate : xarray.DataArray
+        Mass balance with ``units`` of a mass flux, on ``time``.
+    reference_year : str
+        Year the series is zeroed at.
+
+    Returns
+    -------
+    xarray.DataArray
+        Cumulative mass balance in Gt, zero at ``reference_year`` and missing
+        wherever the rate is.
+    """
     # ``integrate_rate`` hands back a pint quantity when given target units;
     # the series is stored as plain numbers with the units in its attributes.
     # It treats gaps as zero increments, which would carry a run that has
     # not finished yet (or a pathway outer-joined onto a longer axis)
     # forward as a flat line; the series is missing wherever the rate is.
-    cumulative = integrate_rate(regions["mass_balance"], to="Gt").pint.dequantify()
-    cumulative = cumulative.where(regions["mass_balance"].notnull())
-    cumulative = normalize_timeseries(cumulative, reference_date=reference_year)
-    regions["cumulative_mass_balance"] = cast(xr.DataArray, cumulative)
-    regions["cumulative_mass_balance"].attrs = {
-        "units": "Gt",
-        "long_name": f"cumulative mass balance since {reference_year}",
-    }
-    return regions
+    cumulative = integrate_rate(rate, to="Gt").pint.dequantify()
+    cumulative = cumulative.where(rate.notnull())
+    cumulative = cast(xr.DataArray, normalize_timeseries(cumulative, reference_date=reference_year))
+    cumulative.attrs = {"units": "Gt", "long_name": f"cumulative mass balance since {reference_year}"}
+    return cumulative
 
 
 #: The Mankoff series kept by default: the cumulative mass balance and its
@@ -997,8 +1145,9 @@ MANKOFF_FLUXES = (
 )
 
 
-#: The bins :func:`load_mankoff` averages the record on, as pandas offsets.
-MANKOFF_FREQUENCIES = {"yearly": "YS", "monthly": "MS"}
+#: The bins :func:`load_mankoff` averages the record on: :data:`FREQUENCIES`,
+#: under the name it had when only the observations were binned.
+MANKOFF_FREQUENCIES = FREQUENCIES
 
 
 def load_mankoff(
@@ -1025,6 +1174,10 @@ def load_mankoff(
         Series to keep: :data:`MANKOFF_CUMULATIVE` by default, plus
         :data:`MANKOFF_FLUXES` for the flux panels. Cumulative ones come
         out in Gt and are zeroed at ``reference_year``; fluxes in Gt/yr.
+        The cumulative mass balance is not the product's own: it is
+        accumulated from the binned mass balance (:func:`accumulate`), as
+        the model's is. Its uncertainty is the product's, averaged on the
+        bins.
     frequency : {"yearly", "monthly"}, optional
         Bins the record is averaged on, each stamped at its start. The
         record is daily from 1986 on and holds one value a year before, so
@@ -1046,17 +1199,25 @@ def load_mankoff(
     obs = xr.open_dataset(url, decode_timedelta=True, chunks={"time": -1}, **OPEN_KWARGS, **storage_options(url))
     keep = [v for v in variables if v in obs]
     cumulative = [v for v in keep if v.startswith("cumulative")]
-    targets = {v: ("Gt" if v in cumulative else FLUX_UNITS) for v in keep}
-    obs = obs[keep].pint.quantify().pint.to(targets).pint.dequantify().load()
+    # The cumulative mass balance is accumulated from the binned mass balance,
+    # as the model's is, so the rate is read even when it was not asked for.
+    rebuilt = "cumulative_mass_balance" in keep and "mass_balance" in obs
+    if "cumulative_mass_balance" in keep and not rebuilt:
+        logger.warning("%s has no mass_balance; its cumulative series is averaged on the bins instead", url)
+    read = keep + ["mass_balance"] if rebuilt and "mass_balance" not in keep else keep
+    targets = {v: ("Gt" if v in cumulative else FLUX_UNITS) for v in read}
+    obs = obs[read].pint.quantify().pint.to(targets).pint.dequantify().load()
     for v, units in targets.items():
         obs[v].attrs["units"] = units
     obs = obs.assign_coords(region=np.char.add("GIS_", obs["region"].values.astype(str)))
-    obs = obs.sel(time=slice(start_year, end_year)).resample(time=MANKOFF_FREQUENCIES[frequency]).mean("time")
-    # Bins finer than the record leave empty ones behind (the years to 1986).
-    obs = obs.dropna("time", how="all")
+    # Bins finer than the record (the years to 1986) are left out.
+    obs = on_frequency(obs.sel(time=slice(start_year, end_year)), frequency)
+    if rebuilt:
+        obs["cumulative_mass_balance"] = accumulate(obs["mass_balance"], reference_year)
+        cumulative = [v for v in cumulative if v != "cumulative_mass_balance"]
     if cumulative:
         obs = cast(xr.Dataset, normalize_timeseries(obs, variables=cumulative, reference_date=reference_year))
-    return obs
+    return obs[keep]
 
 
 # --- Figure ----------------------------------------------------------------------
@@ -1408,6 +1569,7 @@ def run(
     sigma: float = 1.0,
     xlim: tuple[str, str] = ("1985", "2100"),
     regions_file: str | Path | None = None,
+    frequency: str | None = None,
 ) -> xr.Dataset:
     """
     Integrate a submission over the basins, save the series and plot them.
@@ -1436,6 +1598,10 @@ def run(
     regions_file : str or Path or None, optional
         A ``regional_mass_balance.nc`` from an earlier run to plot again
         without touching the ensemble.
+    frequency : {"yearly", "monthly"} or None, optional
+        Bins the model fluxes and the observations are averaged on; None
+        keeps the model records as written and the observations yearly. A
+        ``regions_file`` is plotted as it was saved.
 
     Returns
     -------
@@ -1450,7 +1616,11 @@ def run(
     else:
         ds = open_submission(find_files(root, variables, tree))
         regions = compute_regions(
-            ds, resolve_outline(root, outline), variables=variables, reference_year=reference_year
+            ds,
+            resolve_outline(root, outline),
+            variables=variables,
+            reference_year=reference_year,
+            frequency=frequency,
         )
         regions.to_netcdf(output_path / "regional_mass_balance.nc")
         regions[["mass_balance", "cumulative_mass_balance"]].to_dataframe().to_csv(
@@ -1463,7 +1633,7 @@ def run(
         logger.warning("No %s below %s/observations; plotting the model alone", DEFAULT_MANKOFF, root)
     else:
         try:
-            observed = load_mankoff(obs_url, reference_year)
+            observed = load_mankoff(obs_url, reference_year, frequency=frequency or "yearly")
         except (FileNotFoundError, OSError) as err:
             logger.warning("No Mankoff product at %s (%s); plotting the model alone", obs_url, err)
     plot_regions(regions, observed, output_path / "regional_mass_balance.png", sigma=sigma, xlim=xlim)
@@ -1524,6 +1694,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("--xlim", default="1985,2100", help="Years shown, comma-separated.")
     parser.add_argument(
+        "--frequency",
+        choices=sorted(FREQUENCIES),
+        default=None,
+        help="Average the model fluxes and the observations on these bins. Default: the model records as "
+        "written, the observations yearly.",
+    )
+    parser.add_argument(
         "--regions-file",
         default=None,
         help="Plot a regional_mass_balance.nc from an earlier run instead of recomputing.",
@@ -1564,6 +1741,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             sigma=args.sigma,
             xlim=(xlim[0].strip(), xlim[1].strip()),
             regions_file=args.regions_file,
+            frequency=args.frequency,
         )
     finally:
         if client is not None:

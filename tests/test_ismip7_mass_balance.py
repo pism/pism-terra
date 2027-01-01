@@ -34,6 +34,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 import geopandas as gpd
 import numpy as np
@@ -456,8 +457,9 @@ def test_load_mankoff_on_yearly_and_monthly_bins(tmp_path: Path):
     assert yearly["mass_balance"].attrs["units"] == mb.FLUX_UNITS
     assert yearly["cumulative_mass_balance"].attrs["units"] == "Gt"
     np.testing.assert_allclose(yearly["cumulative_mass_balance"].sel(time="1987"), 0.0, atol=1e-9)
-    # 365 records a year: the yearly means of the running count are a year apart.
-    np.testing.assert_allclose(yearly["cumulative_mass_balance"].sel(time="1986"), -365.0)
+    # Accumulated from the binned rate, like the model's: the days of the month
+    # of 1986 add up to 5738, over the 365.25 days of the year in "Gt/yr".
+    np.testing.assert_allclose(yearly["cumulative_mass_balance"].sel(time="1986"), -5738 / 365.25, rtol=1e-6)
 
     monthly = mb.load_mankoff(
         url, reference_year="1987", start_year="1984", end_year="1987", variables=variables, frequency="monthly"
@@ -471,7 +473,10 @@ def test_load_mankoff_on_yearly_and_monthly_bins(tmp_path: Path):
     )
     # Zero at the first bin of the reference year, here January 1987.
     np.testing.assert_allclose(monthly["cumulative_mass_balance"].sel(time="1987-01"), 0.0, atol=1e-9)
-    np.testing.assert_allclose(monthly["cumulative_mass_balance"].sel(time="1987-02", region="GIS_NE"), 29.5)
+    # January's 16 Gt/yr held for its 31 days.
+    np.testing.assert_allclose(
+        monthly["cumulative_mass_balance"].sel(time="1987-02", region="GIS_NE"), 16.0 * 31 / 365.25, rtol=1e-6
+    )
     assert monthly["cumulative_mass_balance_uncertainty"].notnull().all()
 
     with pytest.raises(ValueError, match="frequency is 'daily'; it has to be one of"):
@@ -835,3 +840,109 @@ def test_ice_thickness_and_elevation_stay_out_of_the_mass_balance():
     cumulative = regions["cumulative_mass_balance"].values.ravel()
     assert not np.isnan(cumulative).any()
     assert cumulative[1] == 0.0
+
+
+@pytest.mark.parametrize("offset_days", [0, 14])
+def test_on_frequency_weights_the_records_by_their_length(offset_days: int):
+    """
+    Monthly records go into a year by the days of each month, wherever in the month they are stamped.
+
+    Parameters
+    ----------
+    offset_days : int
+        Days from the start of the month to the stamp: 0 for records stamped
+        at the start, 14 for mid-month ones.
+    """
+    months = pd.date_range("1987-01-01", periods=24, freq="MS")
+    days = months.days_in_month.values.astype(float)
+    number = months.month.values.astype(float)
+    values = np.repeat(number[:, None], 2, axis=1)
+    # One basin lacks February 1987: the record carries no weight there.
+    values[1, 1] = np.nan
+    ds = xr.Dataset(
+        {
+            "smb": (("time", "region"), values, {"units": "Gt year-1"}),
+            "area": (("region",), [1.0, 2.0], {"units": "m^2"}),
+        },
+        coords={"time": months + pd.Timedelta(days=offset_days), "region": ["GIS_W", "GIS_E"]},
+    )
+    assert mb.on_frequency(ds, None) is ds
+
+    yearly = mb.on_frequency(ds, "yearly")
+    assert list(yearly["time"].to_index()) == [pd.Timestamp("1987-01-01"), pd.Timestamp("1988-01-01")]
+    assert yearly["smb"].dims == ("time", "region")
+    assert yearly["smb"].attrs["units"] == "Gt year-1"
+    np.testing.assert_array_equal(yearly["area"], [1.0, 2.0])
+    by_hand = [np.sum(number[y] * days[y]) / np.sum(days[y]) for y in (slice(0, 12), slice(12, 24))]
+    np.testing.assert_allclose(yearly["smb"].sel(region="GIS_W"), by_hand)
+    # 1988 is a leap year, so its February counts 29 days and the two years differ.
+    assert days[13] == 29 and by_hand[0] != by_hand[1]
+    kept = np.arange(12) != 1
+    np.testing.assert_allclose(
+        yearly["smb"].sel(region="GIS_E", time="1987"),
+        np.sum((number[:12] * days[:12])[kept]) / np.sum(days[:12][kept]),
+    )
+
+    # A single series is binned like a variable of a dataset; bins no finer
+    # than the records change nothing but the stamps.
+    np.testing.assert_allclose(mb.on_frequency(ds["smb"], "yearly"), yearly["smb"])
+    monthly = mb.on_frequency(ds, "monthly")
+    assert list(monthly["time"].to_index()) == list(months)
+    np.testing.assert_array_equal(monthly["smb"], values)
+
+    with pytest.raises(ValueError, match="frequency is 'daily'; it has to be one of"):
+        mb.on_frequency(ds, "daily")
+
+
+def test_record_lengths_follow_the_spacing_of_the_stamps():
+    """
+    Daily records count a day, monthly ones their month and yearly ones their year.
+    """
+    daily = xr.DataArray(pd.date_range("1988-02-27", periods=4, freq="D"), dims="time")
+    np.testing.assert_array_equal(mb.record_lengths(daily), [1.0, 1.0, 1.0, 1.0])
+    yearly = xr.DataArray(pd.date_range("1987-07-01", periods=3, freq="12MS"), dims="time")
+    np.testing.assert_array_equal(mb.record_lengths(yearly), [365.0, 366.0, 365.0])
+    assert mb.record_lengths(daily[:1]).values.tolist() == [1.0]
+
+
+def test_mass_balance_series_on_yearly_bins_matches_the_monthly_accumulation():
+    """
+    Monthly fluxes binned by year accumulate to what the monthly series holds at the turn of each year.
+
+    That only holds when the months are weighted by their days: the yearly
+    mean times the length of the year is then the sum over its months.
+    """
+    months = pd.date_range("1987-01-01", periods=36, freq="MS")
+    days = months.days_in_month.values.astype(float)
+    number = months.month.values.astype(float)
+    sums = xr.Dataset(
+        {
+            "smb": (("time", "region"), 10.0 * number[:, None], {"units": "Gt year-1"}),
+            "flow": (("time", "region"), -number[:, None], {"units": "Gt year-1"}),
+        },
+        coords={"time": months, "region": ["GIS_GIS"]},
+    )
+    kwargs: dict[str, Any] = {"variables": ["smb", "flow"], "reference_year": "1987"}
+    as_written = mb.mass_balance_series(sums.copy(), **kwargs)
+    yearly = mb.mass_balance_series(sums.copy(), frequency="yearly", **kwargs)
+
+    assert as_written.sizes["time"] == 36
+    turns = [pd.Timestamp(f"{year}-01-01") for year in (1987, 1988, 1989)]
+    assert list(yearly["time"].to_index()) == turns
+    rate = [9.0 * np.sum(number[y] * days[y]) / np.sum(days[y]) for y in (slice(0, 12), slice(12, 24), slice(24, 36))]
+    np.testing.assert_allclose(yearly["mass_balance"].values.ravel(), rate)
+    assert yearly["mass_balance"].attrs["units"] == mb.FLUX_UNITS
+    for name in ("smb", "flow"):
+        assert yearly[name].attrs["units"] == mb.FLUX_UNITS
+
+    # 1987 has 365 days and 1988 has 366, against pint's year of 365.25.
+    by_hand = np.cumsum([0.0, rate[0] * 365 / 365.25, rate[1] * 366 / 365.25])
+    np.testing.assert_allclose(yearly["cumulative_mass_balance"].values.ravel(), by_hand, atol=1e-9)
+    np.testing.assert_allclose(
+        yearly["cumulative_mass_balance"].values.ravel(),
+        as_written["cumulative_mass_balance"].sel(time=turns).values.ravel(),
+        atol=1e-9,
+    )
+
+    with pytest.raises(ValueError, match="frequency is 'daily'; it has to be one of"):
+        mb.mass_balance_series(sums.copy(), frequency="daily", **kwargs)
