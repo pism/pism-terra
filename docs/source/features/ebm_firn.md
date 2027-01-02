@@ -934,6 +934,101 @@ defaults:
 
 Nothing has been calibrated.
 
+## Coupling to PISM
+
+EBM-Firn is not coupled to PISM. This section sets out what a coupling needs,
+following the enthalpy formulation of {cite:t}`Aschwanden2012`, which PISM
+implements. Nothing described here is in the code.
+
+PISM owns the ice and sets its enthalpy at the ice surface, a Dirichlet
+condition. The question is which condition EBM-Firn should give it.
+
+### The surface balance of the enthalpy formulation
+
+{cite:t}`Aschwanden2012` treat the surface as a thin layer that can hold and
+move meltwater, of thickness $\eta_h$. With $M_h$ the surface mass balance
+after meltwater storage and runoff, $\mathbf q$ the conductive flux in the
+ice, $\mathbf q^{atm}$ the non-latent flux from the atmosphere, and $a_i^\perp$
+and $a_w^\perp$ the accumulation of snow and rain, the balance of energy at the
+ice surface is (their eq. 36)
+
+$$
+M_h\,(H - H_l^{atm}) + (\mathbf q - \mathbf q^{atm})\cdot\mathbf n
+= a_i^\perp\,(H_i^{snow} - H_l^{atm}) + a_w^\perp\,(H_w^{rain} - H_l^{atm}),
+$$
+
+with $H_l^{atm}$ the enthalpy of liquid water at the melting point. With a
+conductive flux $\mathbf q = -K_i(H)\nabla H$ this is a **Robin** condition: it
+ties the value $H$ to its gradient. Two limits are familiar:
+
+- **Dirichlet** (their eq. 37): no meltwater in the layer and conduction into
+  the ice neglected. The surface enthalpy is then the mass-weighted enthalpy of
+  what the atmosphere delivers. This is what PISM uses.
+- **Neumann** (their eq. 38 without water): no accumulation and no meltwater,
+  so $\mathbf q\cdot\mathbf n = \mathbf q^{atm}\cdot\mathbf n$.
+
+EBM-Firn is a resolved model of that thin layer. Its liquid water in snow,
+firn and the aquifer is $\eta_h$, and the energy that reaches the ice through
+the snow and firn is $\mathbf q^{atm}$.
+
+### Where to put the interface
+
+At the **bottom of EBM-Firn's ice column**, not at the ice surface. PISM's
+vertical grid and time step cannot resolve the daily and seasonal temperature
+waves; EBM-Firn's ten metres of ice hold the daily wave and most of the
+seasonal one. PISM then sees a slowly varying boundary.
+
+### Which condition
+
+Neither Dirichlet nor Neumann is right everywhere. As at the base of the ice
+in {cite:t}`Aschwanden2012`, it depends on whether the interface is cold or
+temperate:
+
+| Interface | Condition for PISM | Why |
+|---|---|---|
+| temperate | Dirichlet, $H = H_s(p) + \omega L$ | a flux cannot be conducted into temperate ice: the flux there is only the small regularizing $-K_0 \nabla H$ (their eq. 61), so imposed heat would collect as water in the top cell |
+| cold | flux: the time-integrated conductive flux, plus the enthalpy of the ice that crosses the interface | conserves energy between the two models, which an imposed value does not |
+
+The simplest first step keeps PISM's Dirichlet condition everywhere and gives
+it the time-mean enthalpy of EBM-Firn's lowest layer. The conductive flux at
+that depth is of the order of hundredths of a W m⁻², against tens of W m⁻² in
+the surface balance, so the energy that goes unaccounted for is small.
+
+### What EBM-Firn would have to change
+
+- **Its bottom boundary.** The heat flux through the bottom of the column is
+  zero, so the column never exchanges heat with the glacier. For a two-way
+  coupling the flux would follow from PISM's enthalpy just below.
+- **The ice supplied from below.** Where melt thins the column, ice is added at
+  the bottom with the bottom layer's own enthalpy. In the ablation zone that
+  ice emerges from the glacier and should carry PISM's enthalpy, its water
+  content included. Here information travels upward, from PISM to EBM-Firn.
+- **The water content of new ice.** When firn becomes ice, the water it holds
+  runs off, so ice always forms with $\omega = 0$. On a polythermal glacier the
+  water content of temperate ice originates at that transition.
+- **The mass handed over.** `climatic_mass_balance` is the balance of the whole
+  column, snow and firn included. The mass that crosses into the ice is
+  `ice_supply` with its sign reversed. The two agree over time only where the
+  snow and firn are steady.
+
+### Exchanging values
+
+The two enthalpies differ by a constant and by their constants. EBM-Firn's is
+per area and zero for liquid water at the freezing point; PISM's is per mass
+and zero for ice at a reference temperature. The material constants differ
+too:
+
+| | EBM-Firn | PISM default |
+|---|---|---|
+| specific heat of ice (J kg⁻¹ K⁻¹) | 2117.27 | 2009 |
+| latent heat of fusion (J kg⁻¹) | 3.336 × 10⁵ | 3.34 × 10⁵ |
+| density of ice (kg m⁻³) | 917 | 910 |
+| conductivity of ice (W m⁻¹ K⁻¹) | 2.29 | 2.10 |
+
+Exchanging temperature and liquid water fraction, and letting each model
+convert with its own constants, avoids both problems. EBM-Firn also takes the
+freezing point as constant, which is right at the surface.
+
 ## Where the code departs from the papers
 
 ### From WEB-GM
@@ -989,6 +1084,9 @@ lowest firn layers turn to ice here.
   approximation of saturation vapor pressure, *J. Appl. Meteorol.*, 35, 601–609.
 - Anderson, E. A. (1976), *A point energy and mass balance model of a snow
   cover*, NOAA Tech. Rep. NWS 19.
+- Aschwanden, A., E. Bueler, C. Khroulev, and H. Blatter (2012), An enthalpy
+  formulation for glaciers and ice sheets, *J. Glaciol.*, 58(209), 441–457,
+  doi:10.3189/2012JoG11J088.
 - Boone, A. (2002), *Description du schéma de neige ISBA-ES*, Note de Centre,
   Météo-France/CNRM.
 - Brutsaert, W. (1975), On a derivable formula for long-wave radiation from
