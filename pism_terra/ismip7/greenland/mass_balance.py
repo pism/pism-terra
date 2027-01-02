@@ -88,6 +88,7 @@ from pism_terra.postprocess_scalar import basin_masks
 from pism_terra.processing import (
     integrate_rate,
     normalize_timeseries,
+    onto_standard_calendar,
     preprocess_netcdf,
 )
 from pism_terra.progress import compute, distributed_client, progress_bar
@@ -306,7 +307,9 @@ def _open_member(path: str, chunks: dict[str, int] | None, **kwargs: Any) -> xr.
     xarray.Dataset or None
         The file on ``(gcm_id, ssp_id, time, y, x)`` after
         :data:`preprocess_ismip7`, or None for a file a run in flight has
-        left empty.
+        left empty. A ``365_day`` time axis is put on the standard calendar
+        (:func:`pism_terra.processing.onto_standard_calendar`), so runs on
+        either calendar share one.
     """
     # Decode to datetime64[s]: nanoseconds end in 2262, and a run past that
     # would come back as cftime while the rest of the ensemble stays
@@ -323,7 +326,7 @@ def _open_member(path: str, chunks: dict[str, int] | None, **kwargs: Any) -> xr.
     if ds.sizes.get("time", 1) == 0:
         ds.close()
         return None
-    return preprocess_ismip7(ds)
+    return preprocess_ismip7(onto_standard_calendar(ds))
 
 
 def open_members(paths: Sequence[str], chunks: dict[str, int] | None = None, **kwargs: Any) -> list[xr.Dataset]:

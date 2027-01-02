@@ -36,6 +36,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+import cftime
 import geopandas as gpd
 import numpy as np
 import pandas as pd
@@ -44,6 +45,7 @@ import xarray as xr
 from shapely.geometry import box
 
 from pism_terra.ismip7.greenland import mass_balance as mb
+from pism_terra.processing import onto_standard_calendar
 
 #: Grid: 10 x 8 cells of 1 km, EPSG:3413.
 NX, NY, DX = 10, 8, 1000.0
@@ -211,6 +213,97 @@ def test_a_run_past_2262_keeps_one_datetime_axis(tree: Path):
     late = regions["mass_balance"].sel(gcm_id="MRI-ESM2-0", ssp_id="ssp126", region="GIS_W").dropna("time")
     # The historical run of the GCM is spliced in front of the projection.
     assert list(late["time"].dt.year.values) == [2013, 2014] + years
+
+
+def write_yearly(
+    tree: Path, counter: str, ssp: str, calendar: str, years: tuple[int, int], *, bounds: bool = True
+) -> None:
+    """
+    Write a CESM2-WACCM run as PISM does: yearly fluxes stamped mid-year, in numbers.
+
+    Parameters
+    ----------
+    tree : pathlib.Path
+        The run's ``output`` directory.
+    counter : str
+        Directory the run goes to.
+    ssp : str
+        Pathway.
+    calendar : str
+        CF calendar of the time axis.
+    years : tuple of int
+        First year and the year after the last.
+    bounds : bool, optional
+        Write ``time_bounds``.
+    """
+    units = "seconds since 1850-01-01"
+    edges = cftime.date2num([cftime.datetime(y, 1, 1, calendar=calendar) for y in range(*years)], units, calendar)
+    last = cftime.date2num(cftime.datetime(years[1], 1, 1, calendar=calendar), units, calendar)
+    edges = np.append(edges, last).astype("float64")
+    directory = tree.joinpath(*mb.DEFAULT_TREE, counter)
+    directory.mkdir(parents=True, exist_ok=True)
+    for var, level in (("acabf", 3.0), ("ligroundf", -2.0)):
+        data = np.full((edges.size - 1, NY, NX), level, "float32")
+        ds = xr.Dataset({var: (("time", "y", "x"), data, {"units": "kg m-2 s-1"})}, coords={"y": Y, "x": X})
+        attrs = {"units": units, "calendar": calendar}
+        if bounds:
+            attrs["bounds"] = "time_bounds"
+            ds["time_bounds"] = (("time", "nv"), np.stack([edges[:-1], edges[1:]], axis=1))
+        ds["time"] = ("time", 0.5 * (edges[:-1] + edges[1:]), attrs)
+        ds["mapping"] = ((), np.int8(0), {"grid_mapping_name": "polar_stereographic", "proj_params": "EPSG:3413"})
+        ds[var].attrs["grid_mapping"] = "mapping"
+        ds.to_netcdf(directory / f"{var}_GrIS_UAF_PISM_m001_CESM2-WACCM_f001_{ssp}_{counter}_{years[0]}-{years[1]}.nc")
+
+
+def test_runs_on_either_calendar_share_one_time_axis(tmp_path: Path):
+    """
+    A 365_day run gives the same series as a standard one, next to it or on its own.
+
+    Mid-year differs by twelve hours between the calendars in a leap year.
+    Left that way the records of the two runs interleave, and a yearly rate
+    is accumulated over the twelve hours to the other run's record.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Pytest temporary directory.
+    """
+    tree = tmp_path / "output"
+    write_yearly(tree, "C005", "ssp126", "standard", (2015, 2301))
+    write_yearly(tree, "C007", "ssp585", "365_day", (2015, 2301))
+    fluxes = ["acabf", "ligroundf"]
+
+    ensemble = mb.open_submission(mb.find_files(str(tree), fluxes))
+    assert np.issubdtype(ensemble["time"].dtype, np.datetime64)
+    np.testing.assert_array_equal(ensemble["time"].dt.year, np.arange(2015, 2301))
+    regions = mb.compute_regions(ensemble, outline(), variables=fluxes, reference_year="2015")
+    series = regions["cumulative_mass_balance"].sel(gcm_id="CESM2-WACCM", region="GIS_W")
+    assert series.notnull().all() and float(series.sel(ssp_id="ssp126")[-1]) != 0.0
+    np.testing.assert_array_equal(series.sel(ssp_id="ssp585"), series.sel(ssp_id="ssp126"))
+
+    alone = mb.open_submission([f for f in mb.find_files(str(tree), fluxes) if "C007" in f])
+    regions = mb.compute_regions(alone, outline(), variables=fluxes, reference_year="2015")
+    np.testing.assert_array_equal(regions["cumulative_mass_balance"].sel(region="GIS_W").squeeze(), series[0])
+
+
+def test_onto_standard_calendar_without_bounds_and_with_impossible_dates(tmp_path: Path):
+    """
+    Without bounds a stamp keeps its calendar date; a date with no counterpart is an error.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Pytest temporary directory.
+    """
+    write_yearly(tmp_path, "C007", "ssp585", "365_day", (2016, 2017), bounds=False)
+    ds = mb.open_submission(mb.find_files(str(tmp_path), ["acabf"]))
+    assert ds["time"].values[0] == np.datetime64("2016-07-02T12:00:00")
+
+    february = xr.Dataset(coords={"time": [cftime.Datetime360Day(2015, 2, 30)]})
+    with pytest.raises(ValueError, match="360_day date does not exist"):
+        onto_standard_calendar(february)
+    standard = xr.Dataset(coords={"time": pd.to_datetime(["2015-01-01"])})
+    assert onto_standard_calendar(standard) is standard
 
 
 def test_find_files_lists_the_tree(tree: Path):

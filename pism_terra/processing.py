@@ -27,6 +27,7 @@ import json
 import re
 from collections import OrderedDict
 from collections.abc import Hashable, Mapping, Sequence
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +35,95 @@ import cftime
 import numpy as np
 import pint_xarray  # pylint: disable=unused-import
 import xarray as xr
+
+
+def onto_standard_calendar(ds: xr.Dataset) -> xr.Dataset:
+    """
+    Put a decoded ``365_day`` time axis on the standard calendar.
+
+    xarray decodes a calendar numpy has no dates for to :mod:`cftime`
+    objects, which neither compare with ``datetime64`` nor take a year as a
+    string. Dates are carried over by their name, so a year stays a year. A
+    stamp inside an interval keeps its relative position between the time
+    bounds: the middle of a leap year is July 2, 00:00 on the standard
+    calendar and July 2, 12:00 on ``365_day``, and two runs would not share
+    a time axis if that difference survived.
+
+    Parameters
+    ----------
+    ds : xarray.Dataset
+        Dataset with a decoded ``time`` coordinate.
+
+    Returns
+    -------
+    xarray.Dataset
+        ``ds`` with ``time`` and its bounds as ``datetime64[s]``; unchanged
+        when there is no time axis or it is ``datetime64`` already.
+
+    Raises
+    ------
+    ValueError
+        If a date does not exist on the standard calendar, e.g. February 30
+        of a ``360_day`` run.
+    """
+    if "time" not in ds.coords or ds["time"].dtype != object or ds["time"].size == 0:
+        return ds
+
+    def by_name(dates: np.ndarray) -> np.ndarray:
+        """
+        Read cftime dates as standard dates of the same name.
+
+        Parameters
+        ----------
+        dates : numpy.ndarray
+            Array of cftime dates.
+
+        Returns
+        -------
+        numpy.ndarray
+            The dates as ``datetime64[us]``.
+        """
+        try:
+            named = [np.datetime64(date.isoformat(), "us") for date in dates.ravel()]
+        except ValueError as exc:
+            raise ValueError(f"a {dates.flat[0].calendar} date does not exist on the standard calendar: {exc}") from exc
+        return np.array(named, dtype="datetime64[us]").reshape(dates.shape)
+
+    time = ds["time"]
+    stamps = time.values
+    converted = by_name(stamps)
+    name = time.attrs.get("bounds") or time.encoding.get("bounds") or "time_bounds"
+    bounds = ds[name] if name in ds and ds[name].dtype == object and ds[name].ndim == 2 else None
+    if bounds is not None:
+        edges = bounds.transpose("time", ...).values
+        new_edges = by_name(edges)
+        length = edges[:, 1] - edges[:, 0]
+        inside = (stamps >= edges[:, 0]) & (stamps <= edges[:, 1]) & (length > timedelta(0))
+        position = np.array([(t - e) / d if i else 0.0 for t, e, d, i in zip(stamps, edges[:, 0], length, inside)])
+        width = (new_edges[:, 1] - new_edges[:, 0]).astype("int64")
+        shift = np.round(position * width).astype("timedelta64[us]")
+        converted = np.where(inside, new_edges[:, 0] + shift, converted)
+        ds = ds.assign({name: (("time", *(d for d in bounds.dims if d != "time")), _whole_seconds(new_edges))})
+        ds[name].attrs = bounds.attrs
+    ds = ds.assign_coords(time=("time", _whole_seconds(converted), time.attrs))
+    return ds
+
+
+def _whole_seconds(dates: np.ndarray) -> np.ndarray:
+    """
+    Round dates to the nearest second.
+
+    Parameters
+    ----------
+    dates : numpy.ndarray
+        Dates as ``datetime64[us]``.
+
+    Returns
+    -------
+    numpy.ndarray
+        Dates as ``datetime64[s]``.
+    """
+    return (dates + np.timedelta64(500, "ms")).astype("datetime64[s]")
 
 
 def integrate_rate(
